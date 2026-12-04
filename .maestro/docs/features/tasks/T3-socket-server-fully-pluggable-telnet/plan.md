@@ -5,115 +5,206 @@
 
 ## Global constraints
 
-Source of truth: issue #3, the "Architecture proposal" comment on issue #28, and the approved `qa-plan.md` @ `a9a198d`. S1–S13 are automated and not user-facing, so this task needs no UX document, sign-off accounts, or `.maestro/signoff/*.local.json`. Out of scope: real Telnet option implementations (GMCP, MCCP, MSDP, ...; #5), login and character selection (#17), command parsing, and the durable output queue (#4). The only protocol this task ships is a test-only line protocol under `test/support`.
+Source of truth: issue #3, the "Architecture proposal" comment on issue #28, and the approved `qa-plan.md` @ `a9a198d`. QA is adding S14 (negotiation timeout) and S15 (transform gate) to that plan in parallel. This plan specifies both exactly, under "Connection process". S1–S15 are automated and not user-facing. No UX document, sign-off accounts, or `.maestro/signoff/*.local.json` are needed.
 
-Verified on this worktree at `a9a198d` (project facts, not proposals):
+This task ships the production base Telnet parser and NVT encoder (`AlchemyCore.Telnet.*`), the connection pipeline, and the listener. It ships no real Telnet option implementation. GMCP, MCCP, MSDP and the like belong to #5. The only protocol handlers delivered here are test-only fixtures under `test/support`. Also out of scope: login and character selection (#17), command parsing, and the durable output queue (#4).
+
+### Verified project facts
+
+Checked on this worktree at `a9a198d`; these are facts about the current code, not proposals.
+
+**Supervision tree**
 - `AlchemyCore.TcpListener` is a placeholder `GenServer` that opens no socket. Its `init/1` raises unless `AlchemyCore.PluginSupervisor` is registered.
 - `AlchemyCore.ConnectionSupervisor` is an empty `:one_for_one` `Supervisor`.
-- The root supervisor starts ten children in a fixed order, with `PluginSupervisor` 8th, `ConnectionSupervisor` 9th, and `TcpListener` 10th. `supervision_order_test.exs` and `apps/alchemy_runtime/test/release_smoke_test.exs` assert those ten IDs.
-- If plugin validation fails, `PluginSupervisor.init/1` exits with `{:shutdown, %PluginLoader.Error{}}`, so later root children never start. That behavior already provides AC2's gate.
+- The root supervisor starts ten children in a fixed order: `PluginSupervisor` 8th, `ConnectionSupervisor` 9th, `TcpListener` 10th. `supervision_order_test.exs` and `apps/alchemy_runtime/test/release_smoke_test.exs` assert those ten IDs.
+- When plugin validation fails, `PluginSupervisor.init/1` exits with `{:shutdown, %PluginLoader.Error{}}`. Later root children never start, which is AC2's gate. A failed boot surfaces from `Application.ensure_all_started(:alchemy_core)` as `{:error, {:alchemy_core, {{:shutdown, {:failed_to_start_child, AlchemyCore.PluginSupervisor, _}}, _}}}` (`plugin_loader_contract_version_test.exs:20–23`).
+
+**Plugin loader and fixtures**
+- `PluginLoader.validate_registration/3` rejects a registration whose `owner` is not the manifest ID or whose `contract_version` is wrong.
+- `TestFixtures.registration/5` and `TestFixtures.manifest/2` build valid structs.
 - `:protocol_handlers` is one of the six registration types, and `PluginRegistry.fetch/2,3` reads it.
-- `thousand_island` is not in `mix.lock`. `telemetry` 1.4.3 is present only as a transitive dependency.
-- `.env.worktree` defines `MUD_PORT`. `config/runtime.exs` already fails when `DB_PORT` is missing and has no default for it.
-- `test/support` is already in the `:test` `elixirc_paths`.
+
+**Dependencies**
+- `thousand_island` is not in `mix.lock`.
+- `telemetry` 1.4.3 is present only as a transitive dependency.
+
+**Configuration and test support**
+- `.env.worktree` defines `MUD_PORT`.
+- `config/runtime.exs` fails when `DB_PORT` is missing and has no default for it.
+- `test/support` is compiled only when `MIX_ENV=test` (`apps/alchemy_core/mix.exs:19`).
 - `AlchemyCore.TestPluginStartup.with_peer/2,3` boots a fresh `:peer` and copies the parent's application environment into it.
 
-Preserve these invariants:
+### Invariants
+
 - Keep the ten root child IDs and their order.
 - Keep `AlchemyCore.TcpListener` as the registered name of the listener's top process.
-- Keep every T29/T2 test green.
-- Core code must not depend at compile time on any protocol or game plugin.
-- Protocol handler and session modules must never call a transport module or touch a socket.
-- Only `AlchemyCore.Transport.*` modules may reference `ThousandIsland`.
+- Keep every T29 and T2 test green.
+- Core has no compile-time dependency on protocol or game plugins.
+- Protocol handler and session modules never call a transport or touch a socket.
+- Only `AlchemyCore.Transport.ThousandIsland*` references `ThousandIsland`.
+- Every optional callback is invoked only after `Code.ensure_loaded?(mod) and function_exported?(mod, name, arity)`. That covers `Alchemy.Protocol.Handler.output_transform/1` and `Alchemy.Session.terminate/2`.
 
-Run commands from the umbrella root: run `bin/setup`, then `set -a; . ./.env.worktree; set +a; mix test`. Also run `mix compile --warnings-as-errors` and `mix format --check-formatted`. Fetch `thousand_island` with `mix deps.get` and commit the updated `mix.lock`; that is the only setup asset, so no manual setup is needed. Tests bind port `0` and read the real port back with `AlchemyCore.TcpListener.port/1`. Only S2 (and the release smoke test) use the configured `MUD_PORT`. Never hard-code a port.
+### Commands and setup
+
+Run from the umbrella root:
+1. `bin/setup`.
+2. `set -a; . ./.env.worktree; set +a; mix test`.
+3. `MIX_ENV=test mix compile --warnings-as-errors`, so `test/support` is compiled too.
+4. `mix format --check-formatted`.
+
+`thousand_island` is fetched with `mix deps.get`, and the updated `mix.lock` is committed. That is the only setup asset. No manual setup is needed.
+
+Tests bind port `0` and read the real port back with `AlchemyCore.TcpListener.port/1`. Only S2 and the release smoke test use the configured `MUD_PORT`. Never hard-code a port.
 
 ### Port configuration
 
-`config/runtime.exs` reads `MUD_PORT` the same way it reads `DB_PORT`: it raises when the variable is missing, empty, non-integer, or outside 1..65535. It always stores the result as `config :alchemy_core, :mud_port, port`. In `:test` it sets `config :alchemy_core, AlchemyCore.TcpListener, port: 0`, so the suite's own listener never takes `MUD_PORT`. In every other env it sets `port: mud_port`. No code path contains a port default. `TcpListener` calls `Keyword.fetch!` on the port and fails to start when it is absent.
+`config/runtime.exs` reads `MUD_PORT` the same way it reads `DB_PORT`. It raises when the variable is missing, empty, not an integer, or outside 1..65535. It always stores the value as `config :alchemy_core, :mud_port, port`. It then sets the listener port in `config :alchemy_core, AlchemyCore.TcpListener`:
+- In `:test`, `port: 0`, so the suite's own listener never takes `MUD_PORT`.
+- Everywhere else, `port: mud_port`.
 
-Rejected: binding `MUD_PORT` in tests. The booted test application, T2's peers, and S2's peer would all contend for one port, and S2 could never prove "no port opened" while the parent was listening on it.
+Config merges keyword lists, so `runtime.exs` adds `port` beside the `config.exs` keys and does not replace them. There is no port default anywhere in code. `TcpListener` uses `Keyword.fetch!` and always passes `port:` to Thousand Island, so Thousand Island's own default of 4000 can never apply.
+
+Rejected: binding `MUD_PORT` in tests. The booted test application, the T2 peers and S2's peer would contend for one port. S2 also could not prove "no port opened" while the parent listened on it.
 
 ### Transport adapter boundary
 
-`AlchemyCore.Transport` is a behaviour. A connection receives an opaque `%AlchemyCore.Transport.Handle{adapter: module, ref: reference, pid: pid, peer: term}` and calls only `handle.adapter.send/2`, `ack/1`, and `close/1`.
+`AlchemyCore.Transport` is a behaviour. A connection holds `%AlchemyCore.Transport.Handle{adapter: module, ref: reference, pid: pid, peer: term}`. It calls only `handle.adapter.send/2`, `ack/1` and `close/1`. It also monitors `handle.pid`.
 
 ```elixir
-@callback child_spec(keyword) :: Supervisor.child_spec()   # opts: :port, :connection (keyword passed to Connection.start/2), :transport_options
+@callback child_spec(keyword) :: Supervisor.child_spec()   # opts: :port, :connection (keyword for Connection.start/2), :transport_options
 @callback listener_port(pid) :: {:ok, :inet.port_number()} | {:error, term}
 @callback send(Handle.t(), iodata) :: :ok   # async; completion arrives as a message
 @callback ack(Handle.t()) :: :ok            # inbound chunk consumed; adapter may read the next one
-@callback close(Handle.t()) :: :ok          # must take effect within the adapter's send timeout
+@callback close(Handle.t()) :: :ok          # callable from any process; takes effect promptly
 ```
 
-Each adapter delivers these messages to the connection process: `{:alchemy_transport, ref, {:data, binary}}`, `{:alchemy_transport, ref, :sent}`, `{:alchemy_transport, ref, {:error, reason}}`, and `{:alchemy_transport, ref, :closed}`. For each accepted socket, the adapter calls `AlchemyCore.Connection.start(handle, connection_opts)`. That call starts the connection process.
+Each adapter sends these messages to the connection:
+- `{:alchemy_transport, ref, {:data, binary}}`
+- `{:alchemy_transport, ref, :sent}`
+- `{:alchemy_transport, ref, {:error, reason}}`
+- `{:alchemy_transport, ref, :closed}`
 
-`AlchemyCore.Transport.ThousandIsland` is the production adapter. Its handler process owns the socket and runs with Thousand Island `read_timeout: :infinity`, because idle timeout belongs to the connection process.
-- **Accept:** in `handle_connection` the handler starts the connection process and monitors it.
-- **Inbound:** in `handle_data` the handler forwards the chunk to the connection process. It then blocks in a selective `receive` until it gets either `{:alchemy_ack, ref}` or the connection's `:DOWN`. While it blocks, TCP flow control pushes back on the client.
-- **Outbound:** writes arrive as messages to the handler, which performs a blocking `ThousandIsland.Socket.send/2` bounded by `send_timeout`. After each write it replies `:sent` or `{:error, reason}` to the connection process. Because writes go through the handler, the connection process itself never blocks on a slow socket.
-- **Close:** `close/1` shuts the socket down directly, from any process.
-- **Teardown:** if the connection process goes `:DOWN`, the handler closes the socket. If the client closes, the handler sends `:closed`.
+For each accepted socket, the adapter calls `AlchemyCore.Connection.start(handle, connection_opts)`. If `handle.pid` goes `:DOWN` (a handler crash or listener shutdown), the connection stops with `:normal`.
 
-The adapter forwards `transport_options` (including `send_timeout`) to Thousand Island.
+`AlchemyCore.Transport.ThousandIsland` targets Thousand Island 1.4.3. `child_spec/1` builds `{ThousandIsland, port: port, handler_module: ...Handler, handler_options: %{connection: opts}, read_timeout: :infinity, transport_options: transport_options}`. `port:` and `read_timeout: :infinity` are always passed: the default `read_timeout` of 60 000 ms would otherwise close idle clients before the connection's own idle timer. `transport_options` are `:gen_tcp` listen options. Thousand Island's TCP defaults (`send_timeout: 30_000`, `send_timeout_close: true`) apply unless configured. `listener_port/1` unwraps `ThousandIsland.listener_info(pid)`, which returns `{:ok, {ip, port}}`, to `{:ok, port}`.
 
-Rejected:
-- Running the pipeline inside the Thousand Island handler process. Swapping the acceptor would then require rewriting connection logic, which breaks AC9.
-- Writing from the connection process with a blocking `gen_tcp.send`. A stalled client would block the very process that has to enforce the output-queue limit and the idle timer.
-- Ranch for now. Thousand Island is the #28 choice, and the behaviour keeps Ranch available as a later adapter.
+`AlchemyCore.Transport.ThousandIsland.Handler` (`use ThousandIsland.Handler`) owns the socket:
+
+| Callback | Behaviour |
+|---|---|
+| `handle_connection/2` | Calls `Connection.start/2`, monitors the connection, and returns `{:continue, state}`. |
+| `handle_data/3` | Forwards the chunk. Blocks in a selective `receive` for `{:alchemy_ack, ref}` or the connection's `:DOWN`. On ack it returns `{:continue, state}`; on `:DOWN` it returns `{:close, state}`. While it blocks, TCP flow control throttles the client. |
+| `handle_close/2`, `handle_error/3` | Send `:closed` to the connection. |
+| `handle_info/2` | State is `{socket, user_state}`. Handles `{:alchemy_write, ref, iodata}` by calling the blocking `ThousandIsland.Socket.send/2`, then replying `:sent` or `{:error, reason}`. Handles connection `:DOWN` by closing the socket. Returns `{:noreply, {socket, user_state}, socket.read_timeout}`. |
+
+`close/1` shuts the socket down directly, so it takes effect even while the handler is blocked in a send.
+
+Rejected alternatives:
+- Running the pipeline inside the handler process. Swapping the acceptor would then require rewriting connection logic, which violates AC9.
+- Blocking `gen_tcp.send` from the connection process. A stalled client would block the very process that enforces the output-queue limit and the idle timer.
+- Ranch now. Thousand Island is the #28 choice. The behaviour keeps a Ranch adapter possible later.
 
 ### Connection process
 
-`AlchemyCore.ConnectionSupervisor` becomes a `DynamicSupervisor` (`:one_for_one`) under the same ID. `AlchemyCore.Connection` is a `GenServer` started under it with `restart: :temporary`, because a socket cannot be restarted. One connection process serializes everything for its socket: the parser, negotiation, handler decode and encode, session callbacks, the output queue, and timers. Frozen API:
+`AlchemyCore.ConnectionSupervisor` becomes a `DynamicSupervisor` (`:one_for_one`) under the same ID. `AlchemyCore.Connection` is a `GenServer` started under it with `restart: :temporary`, because a socket cannot be restarted. One connection process serializes everything for its socket: parser, negotiation, handler decode and encode, session callbacks, output queue, and timers.
 
-- `Connection.start(handle, opts) :: DynamicSupervisor.on_start_child()` starts the process under `opts[:supervisor]`, falling back to `AlchemyCore.ConnectionSupervisor`.
-- `Connection.push(conn, message) :: :ok` casts a presentation message for output.
-- `Connection.info(conn) :: %{queued_bytes: non_neg_integer, options: map, handlers: [module]}` exists for tests and diagnostics.
-- Each opt below is required, and validation fails if it is missing. Values come from app env through the listener, or from tests that start a listener or `TestTransport` directly:
-  - `:handlers` — a list of `module | {module, opts}`.
-  - `:session` — `module | {module, opts}`.
-  - `:max_frame_bytes` — `pos_integer`.
-  - `:oversize_policy` — `:truncate | :disconnect`.
-  - `:max_output_queue_bytes` — `pos_integer`.
-  - `:idle_timeout_ms` — `pos_integer`.
-  - `:negotiation_timeout_ms` — `pos_integer`.
+Frozen API:
 
-**Inbound path.** Each `{:data, bin}` chunk goes through these steps:
+`Connection.start(handle, opts)` starts the process under `opts[:supervisor]`, falling back to `AlchemyCore.ConnectionSupervisor`. It returns `DynamicSupervisor.on_start_child()`.
+
+`Connection.push(conn, message)` is a `GenServer.call`. It returns:
+- `:ok` once the encoded bytes are in the output queue;
+- `{:error, :slow_client}` when this push overflowed the queue (the reply is sent before the stop);
+- `{:error, :closed}` when the process is already gone (the caller's `:exit` is caught).
+
+Using a call keeps external producers from filling the mailbox ahead of the queue check. Output returned from session callbacks inside the process is appended directly.
+
+`Connection.info(conn)` returns `%{queued_bytes: non_neg_integer, options: map, handlers: [module]}`, for tests and diagnostics.
+
+Required opts. A missing one fails validation.
+
+| Opt | Type |
+|---|---|
+| `:handlers` | list of `module \| {module, opts}` |
+| `:session` | `module \| {module, opts}` |
+| `:max_frame_bytes` | `pos_integer` |
+| `:oversize_policy` | `:truncate \| :disconnect` |
+| `:max_output_queue_bytes` | `pos_integer` |
+| `:idle_timeout_ms` | `pos_integer` |
+| `:negotiation_timeout_ms` | `pos_integer` |
+
+**Inbound.** Each `{:data, bin}` chunk is handled in these steps:
 1. `AlchemyCore.Telnet.Parser.feed/2` turns the chunk into events.
-2. Each option event goes to the handler that owns that option. Core refuses options no active handler owns: it answers `DO` with `WONT` and `WILL` with `DONT`, and never answers `WONT`/`DONT` for an option that is already off. This avoids negotiation loops.
-3. Each `{:line, bin}`, subnegotiation, or command event goes to `handler.decode/2` in configured order. The first handler that returns `{:frames, ...}` wins. If every handler returns `{:pass, _}`, the line becomes the frame `{:line, bin}`.
-4. Each frame goes to `session.handle_frame/2`.
-5. The connection process calls `adapter.ack/1`.
+2. Option events go to the handler that owns that option. Core refuses unowned options: it answers `DO` with `WONT` and `WILL` with `DONT`. It never answers `WONT`/`DONT` for an option that is already off.
+3. Line, subnegotiation and command events go to `handler.decode/2` in configured order. The first handler that returns `{:frames, ...}` wins. If every handler returns `{:pass, _}`, the frame is `{:line, bin}`.
+4. Frames go to `session.handle_frame/2`.
+5. The connection calls `adapter.ack/1`.
 
 Any inbound chunk resets the idle timer. When the timer expires, the connection closes the transport and stops with `:normal`.
 
-**Outbound path.** Each presentation message goes to `handler.encode/2` in order, and the first `{:ok, iodata, state}` wins. Otherwise, `{:text, iodata}` gets core NVT encoding: `0xFF` is doubled, and `LF` becomes `CRLF`. Any other unencodable message is logged and dropped. Next, the active output transform is applied, if one exists. The bytes are then appended to a bounded output queue, which has at most one write in flight. If `queued_bytes` exceeds `max_output_queue_bytes`, the connection process does the following, in order:
-1. Emits `[:alchemy, :connection, :slow_client_disconnect]` exactly once. Measurements are `%{queued_bytes: n, limit_bytes: max_output_queue_bytes}`. Metadata is `%{connection: pid, connection_id: ref, peer: term, transport: adapter}`.
+**Outbound.** Each presentation message goes to `handler.encode/2` in order, and the first `{:ok, iodata, state}` wins. If no handler encodes it:
+- `{:text, iodata}` gets NVT encoding: `0xFF` doubled and `LF` turned into `CRLF`.
+- Any other message is logged and dropped.
+
+Then the active output transform is applied, if there is one. The bytes are appended to a bounded output queue with at most one write in flight.
+
+If `queued_bytes` exceeds `max_output_queue_bytes`, counting the chunk that overflowed, the connection does the following, in order:
+1. Emits `[:alchemy, :connection, :slow_client_disconnect]` exactly once. Measurements: `%{queued_bytes: n, limit_bytes: max_output_queue_bytes}`. Metadata: `%{connection: pid, connection_id: ref, peer: term, transport: adapter}`.
 2. Calls `adapter.close/1`.
 3. Stops with `{:shutdown, :slow_client}`.
 
-An `{:error, reason}` write result stops the process with `{:shutdown, {:transport_error, reason}}`. The `{:shutdown, _}` and `:normal` exit reasons keep slow or closed clients out of the crash log. A client close stops the process with `:normal`.
+Other stop reasons:
+- A write `{:error, reason}` stops it with `{:shutdown, {:transport_error, reason}}`.
+- A client close, or the handler going `:DOWN`, stops it with `:normal`.
 
-**Negotiation.** Handler `init/1` may return initial offers, such as `{:will, opt}` or `{:do, opt}`. The connection process sends them and arms one timer per pending option, using `negotiation_timeout_ms`. If an option gets no reply before its timer fires, it is marked refused, and the owning handler receives `negotiate({:timeout, opt}, state)`. After every `negotiate/2` call, the connection process calls the optional `output_transform/1`. Once that call returns `{module, tstate}`, every subsequent output byte passes through `module.transform(iodata, tstate)`. Bytes queued before that point are never transformed. This is the MCCP gate.
+These reasons keep slow or closed clients out of the crash log.
 
-Rejected: putting the connection process under Thousand Island's own connection supervisor. That would tie AC1/AC8 supervision to the acceptor library.
+**Negotiation timeout (S14).** Handler `init/1` and `negotiate/2` may return offers (`{:will, opt}` or `{:do, opt}`). Sending an offer arms one timer per pending option, using `negotiation_timeout_ms`. A reply cancels it. If an offer is still unanswered when its timer fires:
+- the option is marked refused;
+- the owning handler receives `negotiate({:timeout, opt}, state)`;
+- the connection stays open.
+
+This timer is separate from the idle timer. It neither resets idle nor closes the socket.
+
+**Transform gate (S15).** After each `negotiate/2` call, the connection does the following, in order:
+1. Encodes and enqueues that call's own `negotiation_out`, untransformed.
+2. Calls the optional `output_transform/1` (guarded).
+3. If it returns `{module, tstate}`, sets it as the active transform for bytes enqueued from then on.
+
+Bytes already queued, including the `WILL`/`DO` reply that agreed the option, are never transformed. Every later byte passes through `module.transform(iodata, tstate)`. This is the MCCP gate.
+
+Rejected: supervising connections under Thousand Island's own connection supervisor. That would tie AC1/AC8 supervision to the acceptor library.
 
 ### Base Telnet parser and limits
 
-`AlchemyCore.Telnet.Parser` is a pure, incremental core module, not a plugin. Every connection needs the same framing and memory bounds whichever protocol plugins are active, so this keeps AC4 and AC5 independent of #5.
+`AlchemyCore.Telnet.Parser` is a pure, incremental core module, not a plugin. Every connection needs the same framing and memory bounds whatever protocol plugins are active.
 
-- **API:** `new(max_frame_bytes: n, oversize_policy: p)` and `feed(parser, binary) :: {:ok, [event], parser} | {:disconnect, [event], parser}`.
-- **Events:** `{:line, binary}`, `{:will | :wont | :do | :dont, opt}`, `{:subnegotiation, opt, binary}`, and `{:command, byte}`.
-- **Escapes and line endings:** `IAC IAC` becomes the single data byte 255, including inside SB. `CR LF` and bare `LF` end a line, and `CR NUL` becomes `CR`.
-- **Fragmented input:** the parser keeps state across chunks anywhere, including between `IAC` and its verb, between a verb and its option, and between `CR` and `LF`.
-- **Oversize frames:** the line buffer and the SB buffer are each capped at `max_frame_bytes`. With `:truncate`, the parser keeps the first `max_frame_bytes` bytes, discards everything up to the terminator, and then emits the truncated frame. With `:disconnect`, it returns `{:disconnect, events_so_far, parser}` as soon as a buffer would exceed the cap.
-- **Memory:** retained partial data is `:binary.copy/1`'d so the parser never holds references to large inbound chunks. This invariant is what makes S7/S8's memory assertion meaningful.
+API:
+- `new(max_frame_bytes: n, oversize_policy: p)`
+- `feed(parser, binary) :: {:ok, [event], parser} | {:disconnect, [event], parser}`
 
-`AlchemyCore.Telnet.Encoder` provides `escape/1` and `command/2`, the latter producing bytes such as `<<255, 251, opt>>`.
+Events:
+- `{:line, binary}`
+- `{:will | :wont | :do | :dont, opt}`
+- `{:subnegotiation, opt, binary}`
+- `{:command, byte}`
+
+Decoding rules:
+- `IAC IAC` becomes data byte 255, including inside SB.
+- `CR LF` and bare `LF` end a line. `CR NUL` becomes `CR`.
+- State survives a split at any point: between `IAC` and its verb, between a verb and its option, inside SB, and between `CR` and `LF`.
+
+The line buffer and the SB buffer are each capped at `max_frame_bytes`:
+- `:truncate` keeps the first `max_frame_bytes` bytes and discards everything up to the terminator. The truncated frame is emitted only when the terminator (`CR LF`/`LF`, or `IAC SE` for SB) arrives. The connection stays open.
+- `:disconnect` returns `{:disconnect, events_so_far, parser}` as soon as a buffer would pass the cap. No terminator is needed.
+
+Retained partial data is `:binary.copy/1`'d, so the parser never holds references to large inbound chunks.
+
+`AlchemyCore.Telnet.Encoder` provides `escape/1` and `command/2`.
 
 ### Protocol handler and session contracts
 
-`Alchemy.Protocol.Handler` is the registration contract for `:protocol_handlers`. Registrations point at modules implementing it, and the registration `metadata` becomes the handler's `init/1` opts.
+`Alchemy.Protocol.Handler` is the contract for `:protocol_handlers` registrations. The registration's `metadata` is passed to the handler's `init/1` as its opts.
 
 ```elixir
 @callback options() :: [0..255]
@@ -121,43 +212,45 @@ Rejected: putting the connection process under Thousand Island's own connection 
 @callback negotiate({:will | :wont | :do | :dont, byte} | {:timeout, byte}, state) :: {:ok, state, [negotiation_out]}
 @callback decode({:line, binary} | {:subnegotiation, byte, binary} | {:command, byte}, state) :: {:frames, [frame :: term], state} | {:pass, state}
 @callback encode(message :: term, state) :: {:ok, iodata, state} | :pass
-@callback output_transform(state) :: nil | {module, term}    # optional
+@callback output_transform(state) :: nil | {module, term}    # @optional_callbacks
 # negotiation_out :: {:will | :wont | :do | :dont, byte} | {:subnegotiation, byte, iodata}
 ```
 
-Option codes must be unique across a connection's active handlers. The listener rejects any overlap at startup, naming both modules and the option code.
+`Alchemy.Protocol.Transform` has one callback: `transform(iodata, state) :: {iodata, state}`.
 
-`Alchemy.Session` is the behaviour that #17 will implement for authentication and character selection:
+Option codes must be unique across a connection's active handlers. The listener rejects overlap at startup, naming both modules and the code.
+
+`Alchemy.Session` is the contract #17 will implement:
 
 ```elixir
 @callback init(%{connection: pid, peer: term, options: map}, opts :: term) :: {:ok, state, [message]} | {:stop, reason, [message]}
 @callback handle_frame(frame :: term, state) :: {:ok, state, [message]} | {:stop, reason, state, [message]}
-@callback terminate(reason, state) :: any    # optional
+@callback terminate(reason, state) :: any    # @optional_callbacks
 ```
 
-Returned messages are queued as output, and `{:stop, ...}` flushes them before closing. `AlchemyCore.Session.Noop` discards frames and is the configured default until #17.
+Returned messages are queued as output. On `{:stop, ...}` they are flushed before the close. `AlchemyCore.Session.Noop` discards frames and is the configured default until #17.
 
 ### Listener and configuration
 
-`AlchemyCore.TcpListener` becomes a `Supervisor` registered as `AlchemyCore.TcpListener`, with exactly one child: `transport.child_spec/1`, whose child ID is the adapter module. `port(server \\ AlchemyCore.TcpListener)` returns `{:ok, port}` through `adapter.listener_port/1`.
+`AlchemyCore.TcpListener` becomes a `Supervisor` registered as `AlchemyCore.TcpListener` (or as `opts[:name]`). It has exactly one child, `transport.child_spec/1`, whose child ID is the adapter module. `port(server \\ AlchemyCore.TcpListener)` finds that child and returns `adapter.listener_port(pid)`.
 
-`start_link(opts)` merges `opts` over `Application.get_env(:alchemy_core, AlchemyCore.TcpListener)` and does the following:
-1. Raises unless `AlchemyCore.PluginSupervisor` is registered. This keeps the existing gate.
-2. Resolves each key in the connection's `:protocol_handlers` with `PluginRegistry.fetch(:protocol_handlers, key, table)`. A missing key fails startup with that key in the reason.
-3. Rejects overlapping option codes.
-4. Validates every required connection opt.
-5. Starts the adapter.
-
-Tests may pass already-resolved `connection: [handlers: [...]]` along with `name:` and `port: 0` to start extra listeners under `start_supervised`.
+`start_link(opts)` deep-merges `opts` over `Application.get_env(:alchemy_core, AlchemyCore.TcpListener)` and then:
+1. Raises unless `AlchemyCore.PluginSupervisor` is registered (the gate).
+2. Resolves each `connection[:protocol_handlers]` key with `PluginRegistry.fetch(:protocol_handlers, key)` into `{registration.module, registration.metadata}`. A missing key fails startup with the key in the reason.
+3. Appends any already-resolved `connection[:handlers]`. Tests use this to start extra port-0 listeners under `start_supervised`.
+4. Rejects overlapping option codes.
+5. Validates every required connection opt.
+6. Starts the adapter.
 
 Committed `config/config.exs`:
 
 ```elixir
 config :alchemy_core, AlchemyCore.TcpListener,
   transport: AlchemyCore.Transport.ThousandIsland,
-  transport_options: [send_timeout: 5_000],
+  transport_options: [],
   connection: [
     protocol_handlers: [],
+    handlers: [],
     session: AlchemyCore.Session.Noop,
     max_frame_bytes: 4_096,
     oversize_policy: :truncate,
@@ -167,73 +260,118 @@ config :alchemy_core, AlchemyCore.TcpListener,
   ]
 ```
 
-`runtime.exs` only adds `port`. The release smoke test must now export `MUD_PORT`. It asserts a TCP connect to `MUD_PORT` succeeds, which replaces its former "no listener sockets" assertions.
+The release smoke test must now export `MUD_PORT`. It asserts that a TCP connect to `MUD_PORT` succeeds, in place of its former "no listener sockets" assertions.
 
 ## Waves
 
-Five waves. Wave 1 writes the red contract. Wave 2 runs two independent, file-disjoint tasks: the frozen behaviours plus the dependency, and the pure parser. Waves 3–5 are sequential because each one integrates the previous wave's modules.
+The plan runs in five waves:
+1. Task 1 writes the red contract and freezes the behaviour modules, so the suite compiles.
+2. Two independent, file-disjoint tasks: dependencies (Task 2) and the pure parser (Task 3).
+3. The connection process (Task 4).
+4. The Thousand Island adapter and listener (Task 5).
+5. Documentation (Task 6).
 
-### Task 1. Write failing socket-server scenarios and fixtures
+Waves 3–5 are sequential because each integrates the previous wave.
+
+### Task 1. Freeze the contracts and write failing socket-server scenarios
 **Role:** dev
 **Tier:** pool
 **Wave:** 1
 **Depends on:** none
-**Files:** apps/alchemy_core/test/support/test_transport.ex, apps/alchemy_core/test/support/protocol_fixtures.ex, apps/alchemy_core/test/support/pipeline_cases.ex, apps/alchemy_core/test/support/fixture_plugins.ex, apps/alchemy_core/test/support/plugin_startup.ex, apps/alchemy_core/test/connection_lifecycle_test.exs, apps/alchemy_core/test/listener_startup_gate_test.exs, apps/alchemy_core/test/protocol_pipeline_test.exs, apps/alchemy_core/test/telnet_fragmentation_test.exs, apps/alchemy_core/test/frame_size_limit_test.exs, apps/alchemy_core/test/backpressure_test.exs, apps/alchemy_core/test/idle_timeout_test.exs, apps/alchemy_core/test/connection_crash_isolation_test.exs, apps/alchemy_core/test/transport_adapter_swap_test.exs
-**Covers:** S1, S2, S3, S4, S5, S6, S7, S8, S9, S10, S11, S12, S13
+**Files:** apps/alchemy_core/lib/alchemy_core/transport.ex, apps/alchemy_core/lib/alchemy_core/transport/handle.ex, apps/alchemy_core/lib/alchemy/protocol/handler.ex, apps/alchemy_core/lib/alchemy/protocol/transform.ex, apps/alchemy_core/lib/alchemy/session.ex, apps/alchemy_core/lib/alchemy_core/session/noop.ex, apps/alchemy_core/test/support/test_transport.ex, apps/alchemy_core/test/support/protocol_fixtures.ex, apps/alchemy_core/test/support/pipeline_cases.ex, apps/alchemy_core/test/support/fixture_plugins.ex, apps/alchemy_core/test/support/plugin_startup.ex, apps/alchemy_core/test/connection_lifecycle_test.exs, apps/alchemy_core/test/listener_startup_gate_test.exs, apps/alchemy_core/test/protocol_pipeline_test.exs, apps/alchemy_core/test/telnet_fragmentation_test.exs, apps/alchemy_core/test/frame_size_limit_test.exs, apps/alchemy_core/test/backpressure_test.exs, apps/alchemy_core/test/idle_timeout_test.exs, apps/alchemy_core/test/connection_crash_isolation_test.exs, apps/alchemy_core/test/transport_adapter_swap_test.exs, apps/alchemy_core/test/connection_negotiation_test.exs
+**Covers:** S1, S2, S3, S4, S5, S6, S7, S8, S9, S10, S11, S12, S13, S14, S15
 
-Write the tests against the frozen contracts in Global constraints. Reference not-yet-existing modules through aliases so the suite compiles but fails red. Do not touch `lib/` or `mix.exs`. Write the support modules first:
+First, write the six frozen contract modules exactly as specified in Global constraints:
+- the `AlchemyCore.Transport` behaviour and `Handle` struct, with message shapes documented;
+- `Alchemy.Protocol.Handler`, with `output_transform/1` in `@optional_callbacks`;
+- `Alchemy.Protocol.Transform`;
+- `Alchemy.Session`, with `terminate/2` optional;
+- `AlchemyCore.Session.Noop`.
 
-- **`AlchemyCore.TestTransport`** (`test_transport.ex`) is a distinct in-memory implementation of `AlchemyCore.Transport`; it must not wrap the Thousand Island adapter.
-  - `connect(connection_opts)` builds a `Handle` whose `pid` is a small client process owned by the test, calls `AlchemyCore.Connection.start/2`, and returns a client.
-  - `write(client, bytes)` delivers `{:data, bytes}` and waits for the ack.
-  - `recv(client, timeout)`, `close(client)`, and `await_closed(client, timeout)` cover reading, client close, and observed server close.
-  - `stall(client)` withholds `:sent` replies to simulate a non-reading client.
-  - `child_spec/1` and `listener_port/1` are trivial.
-- **Fixtures** (`protocol_fixtures.ex`):
-  - `AlchemyCore.TestProtocol.Line` implements `Alchemy.Protocol.Handler`. It owns option 230 and accepts `DO 230` by replying `WILL 230`. It sends `{:negotiated, event}` to the `:notify` pid from its opts. It turns lines into `{:test_line, bin}` frames and raises on the line `"crash!"`. It encodes `{:echo, {:test_line, bin}}` as `"<<" <> bin <> ">>\r\n"`.
-  - `AlchemyCore.TestSession` forwards `{:session_started, conn}` and `{:session_frame, conn, frame}` to its `:notify` pid.
-  - `AlchemyCore.TestEchoSession` returns `{:echo, frame}` for every frame, so a peer test can observe the round trip over the socket alone.
-- **Pipeline cases** (`pipeline_cases.ex`): `AlchemyCore.TestPipeline` exposes one driver API (`open/2`, `send_bytes/2`, `recv/2`, `await_closed/2`, `conn_pid/1`) over two drivers.
-  - `:tcp` starts a listener under `start_supervised` on port 0, with resolved handlers and short limits, and talks to it with `:gen_tcp` (`nodelay: true`).
-  - `:test_transport` drives `TestTransport` directly.
-  - It also defines one shared case function per S3–S8 assertion, parameterized by driver.
-  - The S3–S8 files call those functions with `:tcp`, and S13 calls the same functions with `:test_transport`. That makes "pass unchanged" literal.
-- **`fixture_plugins.ex`**: add a `:protocol` fixture manifest that registers `%Registration{type: :protocol_handlers, key: :test_line, module: AlchemyCore.TestProtocol.Line, metadata: []}`.
-- **`plugin_startup.ex`**: add an optional env-override argument (keyword of `{app, key, value}`) applied in the peer before `ensure_all_started`, plus a peer-side helper that returns `AlchemyCore.TcpListener.port()`. Existing T2 call sites must keep working unchanged.
+Add no other `lib/` code. Support modules reference not-yet-existing functions (`AlchemyCore.Connection.*`, `AlchemyCore.TcpListener.start_link/1` and `port/1`, `AlchemyCore.Transport.ThousandIsland`) through `apply/3` or module variables. This lets `MIX_ENV=test mix compile --warnings-as-errors` pass. The new tests must then fail at runtime.
 
-Assert each scenario precisely:
+Support modules:
 
-| Scenario | Assertions |
-|---|---|
-| S1 | Wait for `{:session_started, pid}` and check that `pid` appears in `DynamicSupervisor.which_children(AlchemyCore.ConnectionSupervisor)`. Monitor it and close the client. Assert `{:DOWN, _, _, ^pid, :normal}`, and use `capture_log` to show no error report. |
-| S2 | Boot a peer with the failing `:missing` fixture and override the peer's listener `port` with `Application.fetch_env!(:alchemy_core, :mud_port)`. First assert that this value equals `String.to_integer(System.fetch_env!("MUD_PORT"))`. Assert `{:failed_to_start_child, AlchemyCore.PluginSupervisor, _}`, that the peer has no registered `TcpListener`, and that `:gen_tcp.connect(~c"127.0.0.1", mud_port, [], 500)` returns `{:error, _}`. Before booting, assert that the port is free by binding it and releasing it, so a stray server produces a clear failure instead of a false pass. |
-| S3 | **In-process (`:tcp`):** assert the exact `{:session_frame, _, {:test_line, "hello"}}` and the exact echo bytes. **Peer:** configure the peer with the `:protocol` fixture, `protocol_handlers: [:test_line]`, `TestEchoSession`, and port 0. Connect from the parent to the port the peer reports, and assert that `"hello\r\n"` comes back as `"<<hello>>\r\n"`. This proves registration through #2 end to end. |
-| S4–S6 | Send one byte per `:gen_tcp.send`, with a short `Process.sleep` between sends so the bytes go out as separate TCP segments. Assert the same events, frames, and bytes as the single-write control. S6 also asserts that no `{:negotiated, _}` message arrived. |
-| S7/S8 | Set `max_frame_bytes: 1024` and stream 1 MiB in 8 KiB chunks. Sample `:erlang.process_info(conn, [:memory, :binary])` while streaming, and assert total memory stays below 256 KiB and referenced binary bytes stay below 64 KiB. Assert the truncated frame is exactly 1024 bytes and the connection stays open (S7), or that the server closes the socket (S8). |
-| S9 | Set `max_output_queue_bytes: 65_536`, transport option `send_timeout: 200`, and a small `sndbuf`. Attach a `:telemetry` handler to `[:alchemy, :connection, :slow_client_disconnect]`, never `recv` on the client, and `push` 16 KiB `{:text, _}` messages until the server closes the socket, with an upper bound. Assert exactly one event, with `queued_bytes > limit_bytes` and the matching `connection` pid. |
-| S10 | Run S9 alongside a normal client that keeps round-tripping frames, and assert none of its frames are lost and it is never closed. |
-| S11 | Set `idle_timeout_ms: 300`. Assert the socket is still open at 200 ms and closed by 1 500 ms. |
-| S12 | Send `"crash!"` on connection A. Assert A's pid exits abnormally and is not restarted, that the `AlchemyCore.ConnectionSupervisor` and test listener pids are unchanged and alive, and that connection B still round-trips. |
-| S13 | Run the shared S3–S8 case functions plus the S11 idle case with `:test_transport`. |
+**`AlchemyCore.TestTransport`.** A distinct in-memory implementation of `AlchemyCore.Transport`; it never wraps Thousand Island.
+- `connect(connection_opts)` starts a client process owned by the test, builds a `Handle` whose `pid` is that client, calls `Connection.start/2`, and returns the client.
+- `write(client, bytes)` delivers `{:data, bytes}` and waits for the ack, so each call is one real chunk.
+- `recv(client, timeout)`, `close(client)` and `await_closed(client, timeout)` cover reading, client close and server close.
+- `stall(client)` withholds every later `:sent` reply, which simulates a client that has stopped reading.
+- `child_spec/1` and `listener_port/1` are trivial.
 
-Use `async: false` wherever global supervisors or telemetry are involved. Avoid unbounded sleeps. After this task every new file must compile and fail.
+**Fixtures (`protocol_fixtures.ex`).**
 
-### Task 2. Add Thousand Island and freeze the transport, protocol, and session contracts
+`AlchemyCore.TestProtocol.Line` (`Alchemy.Protocol.Handler`):
+- Owns option 230 and accepts `DO 230` with `WILL 230`.
+- Sends `{:negotiated, event}` to `opts[:notify]` when given; `init([])` must work.
+- Decodes lines to `{:test_line, bin}` and raises on the line `"crash!"`.
+- Encodes `{:echo, {:test_line, bin}}` as `"<<" <> bin <> ">>\r\n"`.
+- Does not define `output_transform/1`.
+
+`AlchemyCore.TestProtocol.Offer` (S14):
+- Owns option 232 and offers `{:will, 232}` from `init/1`.
+- Reports every `negotiate/2` event, including `{:timeout, 232}`, to `opts[:notify]`.
+
+`AlchemyCore.TestProtocol.Gated` (S15):
+- Owns option 231 and answers `DO 231` with `WILL 231`.
+- After that, `output_transform/1` returns `{AlchemyCore.TestProtocol.Bracket, nil}`.
+- `Bracket` implements `Alchemy.Protocol.Transform` by wrapping each chunk as `"[" <> chunk <> "]"`.
+
+`AlchemyCore.TestSession`:
+- `init/2` sends `{:session_started, conn}` to `opts[:notify]` and returns `{:ok, state, []}`.
+- `handle_frame/2` sends `{:session_frame, conn, frame}` and returns `{:ok, state, []}`.
+
+`AlchemyCore.TestEchoSession`:
+- `init/2` returns `{:ok, state, []}`.
+- `handle_frame/2` returns `{:ok, state, [{:echo, frame}]}`.
+
+**Pipeline cases (`pipeline_cases.ex`).** `AlchemyCore.TestPipeline` exposes one driver API (`open/2`, `send_bytes/2`, `recv/2`, `await_closed/2`, `conn_pid/1`) over two drivers:
+- `:tcp` starts a port-0 listener under `start_supervised` and talks to it with `:gen_tcp` (`nodelay: true`). The listener uses `connection: [handlers: [{TestProtocol.Line, notify: self()}], session: {TestSession, notify: self()}, ...]` and every required opt.
+- `:test_transport` drives `TestTransport` with the same opts. It needs no sleeps between fragments.
+
+The driver defaults:
+- `idle_timeout_ms: 10_000`, far above any inter-byte delay;
+- `negotiation_timeout_ms: 5_000`;
+- `max_frame_bytes: 1_024`;
+- `max_output_queue_bytes: 65_536`.
+
+The module defines one shared case function for each of S3–S11, parameterized by driver.
+
+**`fixture_plugins.ex`.** Add a `:protocol` fixture to `@modules` whose `manifest/0` is `TestFixtures.manifest(:protocol, registrations: [TestFixtures.registration(:protocol_handlers, :test_line, :protocol, AlchemyCore.TestProtocol.Line, [])])`.
+
+**`plugin_startup.ex`.** Add `with_peer(configured, loaded, overrides, callback) when is_function(callback, 3)`, leaving the existing 2- and 3-arity clauses unchanged. `overrides` is a list of `{app, key, value}`. After `put_all_env` and before `ensure_all_started`, each value is deep-merged into the peer's existing value: keyword values merge recursively, so `connection:` keeps its sibling keys. Also add a peer-side helper that returns `AlchemyCore.TcpListener.port()`.
+
+Scenario assertions:
+
+| Id | Driver | Assertions |
+|---|---|---|
+| S1 | `:tcp` | Wait for `{:session_started, pid}`. Assert `pid` is in `DynamicSupervisor.which_children(AlchemyCore.ConnectionSupervisor)`. Monitor it, close the client, assert `{:DOWN, _, _, ^pid, :normal}`, and use `capture_log` to show no error report. |
+| S2 | peer | Read `mud_port = Application.fetch_env!(:alchemy_core, :mud_port)` and assert it equals `String.to_integer(System.fetch_env!("MUD_PORT"))`. Precheck: bind and release `mud_port`, failing clearly if it is occupied. Call `with_peer([:missing], [:missing], [{:alchemy_core, AlchemyCore.TcpListener, [port: mud_port]}], cb)`, which deep-merges so `transport`/`connection` survive. Assert the result matches `{:error, {:alchemy_core, {{:shutdown, {:failed_to_start_child, AlchemyCore.PluginSupervisor, _}}, _}}}`, that `listener == nil`, and that `:gen_tcp.connect(~c"127.0.0.1", mud_port, [], 500) == {:error, :econnrefused}`. |
+| S3 | `:tcp` (in-process) | Assert the exact `{:session_frame, _, {:test_line, "hello"}}`. With an echo listener (`TestEchoSession`), assert the exact `"<<hello>>\r\n"` bytes. |
+| S3 | peer | Boot `with_peer([:protocol], [:protocol], [{:alchemy_core, AlchemyCore.TcpListener, [connection: [protocol_handlers: [:test_line], session: AlchemyCore.TestEchoSession]]}], cb)` with port 0 inherited. Connect from the parent to the port the peer reports, and assert `"hello\r\n"` returns `"<<hello>>\r\n"`. This is the end-to-end #2 registration proof. |
+| S4–S6 | `:tcp` | Send one byte per `:gen_tcp.send` with a short sleep between sends. Assert the events, frames and bytes are identical to a single-write control. S6 also asserts no `{:negotiated, _}`. Kernel coalescing can let TCP pass even when reassembly is broken; the `:test_transport` run in S13 and Task 3's split-point tests are the authoritative proof. |
+| S7 | `:tcp` | Use `oversize_policy: :truncate`. Stream a body of 128 × 8 KiB chunks of byte `0x41` only (no CR, LF or `0xFF`). After each chunk, `:erlang.garbage_collect(conn)`, then sample `:erlang.process_info(conn, [:memory, :binary])`. Assert the summed referenced binary size is ≤ `max_frame_bytes + 8_192 + 1_024`, and process memory is < 512 KiB, a ceiling a retained 1 MiB stream breaks. Then send `"\r\n"`. Assert exactly one frame, `{:test_line, bin}` with `byte_size(bin) == 1_024`, and that the socket is still open: a follow-up line round-trips. |
+| S8 | `:tcp` | Use `oversize_policy: :disconnect` and the same `0x41`-only body. Sample with the same bounds until the server closes. Assert closure without ever sending CRLF. |
+| S9 | `:test_transport` | `stall/1` the client. Attach a `:telemetry` handler to `[:alchemy, :connection, :slow_client_disconnect]`. Call `push(conn, {:text, <<0x41::size(16_384 * 8)>>})` in a loop until it returns `{:error, :slow_client}`, with an upper bound of 64 calls. Assert exactly one event with `queued_bytes > limit_bytes`, the matching `connection` pid, and `transport: AlchemyCore.TestTransport`. Assert the client observes closure. |
+| S9 | `:tcp` | The client never calls `recv`. `transport_options: [send_timeout: 30_000]` is longer than the 10 s test bound, so a send timeout cannot pre-empt the queue limit. Push until `{:error, :slow_client}` (upper bound 4 096 pushes). Assert the same single event and that the socket is closed. |
+| S10 | `:test_transport` and `:tcp` | Run the S9 slow client alongside a normal client that completes exactly 20 line round-trips before and after the slow one is torn down. Assert all 20 arrive and the normal client is never closed. |
+| S11 | `:tcp` | Use `idle_timeout_ms: 300`. Record monotonic time at connect, send nothing, and await closure. Assert the elapsed time is between 300 ms and 1 300 ms. |
+| S12 | `:tcp` | Use connections A and B on one port-0 listener with `TestProtocol.Line` and `TestSession`. Monitor A, then send `"crash!"` on A. Assert A's `:DOWN` reason is abnormal and no replacement child appears. Assert the `AlchemyCore.ConnectionSupervisor` and test-listener pids are unchanged and alive, and that B still round-trips. Capture the expected crash log. |
+| S13 | `:test_transport` | Run the shared S3–S8 and S11 case functions unchanged. |
+| S14 | `:test_transport` | Use handlers `[{TestProtocol.Offer, notify: self()}]`, `negotiation_timeout_ms: 200` and `idle_timeout_ms: 5_000`. Assert the client receives `IAC WILL 232` and never replies. Assert `{:negotiated, {:timeout, 232}}` arrives between 200 ms and 1 200 ms. Assert the connection is still alive afterwards and that a line still round-trips. Put this case in `connection_negotiation_test.exs`. |
+| S15 | `:test_transport` | Use handlers `[TestProtocol.Gated]` with `TestEchoSession`. Push `{:text, "a"}` and assert raw `"a"` arrives. Send `IAC DO 231` and assert raw `IAC WILL 231` arrives, not bracketed. Push `{:text, "b"}` and assert `"[b]"` arrives. Put this case in `connection_negotiation_test.exs`. |
+
+Use `async: false` wherever global supervisors or telemetry are involved. Use no unbounded sleeps. Finish with `MIX_ENV=test mix compile --warnings-as-errors` passing, and every new test file failing.
+
+### Task 2. Add the Thousand Island and telemetry dependencies
 **Role:** dev
 **Tier:** pool
 **Wave:** 2
 **Depends on:** 1
-**Files:** apps/alchemy_core/mix.exs, mix.lock, apps/alchemy_core/lib/alchemy_core/transport.ex, apps/alchemy_core/lib/alchemy_core/transport/handle.ex, apps/alchemy_core/lib/alchemy/protocol/handler.ex, apps/alchemy_core/lib/alchemy/protocol/transform.ex, apps/alchemy_core/lib/alchemy/session.ex, apps/alchemy_core/lib/alchemy_core/session/noop.ex
-**Covers:** S3, S13
+**Files:** apps/alchemy_core/mix.exs, mix.lock
+**Covers:** S1, S9
 
-Add `{:thousand_island, "~> 1.4"}` and an explicit `{:telemetry, "~> 1.0"}` to `alchemy_core` deps, run `mix deps.get`, and commit `mix.lock`. Then define, exactly as specified in Global constraints:
-- the `AlchemyCore.Transport` behaviour and `Handle` struct, including the documented message shapes;
-- the `Alchemy.Protocol.Handler` behaviour, with `output_transform/1` as an `@optional_callbacks`;
-- the `Alchemy.Protocol.Transform` behaviour (`transform(iodata, state) :: {iodata, state}`);
-- the `Alchemy.Session` behaviour, with `terminate/2` optional;
-- `AlchemyCore.Session.Noop`.
-
-Document every callback and the one-handler-per-option rule. Add no runtime behavior. Run `mix compile --warnings-as-errors`. After this task, Task 1's support modules should compile without undefined-behaviour warnings.
+Add `{:thousand_island, "~> 1.4"}` and an explicit `{:telemetry, "~> 1.0"}` to the `alchemy_core` deps. Run `mix deps.get` and commit `mix.lock`. Confirm the resolved `thousand_island` is 1.4.x (written against 1.4.3) and that `MIX_ENV=test mix compile --warnings-as-errors` still passes. Add no code.
 
 ### Task 3. Implement the base Telnet parser and encoder
 **Role:** dev
@@ -243,39 +381,45 @@ Document every callback and the one-handler-per-option rule. Add no runtime beha
 **Files:** apps/alchemy_core/lib/alchemy_core/telnet/parser.ex, apps/alchemy_core/lib/alchemy_core/telnet/encoder.ex, apps/alchemy_core/test/telnet_parser_test.exs
 **Covers:** S4, S5, S6, S7, S8
 
-Implement the pure `AlchemyCore.Telnet.Parser` and `AlchemyCore.Telnet.Encoder` from "Base Telnet parser and limits". Keep them free of process, transport, and plugin dependencies. In `telnet_parser_test.exs`, add unit tests that feed every split point of these inputs one at a time:
-- `IAC DO opt`;
-- `IAC SB opt ... IAC IAC ... IAC SE`;
-- `text CR LF`;
-- `text 255 255 text CR LF`;
-- `CR NUL`.
+Implement the pure `AlchemyCore.Telnet.Parser` and `AlchemyCore.Telnet.Encoder` from "Base Telnet parser and limits". They must have no process, transport or plugin dependencies.
 
-Each split must produce events identical to the unsplit feed. Also test both oversize policies on the line buffer and the SB buffer, and that a parser's retained binary stays bounded after it is fed a large chunk (`:binary.referenced_byte_size/1` stays at or below `max_frame_bytes` plus a small constant). The socket-level S4–S8 tests stay red until Task 4.
+In `telnet_parser_test.exs`, add unit tests that feed every split point of each of these inputs and assert events identical to the unsplit feed:
+- `IAC DO opt`
+- `IAC SB opt ... IAC IAC ... IAC SE`
+- `text CR LF`
+- `text 255 255 text CR LF`
+- `CR NUL`
+
+Also test:
+- both oversize policies on the line buffer and the SB buffer, with truncation emitting only at the terminator;
+- the retained-binary bound: after a feed of a large `0x41` chunk, `:binary.referenced_byte_size/1` of the parser's buffer is ≤ `max_frame_bytes`.
+
+The socket-level S4–S8 tests stay red until Task 4.
 
 ### Task 4. Build the connection process and dynamic connection supervisor
 **Role:** dev
 **Tier:** pool
 **Wave:** 3
 **Depends on:** 1, 2, 3
-**Files:** apps/alchemy_core/lib/alchemy_core/connection.ex, apps/alchemy_core/lib/alchemy_core/connection/negotiation.ex, apps/alchemy_core/lib/alchemy_core/connection/output_queue.ex, apps/alchemy_core/lib/alchemy_core/connection_supervisor.ex, apps/alchemy_core/test/connection_negotiation_test.exs
-**Covers:** S3, S4, S5, S6, S7, S8, S9, S11, S12, S13
+**Files:** apps/alchemy_core/lib/alchemy_core/connection.ex, apps/alchemy_core/lib/alchemy_core/connection/negotiation.ex, apps/alchemy_core/lib/alchemy_core/connection/output_queue.ex, apps/alchemy_core/lib/alchemy_core/connection_supervisor.ex
+**Covers:** S3, S4, S5, S6, S7, S8, S9, S10, S11, S12, S13, S14, S15
 
-Convert `ConnectionSupervisor` to a `DynamicSupervisor` while keeping its name and child ID. Implement `AlchemyCore.Connection` exactly as specified in "Connection process":
-- option validation, the inbound and outbound paths, handler dispatch, and the session callbacks;
-- negotiation with RFC 1143-style loop avoidance, per-option timeouts, and the post-negotiation transform gate, all kept in `negotiation.ex`;
-- the bounded output queue with one write in flight and the slow-client telemetry, kept in `output_queue.ex`;
+Convert `ConnectionSupervisor` to a `DynamicSupervisor`, keeping its name and child ID.
+
+Implement `AlchemyCore.Connection` exactly as specified in "Connection process":
+- opt validation;
+- the inbound and outbound paths and handler dispatch;
+- session callbacks, with `terminate/2` guarded;
+- `push/2` as a call with the specified replies;
+- monitoring `handle.pid`;
 - the idle timer;
-- the `:normal` / `{:shutdown, _}` exit reasons.
+- the `:normal` and `{:shutdown, _}` stop reasons.
 
-The connection must reference transports only through `handle.adapter`. It must ack each inbound chunk only after it finishes processing that chunk, and it must never block waiting on the transport.
+`negotiation.ex` holds RFC 1143-style loop avoidance, the per-option timers (S14), and the transform gate with its ordering and guarded `output_transform/1` call (S15). `output_queue.ex` holds the bounded queue (one write in flight, overflow counted) and the single slow-client telemetry emission.
 
-Make S13 (`transport_adapter_swap_test.exs`) green with `TestTransport`. Do not edit Task 1's scenario tests. Negotiation timeouts and the transform gate have no QA scenario. Cover them with unit tests in a new file, `connection_negotiation_test.exs`, which drives `TestTransport` with an inline handler. The tests must show the following:
-- an unanswered `WILL` offer delivers `{:timeout, opt}` after `negotiation_timeout_ms`;
-- the connection stays open after that timeout;
-- a transform that `output_transform/1` returns applies only to bytes queued after the accepting `negotiate/2` call;
-- an unowned `DO x` gets `WONT x` exactly once.
+Reference transports only through `handle.adapter`. Ack each inbound chunk only after it has been processed. Never block on the transport.
 
-Run `mix compile --warnings-as-errors`, the S13 file, and the new file. The socket-driven files stay red until Task 5.
+Run `MIX_ENV=test mix compile --warnings-as-errors`. Then run `transport_adapter_swap_test.exs`, `connection_negotiation_test.exs`, and the `:test_transport` cases of `backpressure_test.exs`; all must be green. Do not edit Task 1's tests. The `:tcp` cases stay red until Task 5.
 
 ### Task 5. Add the Thousand Island adapter and the gated listener
 **Role:** dev
@@ -285,22 +429,29 @@ Run `mix compile --warnings-as-errors`, the S13 file, and the new file. The sock
 **Files:** apps/alchemy_core/lib/alchemy_core/transport/thousand_island.ex, apps/alchemy_core/lib/alchemy_core/transport/thousand_island/handler.ex, apps/alchemy_core/lib/alchemy_core/tcp_listener.ex, config/config.exs, config/runtime.exs, apps/alchemy_runtime/test/release_smoke_test.exs
 **Covers:** S1, S2, S3, S4, S5, S6, S7, S8, S9, S10, S11, S12
 
-Implement `AlchemyCore.Transport.ThousandIsland` and its handler as specified in "Transport adapter boundary":
-- `read_timeout: :infinity`;
-- the selective-receive ack in `handle_data`;
-- handler-owned blocking sends bounded by `send_timeout`;
-- `close/1` usable from any process;
-- socket close when the connection process goes `:DOWN`;
-- `listener_port/1` via `ThousandIsland.listener_info/1`.
+Implement `AlchemyCore.Transport.ThousandIsland` and its handler using the 1.4.3 shapes in "Transport adapter boundary":
+- always pass `port:` and `read_timeout: :infinity`;
+- `listener_port/1` unwraps `{:ok, {ip, port}}`;
+- `handle_data/3` does the selective-receive ack, then returns `{:continue, state}`;
+- `handle_close/2` and `handle_error/3` send `:closed`;
+- `handle_info/2` handles writes and connection `:DOWN`, with `{socket, user_state}` state and a `socket.read_timeout` return;
+- `close/1` is callable from any process.
 
-Rewrite `AlchemyCore.TcpListener` as described in "Listener and configuration": a registered `Supervisor` with the plugin-gate check, handler-key resolution, the option-overlap check, connection opt validation, and `port/1`. Add the committed `config.exs` block and the `MUD_PORT` handling in `runtime.exs`, which is required in every env and binds `0` in `:test`.
+Rewrite `AlchemyCore.TcpListener` as described in "Listener and configuration":
+- a registered `Supervisor` with the plugin-gate check;
+- deep-merged opts;
+- registry key resolution plus resolved `handlers`;
+- the overlap check and opt validation;
+- `port/1`.
+
+Add the committed `config.exs` block and the `MUD_PORT` handling in `runtime.exs` (required in every env, `0` in `:test`).
 
 Update `release_smoke_test.exs`:
 - pass `MUD_PORT` from the environment;
 - keep `listener_alive` and the ten child IDs;
 - replace `listener_ports == 0` / `listener_sockets == 0` with a successful `:gen_tcp.connect` to `MUD_PORT` while the release runs.
 
-Confirm the existing T2 peer tests still pass. They copy `port: 0` from the parent env. Run the full suite with `set -a; . ./.env.worktree; set +a; mix test`, then `mix compile --warnings-as-errors` and `mix format`. All of S1–S13 and every T29/T2 test must pass.
+Confirm the T2 peer tests still pass, since they inherit `port: 0`. Run `set -a; . ./.env.worktree; set +a; mix test`, `MIX_ENV=test mix compile --warnings-as-errors` and `mix format`. All of S1–S15 and every T29/T2 test must pass.
 
 ### Task 6. Document the socket server
 **Role:** tech-writer
@@ -310,14 +461,14 @@ Confirm the existing T2 peer tests still pass. They copy `port: 0` from the pare
 **Files:** README.md
 **Covers:** S2, S3, S9
 
-Update `README.md`:
+Update `README.md` to:
 - remove the "listener is a placeholder" wording;
 - document `MUD_PORT`: required, no default, bound to `0` under `mix test`;
-- document the startup gate: no port opens if plugin registration fails;
-- describe the transport adapter boundary, and how to swap adapters by setting `transport`;
-- add a short `Alchemy.Protocol.Handler` example registered as `:protocol_handlers`, and configured through `connection: [protocol_handlers: [...]]`;
-- describe the `Alchemy.Session` behaviour (implemented by #17);
+- state that no port opens if plugin registration fails;
+- describe the transport adapter boundary and swapping `transport`;
+- give a short `Alchemy.Protocol.Handler` example, registered as `:protocol_handlers` and enabled with `connection: [protocol_handlers: [...]]`, including the negotiation timeout and the post-negotiation transform gate;
+- describe the `Alchemy.Session` behaviour, which #17 implements;
 - describe every connection limit and the oversize policies;
-- document the telemetry event `[:alchemy, :connection, :slow_client_disconnect]` with its measurements and metadata.
+- document `[:alchemy, :connection, :slow_client_disconnect]` with its measurements and metadata.
 
 Do not touch code or tests.
