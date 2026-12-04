@@ -15,7 +15,8 @@ defmodule AlchemyCore.TestFixtures do
     crash: AlchemyCore.TestFixtures.Crash,
     crash_first: AlchemyCore.TestFixtures.CrashFirst,
     duplicate_id: AlchemyCore.TestFixtures.DuplicateId,
-    malformed: AlchemyCore.TestFixtures.Malformed
+    malformed: AlchemyCore.TestFixtures.Malformed,
+    improper_requires: AlchemyCore.TestFixtures.ImproperRequires
   }
 
   def app(name), do: :"alchemy_fixture_#{name}"
@@ -198,6 +199,13 @@ defmodule AlchemyCore.TestFixtures do
 
   defmodule Malformed do
     def manifest, do: %{id: :malformed, requires: "invalid"}
+  end
+
+  defmodule ImproperRequires do
+    def manifest do
+      base = AlchemyCore.TestFixtures.manifest(:improper_requires)
+      %{base | requires: [:a | :tail]}
+    end
   end
 end
 

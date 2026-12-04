@@ -22,6 +22,17 @@ defmodule AlchemyCore.PluginLoaderValidationTest do
     assert inspect(error) =~ "malformed"
   end
 
+  test "an improper requires list is a malformed manifest" do
+    TestFixtures.load([:improper_requires])
+
+    assert {:error, error} =
+             apply(AlchemyCore.PluginLoader, :load, [[TestFixtures.app(:improper_requires)]])
+
+    assert error.__struct__ == AlchemyCore.PluginLoader.Error
+    assert match?({:malformed_manifest, _kind}, error.reason)
+    assert :improper_requires in error.plugins
+  end
+
   test "a configured application without an app spec is rejected" do
     assert {:error, error} =
              apply(AlchemyCore.PluginLoader, :load, [[:alchemy_fixture_no_app_spec]])

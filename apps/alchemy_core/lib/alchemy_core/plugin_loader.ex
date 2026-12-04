@@ -260,12 +260,18 @@ defmodule AlchemyCore.PluginLoader do
 
   defp valid_fields?(%Manifest{} = manifest) do
     valid_id?(manifest.id) and is_binary(manifest.version) and valid_requires?(manifest.requires) and
-      valid_version?(manifest.contract_version) and is_list(manifest.registrations) and
-      is_list(manifest.children)
+      valid_version?(manifest.contract_version) and proper_list?(manifest.registrations) and
+      proper_list?(manifest.children)
   end
 
-  defp valid_requires?(requires) when is_list(requires), do: Enum.all?(requires, &valid_id?/1)
-  defp valid_requires?(_requires), do: false
+  # is_list/1 is true for improper lists. Reject those before Enum walks them.
+  defp valid_requires?(requires) do
+    proper_list?(requires) and Enum.all?(requires, &valid_id?/1)
+  end
+
+  defp proper_list?([]), do: true
+  defp proper_list?([_head | tail]), do: proper_list?(tail)
+  defp proper_list?(_term), do: false
 
   defp valid_version?(version), do: is_integer(version) and version > 0
 
