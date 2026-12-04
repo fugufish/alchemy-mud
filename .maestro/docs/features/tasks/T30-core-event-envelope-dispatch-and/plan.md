@@ -118,9 +118,15 @@ Rejected: dispatching sync handlers in the caller's process with a per-target lo
 
 Each async subscription gets one `AlchemyCore.EventBus.Subscriber` worker under `SubscriberSupervisor`, started with `restart: :temporary`.
 
-When `Subscriptions` creates a subscription, it gives the subscription an incarnation `ref` (`make_ref/0`) and a 1-slot `:atomics` counter. The counter holds the number of events queued for the subscriber plus the one in progress. Both are stored in the snapshot entry. The worker's start arguments are the subscription, its `ref` and its counter.
+**Incarnations.** Every worker start creates a new incarnation. `Subscriptions` creates a fresh `ref` (`make_ref/0`) and a fresh 1-slot `:atomics` counter, which starts at 0, for every worker it starts: the first start, each restart after a crash, and each plugin re-install. A counter or `ref` is never shared by two incarnations. The counter holds the number of events queued for that incarnation plus the one in progress. The snapshot entry holds the current incarnation's `ref` and counter. The worker's start arguments are the subscription, its `ref` and its counter.
 
-The worker registers itself through `AlchemyCore.Registry` with a `:via` name under the key `{AlchemyCore.EventBus.Subscriber, ref}`. Its `init/1` only resets the counter to 0 and returns. It never calls `Subscriptions`. That rules out a deadlock, because `Subscriptions` can call `DynamicSupervisor.start_child/2` from its own `init/1` or from a `handle_call` while the worker's `init/1` finishes on its own. The snapshot holds no pid. Route workers resolve the worker with `Registry.lookup(AlchemyCore.Registry, {Subscriber, ref})` each time they enqueue. A restarted worker re-registers under the same `ref`, so the new pid is picked up without anyone calling back into `Subscriptions`.
+The worker registers itself through `AlchemyCore.Registry` with a `:via` name under the key `{AlchemyCore.EventBus.Subscriber, ref}`. Its `init/1` just stores its arguments and returns. The counter is already fresh, so `init/1` does not touch it, and it never calls `Subscriptions`. That rules out a deadlock, because `Subscriptions` can call `DynamicSupervisor.start_child/2` from its own `init/1` or from a `handle_call` while the worker's `init/1` finishes on its own. The snapshot holds no pid. Route workers resolve the worker with `Registry.lookup(AlchemyCore.Registry, {Subscriber, ref})` each time they enqueue. A dead worker's registry entry is removed automatically when it exits. A restarted worker registers under its new incarnation's `ref`, and `Subscriptions` publishes that `ref` in the next snapshot. The new pid is therefore picked up without anyone calling back into `Subscriptions`.
+
+**Lookup-to-send race.** A route worker reads a snapshot entry, resolves the pid, increments that entry's counter, and sends. If the worker dies at any point in that sequence, the increment and the message both belong to the dead incarnation. Its counter is discarded with it, and the message to a dead pid is lost, just as events already queued in a crashed worker are lost.
+
+The new incarnation's counter is never touched by a stale entry, so a leaked increment can never make a healthy worker look full. Between the crash and the new snapshot, routes still hold the old `ref`. Its registry lookup finds nothing, so those events are dropped with `reason: :unavailable`.
+
+Rejected: keeping the `ref` and counter across restarts and resetting the counter in `init/1`. A route could resolve the old pid, the old worker could die, the new `init/1` could reset the counter, and then the route would increment that counter and send to the dead pid. That count would never be decremented, so the worker would be permanently short of capacity, and with a small `queue_limit` every later event would be dropped as `:full`. Rejected: keying counters by pid in a shared table. A dead pid's counter would then have to be cleaned up on every crash.
 
 **Enqueue.** The route worker enqueues after the sync chain succeeds. If no worker is registered under the `ref`, because it is restarting or being replaced, the event is dropped and the `:dropped` telemetry event fires with `reason: :unavailable`. Otherwise the route worker calls `:atomics.add_get(ref, 1, 1)`. If the result is `<= queue_limit`, it sends `{:event, event}` to the worker. Otherwise it decrements the counter back and drops the event. The worker decrements the counter after each event, whether the handler succeeded or failed. The mailbox therefore holds at most `queue_limit - 1` events while one is being handled, and never more than `queue_limit` (S7).
 
@@ -134,7 +140,7 @@ The worker registers itself through `AlchemyCore.Registry` with a `:via` name un
 
 - `Subscriptions` monitors every subscriber worker it starts. It gets the pid when `start_child/2` returns.
 - On a `:DOWN` with reason `:normal` or `:shutdown`, `Subscriptions` does nothing, because it stopped that worker itself.
-- On any other reason, it records the crash time in that subscription's crash budget: at most `3` restarts within `5_000` ms, set as module attributes. While the subscription is within budget, `Subscriptions` restarts the worker from `handle_info` with the same `ref` and counter, and the new `init/1` resets the counter to 0. That is correct because the old mailbox died with the old process.
+- On any other reason, it records the crash time in that subscription's crash budget: at most `3` restarts within `5_000` ms, set as module attributes. While the subscription is within budget, `Subscriptions` restarts the worker from `handle_info` as a new incarnation, with a fresh `ref` and a fresh counter. Once `start_child/2` returns, it publishes the new `ref` and counter in one snapshot update. The old mailbox died with the old process, and the old counter is dropped.
 - Once the budget is exceeded, the subscription is marked `:failed` and no worker is started. A new snapshot without it is published. `Subscriptions` emits `[:alchemy, :event_bus, :subscriber, :disabled]` with metadata `%{subscription_id, owner, crashes, reason}` and calls `Logger.error`.
 
 A disabled plugin subscription stays disabled until the next `install_plugin_handlers/1`, or until the bus restarts. A disabled runtime subscription stays disabled until its owner unsubscribes and subscribes again.
@@ -199,6 +205,7 @@ Rejected: passing a context argument to every emit. It is easy to forget and cha
 - Each async subscriber has at most `queue_limit` in-flight events. Beyond that, the newest event is dropped with a telemetry event, and dispatch does not fail.
 - A handler exception never kills a route worker, a subscriber worker or the bus.
 - A subscriber in a crash loop is disabled once it has used its own budget (3 restarts in 5 s). Subscriber and route workers are `:temporary`, so their crashes never count against any supervisor's restart intensity.
+- Every subscriber worker incarnation has its own fresh `ref` and counter. A stale snapshot entry can only change a dead incarnation's counter.
 - Subscriber `init/1` never calls `Subscriptions`. `Subscriptions` is the only writer of the ETS table and publishes one complete snapshot per change, so readers see an old set or a new set, never a partial one.
 - Every emitted event inherits `correlation_id` from its causing event and gets `causation_id` = that event's `id`. A root event has `correlation_id = id` and `causation_id = nil`.
 - The root child list and `manifest.ex` are unchanged.
@@ -242,6 +249,14 @@ Write the tests against the API frozen in Global constraints. Use `apply/3` or m
   - After that, dispatch further events. Assert the killer never runs again and that the healthy subscriber still receives every event.
   - Assert all four recorded pids are unchanged and alive.
   - Assert that no child of `SubscriberSupervisor` is registered under the killer's subscription.
+- **S7, incarnation race.** This is a supporting test in `event_bus_async_subscribers_test.exs`, and it drives the lookup-to-send race step by step.
+  1. Subscribe an async subscriber with `queue_limit: 2`. Its handler forwards `{:got, n}` to the test. If the payload says `kill`, it instead reports `self()` and calls `Process.exit(self(), :kill)`.
+  2. Read the old snapshot entry with `Subscriptions.match/1`, and resolve the old pid with `Subscriber.resolve/1`.
+  3. Dispatch a `kill` event. Wait until a new snapshot shows a different `ref` and a different counter for that subscription, and until `Subscriber.resolve/1` returns a live pid that differs from the old one.
+  4. Simulate stale routes: call `Subscriber.deliver(old_entry, old_pid, event)` five times. That is more than `queue_limit`.
+  5. Assert that the old counter's value has no effect on the new one: the new counter still reads 0.
+  6. Dispatch 2 normal events, one at a time, waiting for each `{:got, n}` before the next. Assert both arrive and that no `:dropped` event with `reason: :full` fires for them.
+  7. Run steps 2–6 a second time. This proves the bound is still enforced on the new incarnation and never leaks across a restart. The test stays within the crash budget of 3.
 - **S7.** Subscribe async with `queue_limit: 5`. The handler sends `{:blocked, self()}` and waits for `:release`. Dispatch one event and receive `:blocked` to get the worker pid. Then dispatch 30 more events, checking `Process.info(pid, :message_queue_len) <= 5` after each one. Assert exactly 26 `:dropped` telemetry events with `reason: :full`, because the bound counts the one in progress. Release the worker and assert exactly 5 events were handled in total.
 - **S8.** This runs in the peer through `TestPluginStartup.with_peer/2`. Fixture plugins `:event_a` and `:event_b` each declare a sync `:event_handlers` registration. `event_a` uses key `{:event_a, :listener}` and filter `%{type: :fixture_a_event}`. `event_b` uses filter `%{type: :fixture_b_event}`. Each handler returns `{:ok, plugin_id}`. In the peer, `dispatch/1` an `:fixture_a_event` and assert `results == [{{:plugin, :event_a, {:event_a, :listener}}, :event_a}]`. Add a non-scenario case: fixtures `:same_filter_a` and `:same_filter_b` declare identical non-exclusive filters with distinct keys. Assert that boot succeeds and that both run in `{order, id}` order.
 - **S9.** Fixtures `:exclusive_a` and `:exclusive_b` declare distinct keys with the same `exclusive: :fixture_resolver`. `PluginLoader.load/1` returns an error with `reason: {:duplicate_exclusive_key, :event_handlers}`, sorted plugins `[:exclusive_a, :exclusive_b]`, and `key: :fixture_resolver`. Peer boot fails with an `inspect` that names all three, and the listener stays `nil`.
@@ -278,7 +293,7 @@ The `Alchemy.Event.new/1` assertions in S1, S2 and S11 pass after this task. The
 **Covers:** S5, S6, S7, S10
 
 1. In `mix.exs`, add only `{:telemetry, "~> 1.3"}` to `deps`. Do not touch any other line, because T33 edits this file too.
-2. `Subscription`: the struct `id, owner, filter, mode, order, handler, config, queue_limit, exclusive, ref, counter, status`. `ref` is the incarnation reference used for the registry name of the subscription's worker. `status` is `:active` or `:failed`. The struct holds no pid. Add:
+2. `Subscription`: the struct `id, owner, filter, mode, order, handler, config, queue_limit, exclusive, ref, counter, status`. `ref` and `counter` belong to the current worker incarnation, and both are replaced on every worker start. `ref` is used for that worker's registry name. `status` is `:active` or `:failed`. The struct holds no pid. Add:
    - `new/1`, which validates a runtime spec. `handler` is a module implementing `Alchemy.EventHandler` or a 1-arity function, and functions are allowed only at runtime.
    - `validate_registration/1` and `from_registration/1`, with the metadata rules of decision 4. These return tagged errors for the loader.
    - `matches?/2`.
@@ -288,13 +303,17 @@ The `Alchemy.Event.new/1` assertions in S1, S2 and S11 pass after this task. The
 4. `Subscriptions`: a `GenServer` that owns the `:protected` named ETS table, which holds the single `{:snapshot, ...}` object from decision 2.
    - It serializes `subscribe`, `unsubscribe` and `install_plugin_handlers`. Install follows the four ordered steps in decision 4. It enforces unique ids, rejects the reserved `{:plugin, _, _}` shape for runtime ids, and checks exclusive conflicts.
    - Every change builds a full new snapshot and publishes it with one `:ets.insert/2`.
-   - It starts each subscriber worker under `SubscriberSupervisor` with `restart: :temporary`, passing the subscription, its `ref` and its counter. It monitors the worker and applies the crash budget from decision 3 in `handle_info({:DOWN, ...})`: restart while within budget; otherwise mark the subscription `:failed`, republish the snapshot, and emit `:disabled` telemetry and `Logger.error`.
+   - It starts each subscriber worker under `SubscriberSupervisor` with `restart: :temporary`, passing the subscription and a fresh `ref` and `:atomics` counter for this incarnation. It monitors the worker and applies the crash budget from decision 3 in `handle_info({:DOWN, ...})`. While within budget, it restarts the worker as a new incarnation with a fresh `ref` and counter, then publishes them in one snapshot update. Over budget, it marks the subscription `:failed` and stops. Specifically, mark the subscription `:failed`, republish the snapshot, and emit `:disabled` telemetry and `Logger.error`.
    - Its `init/1` terminates any leftover `SubscriberSupervisor` children. It then restores plugin subscriptions from `PluginRegistry.all(:event_handlers)` when Task 5's function exists. Until then, guard that call with `function_exported?/3`, and remove the guard in Task 5.
    - Add a `match/1` read function that reads the snapshot with one `:ets.lookup/2`. Route workers call it directly, without a call to `Subscriptions`.
 5. `Subscriber`: the async worker. It is registered through `AlchemyCore.Registry` with a `:via` name under `{AlchemyCore.EventBus.Subscriber, ref}`, and it implements the `:atomics` bound of decision 3.
-   - Its `init/1` only resets the counter to 0. It must never call `Subscriptions`, because `Subscriptions` may be inside `start_child/2` waiting for that `init/1` to return.
+   - Its `init/1` only stores its arguments, and it never resets or shares a counter. It must never call `Subscriptions`, because `Subscriptions` may be inside `start_child/2` waiting for that `init/1` to return.
    - On a handler failure it emits `:failed` telemetry and calls `Logger.error`. It decrements the counter after every event.
-   - Also add an `enqueue/2` helper for route workers. It resolves the worker with `Registry.lookup/2` and emits `:dropped` telemetry with `reason: :full` or `reason: :unavailable`.
+   - Also add an `enqueue/2` helper for route workers. It takes the snapshot entry and the event, and it is built from two public steps so tests can drive the race:
+     - `resolve(entry)` → `{:ok, pid} | :error`, using `Registry.lookup/2`;
+     - `deliver(entry, pid, event)`, which does the bounded increment against that entry's counter, then sends.
+     
+     It emits `:dropped` telemetry with `reason: :full` or `reason: :unavailable`.
 
 S5–S7 and S10 stay red until Task 4 wires dispatch. Run `mix compile --warnings-as-errors` and `mix format`.
 
