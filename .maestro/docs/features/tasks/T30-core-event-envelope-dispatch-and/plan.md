@@ -60,11 +60,25 @@ Rejected: a per-type payload schema registry. Nothing in #30 defines payload sch
 
 ### 2. Per-route serial dispatch
 
-`AlchemyCore.EventBus` becomes a `Supervisor` with the same module name, registered name and root child id. Its strategy is `:one_for_all`, because its children share subscription state. Children, in start order:
+`AlchemyCore.EventBus` becomes a `Supervisor` with the same module name, registered name and root child id. Its strategy is `:rest_for_one`, using the bus's default restart intensity. Children, in start order:
 
-1. `AlchemyCore.EventBus.SubscriberSupervisor`: a `DynamicSupervisor` for async subscriber workers.
-2. `AlchemyCore.EventBus.RouteSupervisor`: a `DynamicSupervisor` for route workers, with `restart: :temporary` children.
-3. `AlchemyCore.EventBus.Subscriptions`: a `GenServer` that owns the `:protected` named ETS table `AlchemyCore.EventBus.Subscriptions`. It starts last so its `init/1` can start subscriber workers when it restores subscriptions (see 4).
+1. `AlchemyCore.EventBus.SubscriberSupervisor`: a `DynamicSupervisor` for async subscriber workers. Its children are `restart: :temporary`. The supervisor never restarts them; `Subscriptions` decides whether to restart a crashed worker (see 3).
+2. `AlchemyCore.EventBus.Subscriptions`: a `GenServer` that owns the `:protected` named ETS table `AlchemyCore.EventBus.Subscriptions`, the subscription snapshot (see below), and the per-subscription crash budgets.
+3. `AlchemyCore.EventBus.RouteSupervisor`: a `DynamicSupervisor` for route workers. Its children are `restart: :temporary`.
+
+**Why `:rest_for_one`.** Each child depends only on the children before it. Route workers read the snapshot that `Subscriptions` owns, and `Subscriptions` starts workers under `SubscriberSupervisor`.
+
+- If `Subscriptions` crashes, its ETS table goes with it. The bus restarts `Subscriptions` and every route worker, and in-flight callers get `{:error, {:route_down, reason}}`. The new `Subscriptions.init/1` first terminates every child that is still running under `SubscriberSupervisor`, then restores the plugin subscriptions (see 4).
+- If `SubscriberSupervisor` crashes, everything restarts.
+- If a route worker or a subscriber worker crashes, nothing else restarts.
+
+Both dynamic supervisors have only `:temporary` children, so a crashing worker never counts against the restart intensity of either dynamic supervisor or of the bus. Only a bug in `Subscriptions` or in a `DynamicSupervisor` itself can reach the bus's intensity, and from there `AlchemyCore.Supervisor`'s.
+
+Rejected: `:one_for_all`. A bug in a single route worker would then wipe every subscription and subscriber. Rejected: permanent subscriber workers under the default `DynamicSupervisor` intensity. One subscriber in a crash loop would exhaust that intensity and take the whole bus subtree down with it.
+
+**Snapshot.** The ETS table holds exactly one object, `{:snapshot, %{version: n, sync: [...], async: [...]}}`. `sync` is pre-sorted by `{order, id}`. Every change builds a complete new snapshot in `Subscriptions` and publishes it with a single `:ets.insert/2`. The changes are subscribe, unsubscribe, plugin install and disabling a failed subscriber. Route workers read the snapshot with one `:ets.lookup/2` per event, so a dispatch sees either the whole old set or the whole new set, never a partial set. `Subscriptions` is the only writer, so writes are serialized. Subscriptions that are disabled or failed are left out of the published snapshot.
+
+Rejected: one ETS row per subscription. A multi-row replace is not atomic for readers. Rejected: `:persistent_term`. Every update triggers a global GC scan, and runtime subscriptions (#31/#32) will change often.
 
 **Routes.** An event's route is `{:target, target}` or `{:topic, topic}`. Each route has one `AlchemyCore.EventBus.Route` worker. The worker registers through the existing `AlchemyCore.Registry` (unique keys) under `{AlchemyCore.EventBus.Route, route}`, using a `:via` tuple. When two first submitters race, `DynamicSupervisor.start_child` returns `{:error, {:already_started, pid}}`, and that pid is used.
 
@@ -102,17 +116,30 @@ Rejected: dispatching sync handlers in the caller's process with a per-target lo
 
 ### 3. Async subscribers and overflow policy
 
-Each async subscription gets one `AlchemyCore.EventBus.Subscriber` worker under `SubscriberSupervisor`. The worker has `restart: :permanent`, and the `DynamicSupervisor` keeps its default intensity. The subscription stores the worker pid and a 1-slot `:atomics` counter. The counter holds the number of events queued for the subscriber plus the one in progress.
+Each async subscription gets one `AlchemyCore.EventBus.Subscriber` worker under `SubscriberSupervisor`, started with `restart: :temporary`.
 
-**Enqueue.** The route worker enqueues after the sync chain succeeds. It calls `:atomics.add_get(ref, 1, 1)`. If the result is `<= queue_limit`, it sends `{:event, event}` to the worker. Otherwise it decrements the counter back and drops the event. The worker decrements the counter after each event, whether the handler succeeded or failed. The mailbox therefore holds at most `queue_limit - 1` events while one is being handled, and never more than `queue_limit` (S7).
+When `Subscriptions` creates a subscription, it gives the subscription an incarnation `ref` (`make_ref/0`) and a 1-slot `:atomics` counter. The counter holds the number of events queued for the subscriber plus the one in progress. Both are stored in the snapshot entry. The worker's start arguments are the subscription, its `ref` and its counter.
 
-**Overflow policy: drop the newest and emit a metric.** The event that would exceed the bound is dropped. The bus emits `[:alchemy, :event_bus, :subscriber, :dropped]` with measurements `%{count: 1, queue_len: n}` and metadata `%{subscription_id, owner, event_id, type, limit}`. Dispatch still succeeds, because async subscribers are best effort and a slow subscriber must not change a command's result. Drops are not logged one by one, because logging every drop would produce unbounded log volume.
+The worker registers itself through `AlchemyCore.Registry` with a `:via` name under the key `{AlchemyCore.EventBus.Subscriber, ref}`. Its `init/1` only resets the counter to 0 and returns. It never calls `Subscriptions`. That rules out a deadlock, because `Subscriptions` can call `DynamicSupervisor.start_child/2` from its own `init/1` or from a `handle_call` while the worker's `init/1` finishes on its own. The snapshot holds no pid. Route workers resolve the worker with `Registry.lookup(AlchemyCore.Registry, {Subscriber, ref})` each time they enqueue. A restarted worker re-registers under the same `ref`, so the new pid is picked up without anyone calling back into `Subscriptions`.
+
+**Enqueue.** The route worker enqueues after the sync chain succeeds. If no worker is registered under the `ref`, because it is restarting or being replaced, the event is dropped and the `:dropped` telemetry event fires with `reason: :unavailable`. Otherwise the route worker calls `:atomics.add_get(ref, 1, 1)`. If the result is `<= queue_limit`, it sends `{:event, event}` to the worker. Otherwise it decrements the counter back and drops the event. The worker decrements the counter after each event, whether the handler succeeded or failed. The mailbox therefore holds at most `queue_limit - 1` events while one is being handled, and never more than `queue_limit` (S7).
+
+**Overflow policy: drop the newest and emit a metric.** The event that would exceed the bound is dropped. The bus emits `[:alchemy, :event_bus, :subscriber, :dropped]` with measurements `%{count: 1, queue_len: n}` and metadata `%{subscription_id, owner, event_id, type, limit, reason: :full | :unavailable}`. Dispatch still succeeds, because async subscribers are best effort and a slow subscriber must not change a command's result. Drops are not logged one by one, because logging every drop would produce unbounded log volume.
 
 `queue_limit` defaults to `1_000`. It can be set per subscription, and plugins set it with the `queue_limit` metadata key. Async delivery is in-memory and best effort only. Nothing in this task uses a durable queue. #4 is the durable path.
 
 **Failure isolation (S6).** The subscriber worker runs the handler inside the same `try`/`catch`. On failure it emits `[:alchemy, :event_bus, :subscriber, :failed]` with `%{count: 1}` and metadata `%{subscription_id, owner, event_id, type, kind, reason}`, and calls `Logger.error`. Then it continues with the next event. A raising subscriber therefore does not restart, does not affect other subscribers' workers, and does not affect the route worker.
 
-If the worker does die abnormally, its supervisor restarts it. The new `init/1` re-registers its pid with `Subscriptions` and resets the counter to 0. That is correct because the old mailbox died with the old process.
+**Crash containment.** A worker can still die abnormally, for example from a kill signal, a linked exit or a bug in the worker itself. Containment works like this:
+
+- `Subscriptions` monitors every subscriber worker it starts. It gets the pid when `start_child/2` returns.
+- On a `:DOWN` with reason `:normal` or `:shutdown`, `Subscriptions` does nothing, because it stopped that worker itself.
+- On any other reason, it records the crash time in that subscription's crash budget: at most `3` restarts within `5_000` ms, set as module attributes. While the subscription is within budget, `Subscriptions` restarts the worker from `handle_info` with the same `ref` and counter, and the new `init/1` resets the counter to 0. That is correct because the old mailbox died with the old process.
+- Once the budget is exceeded, the subscription is marked `:failed` and no worker is started. A new snapshot without it is published. `Subscriptions` emits `[:alchemy, :event_bus, :subscriber, :disabled]` with metadata `%{subscription_id, owner, crashes, reason}` and calls `Logger.error`.
+
+A disabled plugin subscription stays disabled until the next `install_plugin_handlers/1`, or until the bus restarts. A disabled runtime subscription stays disabled until its owner unsubscribes and subscribes again.
+
+Escalation stops at the subscription. Subscriber workers are `:temporary`, so no supervisor counts their restarts, and a crash loop cannot reach the restart intensity of the bus or of `AlchemyCore.Supervisor`.
 
 Rejected: rejecting dispatch at the bound. That couples a command's success to the slowest best-effort side effect. Rejected: dropping the oldest event. Erlang mailboxes cannot drop the oldest message, so this would need a second queue in the worker state. Rejected: `GenStage`/`Broadway`. Demand-driven back-pressure is the opposite of best effort, and both are new dependencies. Rejected: a `Task.Supervisor` task per event. A task per event loses per-subscriber ordering and gives no bound per subscriber.
 
@@ -141,11 +168,18 @@ T2's registry-identity rule for `{type, key}` is kept unchanged. The registratio
 
 **Installation.** `PluginSupervisor.init/1` already inserts the snapshot into its ETS table. After that it calls `AlchemyCore.EventBus.install_plugin_handlers/1` with the `:event_handlers` registrations. If that returns `{:error, _}`, it exits `{:shutdown, error}` exactly as it does for a loader error.
 
-`install_plugin_handlers/1` is a call to `Subscriptions`. It atomically replaces every subscription whose owner is non-nil, so it is idempotent if `PluginSupervisor` restarts. It starts async workers for the new set and stops workers for removed subscriptions.
+`install_plugin_handlers/1` is a call to `Subscriptions` that replaces every subscription whose owner is non-nil. Calling it again with the same registrations gives the same result, so it is safe if `PluginSupervisor` restarts. Inside that one call it does these steps in order:
 
-If the bus subtree restarts after boot, `Subscriptions.init/1` restores plugin subscriptions from the plugin registry. It uses the new `AlchemyCore.PluginRegistry.all(type)` / `all(type, table)`, built on `:ets.match_object`, which returns `[]` when the table is absent. Runtime subscriptions do not survive a bus restart, and their owners re-subscribe. This is documented.
+1. Validate the whole new set. On any error, return it with nothing changed.
+2. Give every new async subscription a fresh `ref` and counter, and start its worker. The new `ref`s keep the new workers' registry names from clashing with the old ones.
+3. Publish the new snapshot with a single `:ets.insert/2`.
+4. Stop the old plugin workers with `DynamicSupervisor.terminate_child/2`. Their monitors see `:shutdown`, which is not counted as a crash.
 
-Rejected: a new `Manifest` field such as `subscriptions:`. It conflicts with T33's concurrent `manifest.ex` edit, and the `:event_handlers` registration type already exists for this purpose. Rejected: keying `:event_handlers` per owner in the loader, so the same key in two plugins is allowed. `PluginRegistry`'s `:set` keyed by `{type, key}` would then overwrite one entry with the other, and `fetch/2` would become ambiguous. Changing that shape breaks T2's S4/S6 contracts. Rejected: the bus reading `PluginRegistry` on every dispatch. Subscriptions need runtime state (worker pid, counter) that the plugin registry does not hold.
+Readers never see a partial set. An old worker that is stopped in step 4 may still hold queued events, and those are lost. That is consistent with best-effort delivery, and it is documented. If a worker fails to start in step 2, the call stops the workers it started, publishes nothing, and returns the error.
+
+If `Subscriptions` restarts after boot, its `init/1` terminates any leftover subscriber workers. It then restores plugin subscriptions from the plugin registry, publishing a new snapshot with a single insert. It uses the new `AlchemyCore.PluginRegistry.all(type)` / `all(type, table)`, built on `:ets.match_object`, which returns `[]` when the table is absent. Runtime subscriptions do not survive a bus restart, and their owners re-subscribe. This is documented.
+
+Rejected: a new `Manifest` field such as `subscriptions:`. It conflicts with T33's concurrent `manifest.ex` edit, and the `:event_handlers` registration type already exists for this purpose. Rejected: keying `:event_handlers` per owner in the loader, so the same key in two plugins is allowed. `PluginRegistry`'s `:set` keyed by `{type, key}` would then overwrite one entry with the other, and `fetch/2` would become ambiguous. Changing that shape breaks T2's S4/S6 contracts. Rejected: the bus reading `PluginRegistry` on every dispatch. Subscriptions need runtime state (`ref`, counter, crash budget) that the plugin registry does not hold.
 
 ### 5. Causation propagation
 
@@ -164,6 +198,8 @@ Rejected: passing a context argument to every emit. It is easy to forget and cha
 - The sync chain order is `{order, id}`. The first failure stops the chain and is returned to `dispatch/2`, and async subscribers are not notified.
 - Each async subscriber has at most `queue_limit` in-flight events. Beyond that, the newest event is dropped with a telemetry event, and dispatch does not fail.
 - A handler exception never kills a route worker, a subscriber worker or the bus.
+- A subscriber in a crash loop is disabled once it has used its own budget (3 restarts in 5 s). Subscriber and route workers are `:temporary`, so their crashes never count against any supervisor's restart intensity.
+- Subscriber `init/1` never calls `Subscriptions`. `Subscriptions` is the only writer of the ETS table and publishes one complete snapshot per change, so readers see an old set or a new set, never a partial one.
 - Every emitted event inherits `correlation_id` from its causing event and gets `causation_id` = that event's `id`. A root event has `correlation_id = id` and `causation_id = nil`.
 - The root child list and `manifest.ex` are unchanged.
 
@@ -183,7 +219,7 @@ Six sequential waves. Wave 1 writes the red tests. Each later wave builds on fil
 **Tier:** pool
 **Wave:** 1
 **Depends on:** none
-**Files:** apps/alchemy_core/test/event_envelope_validation_test.exs, apps/alchemy_core/test/event_bus_ordering_test.exs, apps/alchemy_core/test/event_bus_sync_handlers_test.exs, apps/alchemy_core/test/event_bus_async_subscribers_test.exs, apps/alchemy_core/test/event_bus_queue_overflow_test.exs, apps/alchemy_core/test/plugin_event_subscription_test.exs, apps/alchemy_core/test/event_correlation_causation_test.exs, apps/alchemy_core/test/support/fixture_plugins.ex, apps/alchemy_core/test/support/event_bus_helpers.ex
+**Files:** apps/alchemy_core/test/event_envelope_validation_test.exs, apps/alchemy_core/test/event_bus_ordering_test.exs, apps/alchemy_core/test/event_bus_sync_handlers_test.exs, apps/alchemy_core/test/event_bus_async_subscribers_test.exs, apps/alchemy_core/test/event_bus_queue_overflow_test.exs, apps/alchemy_core/test/plugin_event_subscription_test.exs, apps/alchemy_core/test/event_correlation_causation_test.exs, apps/alchemy_core/test/event_bus_snapshot_test.exs, apps/alchemy_core/test/support/fixture_plugins.ex, apps/alchemy_core/test/support/event_bus_helpers.ex
 **Covers:** S1, S2, S3, S4, S5, S6, S7, S8, S9, S10, S11
 
 Write the tests against the API frozen in Global constraints. Use `apply/3` or module attributes wherever a direct call would fail compilation before the modules exist, as the T2 tests did. A missing module must show up as a failing test, not a compile error. Every test file is `async: false`. Each test generates unique type atoms, targets and subscription ids, and cleans up in `on_exit` with `unsubscribe/1` and `:telemetry.detach/1`. Put shared helpers in `test/support/event_bus_helpers.ex`: a unique-name generator, a telemetry attach-and-forward helper, and a blocking handler factory that takes a release barrier.
@@ -199,11 +235,25 @@ Write the tests against the API frozen in Global constraints. Use `apply/3` or m
 - **S4.** Subscribe two sync handlers for one type with `order: 20` (first) and `order: 10`. Over 50 trials, dispatch while 50 busy-looping processes add scheduling pressure. Each trial's ordered log equals `[order 10, order 20]`. The `results` list is in the same order.
 - **S5.** In one test, the first handler returns `{:error, :boom}`. In another, the second handler raises. Assert `{:error, %AlchemyCore.EventBus.HandlerError{}}` with the failing subscription id and the reason or kind. When the first handler fails, assert that the second did not run and that a matching async subscriber was not notified.
 - **S6.** Two async subscribers on one type: one raises on every event, the other forwards to the test. Assert a `[:alchemy, :event_bus, :subscriber, :failed]` telemetry event whose metadata names the raising subscription. Assert the healthy subscriber received the event. Then dispatch a second event of a different type to a new healthy subscriber and assert it is delivered. Also assert that the raising subscriber's worker pid, reported from inside its handler, is unchanged across two failures.
-- **S7.** Subscribe async with `queue_limit: 5`. The handler sends `{:blocked, self()}` and waits for `:release`. Dispatch one event and receive `:blocked` to get the worker pid. Then dispatch 30 more events, checking `Process.info(pid, :message_queue_len) <= 5` after each one. Assert exactly 26 `:dropped` telemetry events, because the bound counts the one in progress. Release the worker and assert exactly 5 events were handled in total.
+- **S6, crash loop.** This is a supporting test in the same file, `event_bus_async_subscribers_test.exs`. Subscribe a "killer" async subscriber whose handler reports `self()` to the test and then calls `Process.exit(self(), :kill)`, which cannot be caught. Also subscribe a healthy async subscriber on the same type.
+  - Record the pids of `AlchemyCore.EventBus`, `AlchemyCore.EventBus.Subscriptions`, `AlchemyCore.EventBus.SubscriberSupervisor` and `AlchemyCore.Supervisor`.
+  - Dispatch events one at a time. Wait for each killer report before sending the next event.
+  - Assert the killer runs in 4 distinct pids: the original worker plus 3 restarts. Then a `[:alchemy, :event_bus, :subscriber, :disabled]` telemetry event fires, naming the subscription.
+  - After that, dispatch further events. Assert the killer never runs again and that the healthy subscriber still receives every event.
+  - Assert all four recorded pids are unchanged and alive.
+  - Assert that no child of `SubscriberSupervisor` is registered under the killer's subscription.
+- **S7.** Subscribe async with `queue_limit: 5`. The handler sends `{:blocked, self()}` and waits for `:release`. Dispatch one event and receive `:blocked` to get the worker pid. Then dispatch 30 more events, checking `Process.info(pid, :message_queue_len) <= 5` after each one. Assert exactly 26 `:dropped` telemetry events with `reason: :full`, because the bound counts the one in progress. Release the worker and assert exactly 5 events were handled in total.
 - **S8.** This runs in the peer through `TestPluginStartup.with_peer/2`. Fixture plugins `:event_a` and `:event_b` each declare a sync `:event_handlers` registration. `event_a` uses key `{:event_a, :listener}` and filter `%{type: :fixture_a_event}`. `event_b` uses filter `%{type: :fixture_b_event}`. Each handler returns `{:ok, plugin_id}`. In the peer, `dispatch/1` an `:fixture_a_event` and assert `results == [{{:plugin, :event_a, {:event_a, :listener}}, :event_a}]`. Add a non-scenario case: fixtures `:same_filter_a` and `:same_filter_b` declare identical non-exclusive filters with distinct keys. Assert that boot succeeds and that both run in `{order, id}` order.
 - **S9.** Fixtures `:exclusive_a` and `:exclusive_b` declare distinct keys with the same `exclusive: :fixture_resolver`. `PluginLoader.load/1` returns an error with `reason: {:duplicate_exclusive_key, :event_handlers}`, sorted plugins `[:exclusive_a, :exclusive_b]`, and `key: :fixture_resolver`. Peer boot fails with an `inspect` that names all three, and the listener stays `nil`.
 - **S10.** A sync handler on type X calls `AlchemyCore.EventBus.emit/1` for type Y to another target. A sync handler on Y forwards the event it receives. Assert the Y event's `correlation_id == x.correlation_id` and `causation_id == x.id`. Also assert that emitting with an explicit `causation_id` inside a handler returns `{:set_by_bus, :causation_id}`.
 - **S11.** Dispatch a root event with no IDs. The returned event has `correlation_id == id` and `causation_id == nil`. `Alchemy.Event.new/1` gives the same result.
+
+- **Snapshot replacement.** This is a supporting test for the atomic-snapshot invariant, in `event_bus_snapshot_test.exs`. It runs in the main VM, which has no plugin subscriptions. Build two sets of in-memory `:event_handlers` registrations with `TestFixtures.registration/5`. Set A has two sync handlers, `{:snap, :a1}` and `{:snap, :a2}`. Set B has `{:snap, :b1}` and `{:snap, :b2}`. Every handler matches one unique type and returns `{:ok, its_key}`.
+  - One process alternates `install_plugin_handlers(A)` and `install_plugin_handlers(B)` 200 times.
+  - At the same time, a second process dispatches the type 500 times.
+  - Every `results` list's ids must be exactly `[{:plugin, owner, {:snap, :a1}}, {:plugin, owner, {:snap, :a2}}]` or the B equivalent. A partial or mixed list fails the test.
+  - Also add an async variant in which A and B each hold one async subscriber. Assert that no event is ever delivered to both an A worker and a B worker.
+  - `on_exit` calls `install_plugin_handlers([])`.
 
 In `fixture_plugins.ex`, add the new fixtures to `@modules`. Add a fixture handler module that implements `handle_event/2`, and add a no-op `handle_event/2` to `AllTypes`. Do not change existing fixture registrations or metadata. After this task the new files are red and every existing test is still green.
 
@@ -228,15 +278,23 @@ The `Alchemy.Event.new/1` assertions in S1, S2 and S11 pass after this task. The
 **Covers:** S5, S6, S7, S10
 
 1. In `mix.exs`, add only `{:telemetry, "~> 1.3"}` to `deps`. Do not touch any other line, because T33 edits this file too.
-2. `Subscription`: the struct `id, owner, filter, mode, order, handler, config, queue_limit, exclusive, pid, counter`. Add:
+2. `Subscription`: the struct `id, owner, filter, mode, order, handler, config, queue_limit, exclusive, ref, counter, status`. `ref` is the incarnation reference used for the registry name of the subscription's worker. `status` is `:active` or `:failed`. The struct holds no pid. Add:
    - `new/1`, which validates a runtime spec. `handler` is a module implementing `Alchemy.EventHandler` or a 1-arity function, and functions are allowed only at runtime.
    - `validate_registration/1` and `from_registration/1`, with the metadata rules of decision 4. These return tagged errors for the loader.
    - `matches?/2`.
    - `sort_sync/1`, which sorts by `{order, id}`.
    - `invoke/2`. It sets and clears the `:"$alchemy_event"` context, wraps the call in `try`/`catch` for error, throw and exit, and normalizes the return to `{:ok, value}` or `{:error, %HandlerError{}}`.
 3. `HandlerError`: an exception struct with `subscription_id, owner, event_id, kind, reason, stacktrace` and a readable `message/1`.
-4. `Subscriptions`: a `GenServer` that owns the `:protected` named ETS table. It serializes `subscribe`, `unsubscribe`, `install_plugin_handlers` (replace all owned subscriptions atomically), and pid re-registration from restarted subscriber workers. It enforces unique ids, rejects the reserved `{:plugin, _, _}` shape for runtime ids, and checks exclusive conflicts. Its `init/1` restores plugin subscriptions from `PluginRegistry.all(:event_handlers)` when Task 5's function exists. Until then, guard the call with `function_exported?/3` and remove that guard in Task 5. Add a `match/1` read function that route workers call directly against ETS.
-5. `Subscriber`: the async worker and the `:atomics` bound of decision 3. Emit `:failed` telemetry and call `Logger.error` on handler failure, decrement the counter after every event, and reset the counter and re-register in `init/1`. Also add an `enqueue/2` helper for route workers, which emits the `:dropped` telemetry when the bound is reached.
+4. `Subscriptions`: a `GenServer` that owns the `:protected` named ETS table, which holds the single `{:snapshot, ...}` object from decision 2.
+   - It serializes `subscribe`, `unsubscribe` and `install_plugin_handlers`. Install follows the four ordered steps in decision 4. It enforces unique ids, rejects the reserved `{:plugin, _, _}` shape for runtime ids, and checks exclusive conflicts.
+   - Every change builds a full new snapshot and publishes it with one `:ets.insert/2`.
+   - It starts each subscriber worker under `SubscriberSupervisor` with `restart: :temporary`, passing the subscription, its `ref` and its counter. It monitors the worker and applies the crash budget from decision 3 in `handle_info({:DOWN, ...})`: restart while within budget; otherwise mark the subscription `:failed`, republish the snapshot, and emit `:disabled` telemetry and `Logger.error`.
+   - Its `init/1` terminates any leftover `SubscriberSupervisor` children. It then restores plugin subscriptions from `PluginRegistry.all(:event_handlers)` when Task 5's function exists. Until then, guard that call with `function_exported?/3`, and remove the guard in Task 5.
+   - Add a `match/1` read function that reads the snapshot with one `:ets.lookup/2`. Route workers call it directly, without a call to `Subscriptions`.
+5. `Subscriber`: the async worker. It is registered through `AlchemyCore.Registry` with a `:via` name under `{AlchemyCore.EventBus.Subscriber, ref}`, and it implements the `:atomics` bound of decision 3.
+   - Its `init/1` only resets the counter to 0. It must never call `Subscriptions`, because `Subscriptions` may be inside `start_child/2` waiting for that `init/1` to return.
+   - On a handler failure it emits `:failed` telemetry and calls `Logger.error`. It decrements the counter after every event.
+   - Also add an `enqueue/2` helper for route workers. It resolves the worker with `Registry.lookup/2` and emits `:dropped` telemetry with `reason: :full` or `reason: :unavailable`.
 
 S5–S7 and S10 stay red until Task 4 wires dispatch. Run `mix compile --warnings-as-errors` and `mix format`.
 
@@ -248,7 +306,7 @@ S5–S7 and S10 stay red until Task 4 wires dispatch. Run `mix compile --warning
 **Files:** apps/alchemy_core/lib/alchemy_core/event_bus.ex, apps/alchemy_core/lib/alchemy_core/event_bus/route.ex
 **Covers:** S1, S2, S3, S4, S5, S6, S7, S10, S11
 
-Replace the placeholder with the `:one_for_all` `Supervisor` of decision 2. Keep the module name, the registered name and the child id, and do not edit `application.ex`.
+Replace the placeholder with the `:rest_for_one` `Supervisor` of decision 2. Its children, in order, are `SubscriberSupervisor`, `Subscriptions` and `RouteSupervisor`, and both dynamic supervisors have only `:temporary` children. Keep the module name, the registered name and the child id, and do not edit `application.ex`. Replace the placeholder moduledoc in `event_bus.ex` with one that documents the API, the guarantees and the supervision policy. That moduledoc edit belongs to this task, not Task 6.
 
 `Route` is a `GenServer` registered through `AlchemyCore.Registry` with the key `{AlchemyCore.EventBus.Route, route}`. It does the following:
 
@@ -260,7 +318,7 @@ Replace the placeholder with the `:one_for_all` `Supervisor` of decision 2. Keep
 
 Implement the `EventBus` public functions exactly as listed: `dispatch/1,2`, `emit/1`, `subscribe/1`, `unsubscribe/1`, `install_plugin_handlers/1`, `stop_route/1` and `current_event/0`. Include the `:rejected` telemetry, the `:nested_dispatch` guard, context propagation with the `{:set_by_bus, field}` check, the `already_started` race handling, and the conversion of exits to `{:error, :timeout}` or `{:error, {:route_down, reason}}`.
 
-Run the S1–S7, S10 and S11 test files. Then run each concurrency file, S3, S4, S6 and S7, 20 times with `mix test <file> --repeat-until-failure 20`. Then run the full suite. `supervision_order_test.exs` and the release smoke test must stay green.
+Run the S1–S7, S10 and S11 test files and `event_bus_snapshot_test.exs`. Then run each concurrency file 20 times: S3, S4, S6 (including the crash-loop test), S7 and the snapshot test, with `mix test <file> --repeat-until-failure 20`. Then run the full suite. `supervision_order_test.exs` and the release smoke test must stay green.
 
 ### Task 5. Install plugin event handlers at startup
 **Role:** dev
@@ -290,7 +348,7 @@ Run the S8/S9 file, all T2 `plugin_*` tests (especially `plugin_registries_test.
 **Files:** README.md
 **Covers:** S1, S2, S3, S4, S5, S6, S7, S8, S9, S10, S11
 
-Add an "Event bus" section to `README.md` and update the placeholder note on `AlchemyCore.EventBus`, since #30 is no longer a placeholder. The section covers:
+Add an "Event bus" section to `README.md`. In the README's own startup list, update the placeholder note so it no longer lists #30. This task edits only `README.md`. Task 4 owns the `AlchemyCore.EventBus` moduledoc. The section covers:
 
 - the envelope fields and which are bus-assigned;
 - `schema_version` 1;
@@ -300,7 +358,8 @@ Add an "Event bus" section to `README.md` and update the placeholder note on `Al
 - per-route ordering guarantees and their limits: no global order, and `seq` is per worker lifetime;
 - sync handler order `{order, id}`, and the fail-fast error returned to the caller;
 - async best-effort delivery, the drop-newest overflow policy and the default `queue_limit`;
-- the four telemetry event names with their metadata;
+- the five telemetry event names with their metadata: `event.rejected`, `handler.failed`, `subscriber.failed`, `subscriber.dropped` and `subscriber.disabled`;
+- the subscriber crash budget and how a disabled subscription is re-enabled;
 - that the bus is in-memory and not an event store (#22), and that #4 is the durable path;
 - a plugin manifest example with an `:event_handlers` registration and its metadata keys, the plugin-namespaced key convention, and the `exclusive` rule.
 
