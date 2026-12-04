@@ -49,3 +49,11 @@ tiers:
     models: [grok-4.7]
     context: 256000
     price: {input: 3, output: 15, cache_read: 0.75, cache_write: 3}
+
+roles:
+  # Mix needs a writable _build, a TCP lock and the worktree Postgres (Docker); run these on the host.
+  dev:
+    grants: {network: true, host_commands: ["mix *", "bin/setup*", "docker *"]}
+  qa:
+    access: write   # QA runs the suite; host_commands require write access
+    grants: {network: true, signoff: true, host_commands: ["mix *", "bin/setup*", "docker *"]}
