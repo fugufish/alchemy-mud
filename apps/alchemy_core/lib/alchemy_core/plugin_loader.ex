@@ -88,6 +88,14 @@ defmodule AlchemyCore.PluginLoader.Error do
     "#{named(plugins)} register duplicate #{inspect(type)} key #{inspect(key)}"
   end
 
+  def message(%__MODULE__{reason: {:invalid_child_spec, {:duplicate_id, id}}, plugins: plugins}) do
+    "#{named(plugins)} declares duplicate child id #{inspect(id)}"
+  end
+
+  def message(%__MODULE__{reason: {:invalid_child_spec, detail}, plugins: plugins}) do
+    "#{named(plugins)} has an invalid child spec: #{child_spec_detail(detail)}"
+  end
+
   def message(%__MODULE__{reason: reason, plugins: plugins, key: key}) do
     "plugin load failed for #{named(plugins)} (#{inspect(reason)}, key: #{inspect(key)})"
   end
@@ -95,6 +103,9 @@ defmodule AlchemyCore.PluginLoader.Error do
   defp named([plugin]), do: "plugin #{inspect(plugin)}"
 
   defp named(plugins) when is_list(plugins), do: "plugins #{human_list(plugins)}"
+
+  defp child_spec_detail(detail) when is_binary(detail), do: detail
+  defp child_spec_detail(detail), do: inspect(detail)
 
   defp human_list([one]), do: inspect(one)
 
@@ -117,8 +128,10 @@ defmodule AlchemyCore.PluginLoader do
 
   The loader rejects a missing `.app`, a missing or malformed manifest,
   duplicate plugin IDs, an unconfigured required ID, a dependency cycle, a
-  contract version other than `Alchemy.Plugin.contract_version/0`, and a
-  duplicate `{registry type, key}`. Dependency order is Kahn's algorithm.
+  contract version other than `Alchemy.Plugin.contract_version/0`, a
+  duplicate `{registry type, key}`, and a child spec that
+  `Supervisor.child_spec/2` rejects or that repeats a child id inside one
+  plugin. Dependency order is Kahn's algorithm.
   When several plugins are ready together, the earlier configured application
   is emitted first.
 
@@ -131,7 +144,7 @@ defmodule AlchemyCore.PluginLoader do
   alias Alchemy.Plugin.Registration
   alias AlchemyCore.PluginLoader.Error
 
-  @type child_plan :: %{id: atom(), specs: [term()]}
+  @type child_plan :: %{id: atom(), specs: [Supervisor.child_spec()]}
 
   @type snapshot :: %{
           ids: [atom()],
@@ -145,6 +158,7 @@ defmodule AlchemyCore.PluginLoader do
 
   `children` keeps each plugin ID (`%{id: plugin_id, specs: child_specs}`) in
   the same order as `ids`, including plugins whose spec list is empty.
+  Each spec has been normalized with `Supervisor.child_spec/2`.
   """
   @spec load([atom()]) :: {:ok, snapshot()} | {:error, Error.t()}
   def load(apps) when is_list(apps) do
@@ -152,8 +166,9 @@ defmodule AlchemyCore.PluginLoader do
          :ok <- reject_duplicate_ids(manifests),
          :ok <- reject_missing_requirements(manifests),
          {:ok, ordered} <- order_manifests(manifests),
-         :ok <- reject_duplicate_keys(ordered) do
-      {:ok, snapshot(ordered)}
+         :ok <- reject_duplicate_keys(ordered),
+         {:ok, children} <- normalize_children(ordered) do
+      {:ok, snapshot(ordered, children)}
     end
   end
 
@@ -507,14 +522,64 @@ defmodule AlchemyCore.PluginLoader do
     end
   end
 
-  defp snapshot(ordered) do
+  defp normalize_children(ordered) do
+    ordered
+    |> Enum.reduce_while([], fn {_app, manifest}, plans ->
+      case normalize_plugin_children(manifest) do
+        {:ok, specs} -> {:cont, [%{id: manifest.id, specs: specs} | plans]}
+        {:error, _error} = error -> {:halt, error}
+      end
+    end)
+    |> case do
+      {:error, _error} = error -> error
+      plans -> {:ok, Enum.reverse(plans)}
+    end
+  end
+
+  defp normalize_plugin_children(%Manifest{id: plugin_id, children: children}) do
+    children
+    |> Enum.reduce_while({[], MapSet.new()}, fn child, {specs, ids} ->
+      case normalize_child(plugin_id, child, ids) do
+        {:ok, spec, ids} -> {:cont, {[spec | specs], ids}}
+        {:error, _error} = error -> {:halt, error}
+      end
+    end)
+    |> case do
+      {:error, _error} = error -> error
+      {specs, _ids} -> {:ok, Enum.reverse(specs)}
+    end
+  end
+
+  defp normalize_child(plugin_id, child, ids) do
+    case child_spec(child) do
+      {:ok, %{id: id} = spec} ->
+        if MapSet.member?(ids, id) do
+          {:error, error({:invalid_child_spec, {:duplicate_id, id}}, [plugin_id], nil)}
+        else
+          {:ok, spec, MapSet.put(ids, id)}
+        end
+
+      {:ok, _spec} ->
+        {:error, error({:invalid_child_spec, :missing_id}, [plugin_id], nil)}
+
+      {:error, exception} ->
+        {:error, error({:invalid_child_spec, Exception.message(exception)}, [plugin_id], nil)}
+    end
+  end
+
+  defp child_spec(child) do
+    try do
+      {:ok, Supervisor.child_spec(child, [])}
+    rescue
+      exception -> {:error, exception}
+    end
+  end
+
+  defp snapshot(ordered, children) do
     %{
       ids: Enum.map(ordered, fn {_app, manifest} -> manifest.id end),
       registrations: Enum.flat_map(ordered, fn {_app, manifest} -> manifest.registrations end),
-      children:
-        Enum.map(ordered, fn {_app, manifest} ->
-          %{id: manifest.id, specs: manifest.children}
-        end)
+      children: children
     }
   end
 
