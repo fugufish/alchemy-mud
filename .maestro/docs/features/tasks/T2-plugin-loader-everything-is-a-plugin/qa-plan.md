@@ -1,5 +1,5 @@
 # QA Plan: Plugin loader: everything is a plugin
-**Status:** Draft
+**Status:** Approved
 **Task:** T2 Plugin loader: everything is a plugin (#2)
 **PRD:** GitHub issue #2@be1f282
 
