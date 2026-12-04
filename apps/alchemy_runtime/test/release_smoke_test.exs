@@ -63,6 +63,9 @@ defmodule AlchemyRuntime.ReleaseSmokeTest do
       {"DB_PORT", db_port},
       {"POSTGRES_USER", System.get_env("POSTGRES_USER", "postgres")},
       {"POSTGRES_PASSWORD", System.get_env("POSTGRES_PASSWORD", "postgres")},
+      # Unset an inherited POSTGRES_DB so the release uses the default
+      # alchemy_dev database that bin/setup provisions.
+      {"POSTGRES_DB", nil},
       # Unique node name so concurrent worktrees do not collide.
       {"RELEASE_NODE", "alchemy_smoke_#{db_port || "none"}"}
     ]
