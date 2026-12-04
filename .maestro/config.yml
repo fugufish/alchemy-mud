@@ -1,0 +1,51 @@
+version: 1
+reference_tier: sonnet
+multiplexer: herdr
+issue_tracker: {kind: github}
+services: {mud: 4000, web: 3000, db: 5432}
+workflow: {test_command: mix test}
+
+# Cheapest first. Prices are USD per million tokens.
+tiers:
+  - name: free-local
+    runtime: opencode
+    models: [local/qwen3.6-35b-a3b]
+    context: 65536
+    health: http://127.0.0.1:8080/v1/models
+    price: {input: 0, output: 0, cache_read: 0, cache_write: 0}
+  - name: free-cloud
+    runtime: opencode
+    models: [opencode/big-pickle, opencode/nemotron-3-ultra-free]
+    context: 131072
+    price: {input: 0, output: 0, cache_read: 0, cache_write: 0}
+  - name: luna
+    runtime: codex
+    models: [gpt-6-luna]
+    context: 200000
+    price: {input: 0.10, output: 0.50, cache_read: 0.01, cache_write: 0.125}
+  - name: sonnet
+    runtime: claude
+    models: [claude-sonnet-5]
+    context: 200000
+    price: {input: 2.00, output: 10.00, cache_read: 0.20, cache_write: 2.50, cache_write_1h: 4.00}
+  - name: sol
+    runtime: codex
+    models: [gpt-6-sol]
+    context: 200000
+    price: {input: 2.00, output: 10.00, cache_read: 0.20, cache_write: 2.50}
+  - name: opus
+    runtime: claude
+    models: [claude-opus-5-5]
+    context: 200000
+    price: {input: 4.00, output: 20.00, cache_read: 0.20, cache_write: 5.00, cache_write_1h: 8.00}
+  # Placeholder prices; the grok CLI reports none.
+  - name: grok-fast
+    runtime: grok
+    models: [grok-4.7-build-fast]
+    context: 256000
+    price: {input: 6, output: 30, cache_read: 1.5, cache_write: 6}
+  - name: grok
+    runtime: grok
+    models: [grok-4.7]
+    context: 256000
+    price: {input: 3, output: 15, cache_read: 0.75, cache_write: 3}
