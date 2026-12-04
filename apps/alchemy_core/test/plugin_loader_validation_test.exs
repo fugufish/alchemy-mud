@@ -45,6 +45,18 @@ defmodule AlchemyCore.PluginLoaderValidationTest do
     assert Exception.message(error) =~ "invalid_child"
   end
 
+  test "a child spec map with an invalid start is rejected and names the plugin" do
+    TestFixtures.load([:invalid_child_start])
+
+    assert {:error, error} =
+             apply(AlchemyCore.PluginLoader, :load, [[TestFixtures.app(:invalid_child_start)]])
+
+    assert error.__struct__ == AlchemyCore.PluginLoader.Error
+    assert error.reason == {:invalid_child_spec, {:invalid_mfa, :invalid}}
+    assert error.plugins == [:invalid_child_start]
+    assert Exception.message(error) =~ "invalid_child_start"
+  end
+
   test "a configured application without an app spec is rejected" do
     assert {:error, error} =
              apply(AlchemyCore.PluginLoader, :load, [[:alchemy_fixture_no_app_spec]])

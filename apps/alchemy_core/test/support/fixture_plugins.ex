@@ -17,7 +17,8 @@ defmodule AlchemyCore.TestFixtures do
     duplicate_id: AlchemyCore.TestFixtures.DuplicateId,
     malformed: AlchemyCore.TestFixtures.Malformed,
     improper_requires: AlchemyCore.TestFixtures.ImproperRequires,
-    invalid_child: AlchemyCore.TestFixtures.InvalidChild
+    invalid_child: AlchemyCore.TestFixtures.InvalidChild,
+    invalid_child_start: AlchemyCore.TestFixtures.InvalidChildStart
   }
 
   def app(name), do: :"alchemy_fixture_#{name}"
@@ -212,6 +213,14 @@ defmodule AlchemyCore.TestFixtures do
   defmodule InvalidChild do
     def manifest do
       AlchemyCore.TestFixtures.manifest(:invalid_child, children: [:not_a_real_worker])
+    end
+  end
+
+  defmodule InvalidChildStart do
+    def manifest do
+      AlchemyCore.TestFixtures.manifest(:invalid_child_start,
+        children: [%{id: :worker, start: :invalid}]
+      )
     end
   end
 end

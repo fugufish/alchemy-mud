@@ -129,9 +129,10 @@ defmodule AlchemyCore.PluginLoader do
   The loader rejects a missing `.app`, a missing or malformed manifest,
   duplicate plugin IDs, an unconfigured required ID, a dependency cycle, a
   contract version other than `Alchemy.Plugin.contract_version/0`, a
-  duplicate `{registry type, key}`, and a child spec that
-  `Supervisor.child_spec/2` rejects or that repeats a child id inside one
-  plugin. Dependency order is Kahn's algorithm.
+  duplicate `{registry type, key}`, a child spec that
+  `Supervisor.child_spec/2` rejects, a child id repeated inside one plugin,
+  and a normalized spec list that `:supervisor.check_childspecs/1` rejects.
+  Dependency order is Kahn's algorithm.
   When several plugins are ready together, the earlier configured application
   is emitted first.
 
@@ -545,8 +546,20 @@ defmodule AlchemyCore.PluginLoader do
       end
     end)
     |> case do
-      {:error, _error} = error -> error
-      {specs, _ids} -> {:ok, Enum.reverse(specs)}
+      {:error, _error} = error ->
+        error
+
+      {specs, _ids} ->
+        specs = Enum.reverse(specs)
+
+        # child_spec/2 leaves start unchecked. OTP rejects a bad MFA here.
+        case :supervisor.check_childspecs(specs) do
+          :ok ->
+            {:ok, specs}
+
+          {:error, reason} ->
+            {:error, error({:invalid_child_spec, reason}, [plugin_id], nil)}
+        end
     end
   end
 
