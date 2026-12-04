@@ -1,20 +1,57 @@
 defmodule AlchemyCore.PluginSupervisor do
-  @moduledoc "Plugin worker supervisor; plugin loading is issue #2."
+  @moduledoc """
+  Loads the configured plugins and supervises their workers.
+
+  `init/1` passes `Application.get_env(:alchemy_runtime, :plugins, [])` to
+  `AlchemyCore.PluginLoader.load/1`. A validation error aborts startup with
+  `{:shutdown, %AlchemyCore.PluginLoader.Error{}}`, before any registry write
+  or worker start, so the listener that follows this stage never starts.
+
+  On success this process creates the named `:protected` ETS table read by
+  `AlchemyCore.PluginRegistry`, inserts the complete registration snapshot,
+  and then starts one `AlchemyCore.PluginWorkerSupervisor` for each plugin
+  that declares children. The table is created even when no plugins are
+  configured. The `:table` start option selects its name; the default is
+  `AlchemyCore.PluginRegistry.table_name/0`.
+  """
 
   use Supervisor, restart: :permanent
+
+  alias AlchemyCore.PluginLoader
+  alias AlchemyCore.PluginRegistry
+  alias AlchemyCore.PluginWorkerSupervisor
 
   def start_link(opts) do
     Supervisor.start_link(__MODULE__, opts, name: __MODULE__)
   end
 
   @impl true
-  def init(_opts) do
-    case Application.get_env(:alchemy_runtime, :plugins, []) do
-      [] ->
-        Supervisor.init([], strategy: :one_for_one)
+  def init(opts) do
+    table = Keyword.get(opts, :table, PluginRegistry.table_name())
 
-      _plugins ->
-        raise "plugin loading is issue #2"
+    case PluginLoader.load(Application.get_env(:alchemy_runtime, :plugins, [])) do
+      {:ok, snapshot} ->
+        install(table, snapshot.registrations)
+
+        snapshot.children
+        |> Enum.reject(&(&1.specs == []))
+        |> Enum.map(&PluginWorkerSupervisor.child_spec({&1.id, &1.specs}))
+        |> Supervisor.init(strategy: :one_for_one)
+
+      {:error, error} ->
+        exit({:shutdown, error})
     end
+  end
+
+  defp install(table, registrations) do
+    :ets.new(table, [:named_table, :protected, :set, read_concurrency: true])
+
+    true =
+      :ets.insert(
+        table,
+        Enum.map(registrations, &{{&1.type, &1.key}, &1})
+      )
+
+    :ok
   end
 end

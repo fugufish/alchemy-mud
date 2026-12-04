@@ -2,9 +2,8 @@
 
 Elixir umbrella for the Alchemy engine.
 
-- `apps/alchemy_core` starts the shared infrastructure: config, registries,
-  the shared `Alchemy.Repo`, and placeholders for the notifier, event bus, tick
-  scheduler, entity, plugin, and connection supervisors and the TCP listener.
+- `apps/alchemy_core` starts shared infrastructure, including the plugin loader
+  and read-only plugin registry. The TCP listener remains a placeholder.
 - `apps/alchemy_runtime` composes the release and reads an explicit plugin list
   (`config :alchemy_runtime, :plugins, []`). It owns no game rules.
 
@@ -24,11 +23,61 @@ Core starts one `:one_for_one` supervisor in this order:
 9. `AlchemyCore.ConnectionSupervisor`
 10. `AlchemyCore.TcpListener`
 
-Several entries are placeholders. Their planned implementation is tracked in
-issues #2 (plugin loading), #3 (connections), #4 (notifier), #30 (event bus),
-#31 (tick scheduler), and #32 (entities). The listener currently opens no
-socket. With the configured empty plugin list, the runtime and plugin
-supervisors have no children.
+Several entries remain placeholders; their planned implementation is tracked
+in issues #3 (connections), #4 (notifier), #30 (event bus), #31 (tick
+scheduler), and #32 (entities). The listener currently opens no socket.
+
+## Plugins
+
+Configure plugins as an explicit list of OTP application atoms. Each
+application must be available on the release code path and set
+`config :plugin_app, :plugin_manifest, MyPlugin.Manifest`. Core loads only
+applications in this list; it does not scan modules or loaded applications.
+Changing the list requires a release change; hot loading is not supported.
+
+The manifest module implements `Alchemy.Plugin` and returns an
+`Alchemy.Plugin.Manifest`. Its `contract_version` must equal
+`Alchemy.Plugin.contract_version/0`. For example:
+
+```elixir
+defmodule MyPlugin.Manifest do
+  @behaviour Alchemy.Plugin
+
+  @impl true
+  def manifest do
+    %Alchemy.Plugin.Manifest{
+      id: :my_plugin,
+      version: "1.0.0",
+      contract_version: Alchemy.Plugin.contract_version(),
+      registrations: [
+        %Alchemy.Plugin.Registration{
+          type: :commands,
+          key: :hello,
+          owner: :my_plugin,
+          module: MyPlugin.Hello,
+          contract_version: Alchemy.Plugin.contract_version(),
+          metadata: %{}
+        }
+      ]
+    }
+  end
+end
+```
+
+Add the OTP app to runtime config to load it:
+
+```elixir
+config :alchemy_runtime, :plugins, [:my_plugin]
+```
+
+`Alchemy.Plugin.Registration` supports `:protocol_handlers`, `:entity_types`,
+`:commands`, `:rulesets`, `:event_handlers`, and `:scheduled_systems`. Look up
+an entry with `AlchemyCore.PluginRegistry.fetch(type, key)`; it returns
+`{:ok, registration}` or `:error`. Startup validates dependencies and
+contracts before the listener stage. Missing dependencies, dependency cycles,
+duplicate plugin IDs or `{type, key}` entries, and contract mismatches stop
+startup. Plugin child workers run under a per-plugin supervisor; exhausting
+that supervisor's restart limit stops the plugin subtree without stopping core.
 
 ## Running the suite
 

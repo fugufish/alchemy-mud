@@ -3,12 +3,13 @@ defmodule AlchemyRuntime do
   Composition app for the Alchemy release.
 
   Runtime owns no game rules. It reads an explicit plugin list from config;
-  loading plugins is issue #2.
+  `AlchemyCore.PluginSupervisor` loads those plugins at startup.
   """
 
   @doc """
-  Returns the configured plugin list. A missing key means no plugins.
+  Returns the configured plugin list of OTP application atoms. A missing key
+  means no plugins.
   """
-  @spec plugins() :: [module()]
+  @spec plugins() :: [atom()]
   def plugins, do: Application.get_env(:alchemy_runtime, :plugins, [])
 end
