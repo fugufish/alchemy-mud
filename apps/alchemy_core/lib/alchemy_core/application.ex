@@ -5,7 +5,18 @@ defmodule AlchemyCore.Application do
 
   @impl true
   def start(_type, _args) do
-    children = []
+    children = [
+      AlchemyCore.Config,
+      AlchemyCore.Registries,
+      Alchemy.Repo,
+      AlchemyCore.Notifier,
+      AlchemyCore.EventBus,
+      AlchemyCore.TickScheduler,
+      AlchemyCore.EntitySupervisor,
+      AlchemyCore.PluginSupervisor,
+      AlchemyCore.ConnectionSupervisor,
+      AlchemyCore.TcpListener
+    ]
 
     opts = [strategy: :one_for_one, name: AlchemyCore.Supervisor]
     Supervisor.start_link(children, opts)
