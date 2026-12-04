@@ -1,0 +1,232 @@
+defmodule AlchemyCore.TestFixtures do
+  @moduledoc false
+
+  @modules %{
+    a: AlchemyCore.TestFixtures.A,
+    b: AlchemyCore.TestFixtures.B,
+    missing: AlchemyCore.TestFixtures.Missing,
+    cycle_a: AlchemyCore.TestFixtures.CycleA,
+    cycle_b: AlchemyCore.TestFixtures.CycleB,
+    duplicate_a: AlchemyCore.TestFixtures.DuplicateA,
+    duplicate_b: AlchemyCore.TestFixtures.DuplicateB,
+    bad_version: AlchemyCore.TestFixtures.BadVersion,
+    all_types: AlchemyCore.TestFixtures.AllTypes,
+    unlisted: AlchemyCore.TestFixtures.Unlisted,
+    crash: AlchemyCore.TestFixtures.Crash,
+    crash_first: AlchemyCore.TestFixtures.CrashFirst,
+    duplicate_id: AlchemyCore.TestFixtures.DuplicateId,
+    malformed: AlchemyCore.TestFixtures.Malformed
+  }
+
+  def app(name), do: :"alchemy_fixture_#{name}"
+  def module(name), do: Map.fetch!(@modules, name)
+
+  def spec(name) do
+    {:application, app(name),
+     [
+       description: ~c"Alchemy plugin test fixture",
+       vsn: ~c"0.1.0",
+       modules: [module(name)],
+       registered: [],
+       applications: [:kernel, :stdlib],
+       env: [plugin_manifest: module(name)]
+     ]}
+  end
+
+  def load(names) do
+    Enum.each(names, fn name ->
+      case :application.load(spec(name)) do
+        :ok -> :ok
+        {:error, {:already_loaded, _}} -> :ok
+      end
+    end)
+  end
+
+  def manifest(id, opts \\ []) do
+    version = apply(Alchemy.Plugin, :contract_version, [])
+
+    fields = [
+      id: id,
+      version: "1.0.0",
+      requires: Keyword.get(opts, :requires, []),
+      contract_version: Keyword.get(opts, :contract_version, version),
+      registrations: Keyword.get(opts, :registrations, []),
+      children: Keyword.get(opts, :children, [])
+    ]
+
+    manifest_module = Alchemy.Plugin.Manifest
+    struct!(manifest_module, fields)
+  end
+
+  def registration(type, key, owner, module \\ __MODULE__, metadata \\ %{}) do
+    registration_module = Alchemy.Plugin.Registration
+
+    struct!(registration_module,
+      type: type,
+      key: key,
+      owner: owner,
+      module: module,
+      contract_version: apply(Alchemy.Plugin, :contract_version, []),
+      metadata: metadata
+    )
+  end
+
+  defmodule A do
+    def manifest,
+      do:
+        AlchemyCore.TestFixtures.manifest(:a,
+          registrations: [AlchemyCore.TestFixtures.registration(:commands, :a, :a, __MODULE__)]
+        )
+  end
+
+  defmodule B do
+    def manifest,
+      do:
+        AlchemyCore.TestFixtures.manifest(:b,
+          requires: [:a],
+          registrations: [AlchemyCore.TestFixtures.registration(:commands, :b, :b, __MODULE__)]
+        )
+  end
+
+  defmodule Missing do
+    def manifest, do: AlchemyCore.TestFixtures.manifest(:missing, requires: [:absent_plugin])
+  end
+
+  defmodule CycleA do
+    def manifest, do: AlchemyCore.TestFixtures.manifest(:cycle_a, requires: [:cycle_b])
+  end
+
+  defmodule CycleB do
+    def manifest, do: AlchemyCore.TestFixtures.manifest(:cycle_b, requires: [:cycle_a])
+  end
+
+  defmodule DuplicateA do
+    def manifest,
+      do:
+        AlchemyCore.TestFixtures.manifest(:duplicate_a,
+          registrations: [
+            AlchemyCore.TestFixtures.registration(:commands, :shared, :duplicate_a, __MODULE__)
+          ]
+        )
+  end
+
+  defmodule DuplicateB do
+    def manifest,
+      do:
+        AlchemyCore.TestFixtures.manifest(:duplicate_b,
+          registrations: [
+            AlchemyCore.TestFixtures.registration(:commands, :shared, :duplicate_b, __MODULE__)
+          ]
+        )
+  end
+
+  defmodule BadVersion do
+    def manifest do
+      AlchemyCore.TestFixtures.manifest(:bad_version,
+        contract_version: apply(Alchemy.Plugin, :contract_version, []) + 1
+      )
+    end
+  end
+
+  defmodule AllTypes do
+    def manifest do
+      registrations = [
+        AlchemyCore.TestFixtures.registration(
+          :protocol_handlers,
+          :protocol,
+          :all_types,
+          __MODULE__
+        ),
+        AlchemyCore.TestFixtures.registration(:entity_types, :entity, :all_types, __MODULE__),
+        AlchemyCore.TestFixtures.registration(:commands, :command, :all_types, __MODULE__, %{
+          aliases: [:shortcut]
+        }),
+        AlchemyCore.TestFixtures.registration(:rulesets, :ruleset, :all_types, __MODULE__),
+        AlchemyCore.TestFixtures.registration(:event_handlers, :event, :all_types, __MODULE__, %{
+          subscriptions: [:fixture_event],
+          filter: :all,
+          mode: :async
+        }),
+        AlchemyCore.TestFixtures.registration(
+          :scheduled_systems,
+          :scheduled,
+          :all_types,
+          __MODULE__
+        )
+      ]
+
+      AlchemyCore.TestFixtures.manifest(:all_types, registrations: registrations)
+    end
+  end
+
+  defmodule Unlisted do
+    def manifest do
+      registrations =
+        for type <- [
+              :protocol_handlers,
+              :entity_types,
+              :commands,
+              :rulesets,
+              :event_handlers,
+              :scheduled_systems
+            ],
+            do: AlchemyCore.TestFixtures.registration(type, :unlisted, :unlisted, __MODULE__)
+
+      AlchemyCore.TestFixtures.manifest(:unlisted, registrations: registrations)
+    end
+  end
+
+  defmodule Crash do
+    def manifest do
+      AlchemyCore.TestFixtures.manifest(:crash,
+        children: [{AlchemyCore.TestFixtures.CrashWorker, []}]
+      )
+    end
+  end
+
+  defmodule CrashFirst do
+    def manifest do
+      AlchemyCore.TestFixtures.manifest(:crash_first,
+        children: [{AlchemyCore.TestFixtures.FailingWorker, []}]
+      )
+    end
+  end
+
+  defmodule DuplicateId do
+    def manifest, do: AlchemyCore.TestFixtures.manifest(:a)
+  end
+
+  defmodule Malformed do
+    def manifest, do: %{id: :malformed, requires: "invalid"}
+  end
+end
+
+defmodule AlchemyCore.TestFixtures.FailingWorker do
+  use GenServer
+
+  def start_link(_opts), do: GenServer.start_link(__MODULE__, [])
+
+  @impl true
+  def init(_state), do: {:stop, :fixture_initial_failure}
+end
+
+defmodule AlchemyCore.TestFixtures.CrashWorker do
+  use GenServer
+
+  def start_link(_opts), do: GenServer.start_link(__MODULE__, [])
+
+  @impl true
+  def init(state) do
+    if Application.get_env(:alchemy_core, :crash_fixture, false) do
+      {:ok, state, {:continue, :crash}}
+    else
+      {:ok, state}
+    end
+  end
+
+  @impl true
+  def handle_continue(:crash, _state), do: raise("fixture worker crash")
+
+  @impl true
+  def handle_info(:crash, state), do: {:noreply, state, {:continue, :crash}}
+end
