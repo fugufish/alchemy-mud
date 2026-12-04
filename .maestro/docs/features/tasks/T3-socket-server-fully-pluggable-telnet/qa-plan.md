@@ -1,5 +1,5 @@
 # QA Plan: Socket server: fully pluggable telnet server
-**Status:** Draft
+**Status:** Approved
 **Task:** T3 Socket server: fully pluggable telnet server (#3)
 **PRD:** GitHub issue #3@7ab32f4
 
