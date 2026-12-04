@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+cd "$root"
+
+env_file=${ALCHEMY_ENV_FILE:-$root/.env.worktree}
+if [[ -f $env_file ]]; then
+  declare -A existing_env=()
+  while IFS='=' read -r -d '' name value; do
+    [[ $name =~ ^[A-Za-z_][A-Za-z0-9_]*$ && $name != SHELLOPTS && $name != BASHOPTS ]] || continue
+    existing_env[$name]=$value
+  done < <(env -0)
+
+  set -a
+  source "$env_file"
+  set +a
+
+  for name in "${!existing_env[@]}"; do
+    if [[ ${!name-} != "${existing_env[$name]}" ]]; then
+      export "$name=${existing_env[$name]}"
+    fi
+  done
+fi
+
+if [[ ! -v DB_PORT || -z $DB_PORT ]]; then
+  echo 'DB_PORT is required and has no default' >&2
+  exit 1
+fi
+
+case ${DB_HOST:-127.0.0.1} in
+  localhost|127.0.0.1) ;;
+  /*)
+    echo 'bin/setup starts TCP Postgres on 127.0.0.1 only' >&2
+    exit 1
+    ;;
+  *)
+    echo 'refusing non-local database host' >&2
+    exit 1
+    ;;
+esac
+
+if [[ -n ${DOCKER_HOST:-} && $DOCKER_HOST != unix:///* ]]; then
+  echo 'refusing non-local docker host' >&2
+  exit 1
+fi
+
+docker_endpoint=$(docker context inspect --format '{{.Endpoints.docker.Host}}')
+if [[ $docker_endpoint != unix:///* ]]; then
+  echo 'refusing non-local docker host' >&2
+  exit 1
+fi
+
+export POSTGRES_USER=${POSTGRES_USER:-postgres}
+export POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-postgres}
+export COMPOSE_PROJECT_NAME="alchemy_${DB_PORT}"
+
+docker compose -f compose.yaml up -d --wait
+
+for database in alchemy_dev alchemy_test; do
+  exists=$(PGPASSWORD=$POSTGRES_PASSWORD psql -X -h 127.0.0.1 -p "$DB_PORT" -U "$POSTGRES_USER" -d postgres -Atqc "SELECT 1 FROM pg_database WHERE datname = '$database'")
+  if [[ $exists != 1 ]]; then
+    PGPASSWORD=$POSTGRES_PASSWORD psql -X -h 127.0.0.1 -p "$DB_PORT" -U "$POSTGRES_USER" -d postgres -c "CREATE DATABASE $database"
+  fi
+done
