@@ -1,5 +1,5 @@
 # Plan: Core umbrella and runtime composition skeleton
-**Status:** Draft
+**Status:** Approved
 **Task:** T29 Core umbrella and runtime composition skeleton (#29)
 **PRD:** GitHub issue #29@4473e5f
 
