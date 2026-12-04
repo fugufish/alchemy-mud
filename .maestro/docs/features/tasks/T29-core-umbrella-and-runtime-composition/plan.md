@@ -65,7 +65,7 @@ Rejected: core calling `AlchemyRuntime.plugins/0`. That would make the core appl
 9. `AlchemyCore.ConnectionSupervisor` — Supervisor placeholder, no children (#3)
 10. `AlchemyCore.TcpListener` — GenServer placeholder; `init` raises unless `Process.whereis(AlchemyCore.PluginSupervisor)` is already set; it does not open a socket
 
-On OTP 29.1.3, `Supervisor.which_children/1` returns this start order. Verified in stdlib `supervisor.erl`: child ids are stored newest-first and `children_to_list/4` reverses them. The release smoke test asserts `which_children` ids equal this list. Placeholders are permanent, do nothing else, and name the later issue in a one-line moduledoc.
+On this machine (Elixir 1.20.5, OTP 29), a three-child `:one_for_one` supervisor returned `Supervisor.which_children/1` ids `[3, 2, 1]` (newest first). `:supervisor.which_children/1` returned the same list. Tests assert start order by reversing that list: `Enum.reverse(ids)` equals the list above. Do not compare `which_children` to the start list directly. Placeholders are permanent, do nothing else, and name the later issue in a one-line moduledoc.
 
 `AlchemyRuntime.Supervisor` has no children.
 
@@ -73,11 +73,11 @@ Rejected: one combined "config/registries" process and one combined "repo and no
 
 ### Shared repo and migrations
 
-`Alchemy.Repo` lives in `alchemy_core` and is the single shared repo plugins will use (`use Ecto.Repo, otp_app: :alchemy_core, adapter: Ecto.Adapters.Postgres`). Define it in `apps/alchemy_core/lib/alchemy/repo.ex`. Core migrations live at `apps/alchemy_core/priv/repo/migrations` (commit the directory with `.gitkeep`; do not add a domain migration). Ecto's default lookup is `priv/<priv>/migrations` with `:priv` defaulting to `"repo"`, which is that directory.
+`Alchemy.Repo` lives in `alchemy_core` and is the single shared repo plugins will use (`use Ecto.Repo, otp_app: :alchemy_core, adapter: Ecto.Adapters.Postgres`). Define it in `apps/alchemy_core/lib/alchemy/repo.ex`. Core migrations live at `apps/alchemy_core/priv/repo/migrations` (commit the directory with `.gitkeep`; do not add a domain migration). Ecto's default priv directory is the repo module's last segment, lowercased (`Repo` → `priv/repo`). Leaving `:priv` unset is what selects that directory.
 
-Do not set `:priv`, do not call `Ecto.Migrator` during boot, and do not pass an explicit path list to `Ecto.Migrator.run/4` or a release command. Issue #33 (blocked by #29 and #2) adds per-plugin migration paths, a release `migrate` task, and an ordered migrator. A hard-coded path in this skeleton would block that. The extension point is the unset `:priv` plus the default directory, so a later migrator can append plugin paths without renaming the repo or moving core's directory.
+`Ecto.Migrator.migrations_path/1` returns `Application.app_dir(:alchemy_core, "priv/repo/migrations")`. That path is under `_build` (a symlink in dev and test), not the source tree. `repo_config_test.exs` (S4) asserts the module is `Alchemy.Repo`, `otp_app` is `:alchemy_core`, the application that loads it is `:alchemy_core`, `migrations_path/1` equals that `app_dir` path, repo config has no `:priv` key, and the source directory `apps/alchemy_core/priv/repo/migrations` exists in the tree.
 
-`repo_config_test.exs` (S4) asserts the module is `Alchemy.Repo`, `otp_app` is `:alchemy_core`, the application that loads it is `:alchemy_core`, `Ecto.Migrator.migrations_path/1` is `apps/alchemy_core/priv/repo/migrations`, and repo config has no `:priv` override.
+Do not set `:priv`, do not call `Ecto.Migrator` during boot, and do not pass an explicit path list to `Ecto.Migrator.run/4` or a release command. Issue #33 (blocked by #29 and #2) adds per-plugin migration paths, a release `migrate` task, and an ordered migrator. A hard-coded path in this skeleton would block that. The extension point is the unset `:priv` plus the default `priv/repo` directory, so a later migrator can append plugin paths without renaming the repo or moving core's directory.
 
 Rejected: `AlchemyCore.Repo`. The owner named the shared module `Alchemy.Repo` so later plugins have one stable name.
 
@@ -88,11 +88,11 @@ All connection settings are in `config/runtime.exs`, which Mix and the release l
 - `DB_PORT` unset or empty raises `DB_PORT is required and has no default`.
 - `DB_PORT` that is not an integer from 1 to 65535 raises `DB_PORT must be an integer`.
 - `DB_HOST` unset means `127.0.0.1`. `localhost`, `127.0.0.1`, and an absolute unix-socket path are local. Anything else raises `refusing non-local database host`.
-- A socket path does not waive `DB_PORT`.
+- A socket path does not waive `DB_PORT`. When `DB_HOST` is an absolute path, pass it to Postgrex as `socket_dir` and still pass `port` from `DB_PORT` (Postgrex puts that port in the socket filename). Do not set `hostname` in that case. When `DB_HOST` is `localhost` or `127.0.0.1`, set `hostname` and `port` and do not set `socket_dir`.
 - Username and password come from `POSTGRES_USER` and `POSTGRES_PASSWORD`. When unset, the app and `bin/setup` use the throwaway local values `postgres` and `postgres`. Do not commit another secret.
-- Database name: `POSTGRES_DB` when set; otherwise `alchemy_test` for `MIX_ENV=test` and `alchemy_dev` otherwise.
+- Database name comes from `config_env()`: `POSTGRES_DB` when set; otherwise `alchemy_test` when `config_env()` is `:test`, and `alchemy_dev` for every other env. A release boots with `config_env() == :prod`, so it uses `alchemy_dev`. `bin/setup` creates `alchemy_dev` (and `alchemy_test`) so the release smoke can connect.
 
-`config/runtime.exs` reads the process environment only. It does not read `.env.worktree`. Reading that file would hide an unset `DB_PORT` and break S5. Test helpers may load `.env.worktree` when `DB_PORT` is unset so `mix test` sees the worktree port; the S5 subprocess must run with `DB_PORT` removed and must not load the file.
+`config/runtime.exs` reads the process environment only. It does not read `.env.worktree`. Mix evaluates `config/runtime.exs` before `test/test_helper.exs`, so a helper cannot supply a missing `DB_PORT`. The shell exports it before `mix test`. The S5 subprocess runs with `DB_PORT` removed and does not source `.env.worktree`.
 
 The container's own listen port in `compose.yaml` is the image port 5432 on the right-hand side of the mapping. The published side is `127.0.0.1:${DB_PORT:?DB_PORT is required and has no default}:5432` with no default. That line is the only allowed `5432` under `config/`, `apps/`, `bin/`, and `compose.yaml`.
 
@@ -100,12 +100,12 @@ The container's own listen port in `compose.yaml` is the image port 5432 on the 
 
 `bin/setup` is the single committed setup command. It is idempotent and executable.
 
-1. From the repo root, load `.env.worktree` when `DB_PORT` is not already set.
+1. Env file path is `$ALCHEMY_ENV_FILE`, default `<repo root>/.env.worktree`. If that path exists, source it without overriding variables already set. If it does not exist, skip it. The unset-`DB_PORT` test points `ALCHEMY_ENV_FILE` at a nonexistent file so the real `.env.worktree` is not loaded.
 2. Exit 1 with `DB_PORT is required and has no default` when `DB_PORT` is still unset.
 3. Exit 1 with `refusing non-local database host` when `DB_HOST` is set to anything other than `localhost`, `127.0.0.1`, or an absolute socket path. When `DB_HOST` is a socket path, exit 1 with `bin/setup starts TCP Postgres on 127.0.0.1 only` (the host is local, and this task does not provision a socket).
-4. Exit 1 with `refusing non-local docker host` when `DOCKER_HOST` is set to a non-local value.
+4. Exit 1 with `refusing non-local docker host` when `DOCKER_HOST` is set and is not a `unix://` socket. Then, before compose, require `docker context inspect --format '{{.Endpoints.docker.Host}}'` to print a `unix://` endpoint (on this machine the local value is `unix:///var/run/docker.sock`). Any other effective endpoint gets the same refusal.
 5. Export the throwaway `POSTGRES_USER` / `POSTGRES_PASSWORD` defaults, then `docker compose -f compose.yaml up -d --wait`. Compose project and volume names include `DB_PORT` so worktrees do not share a container.
-6. Using host `psql` against `127.0.0.1:$DB_PORT`, create `alchemy_dev` and `alchemy_test` if they are missing.
+6. Using host `psql` against `127.0.0.1:$DB_PORT`, create `alchemy_dev` and `alchemy_test` if they are missing. The release connects to `alchemy_dev`.
 7. A second run leaves the container and databases in place and exits 0.
 
 Do not add `workflow.setup_command` to `.maestro/config.yml` in this task. Do not edit `AGENTS.md` or `qa-plan.md`.
@@ -114,13 +114,29 @@ Do not add `workflow.setup_command` to `.maestro/config.yml` in this task. Do no
 
 Task 1 writes the tests and the smallest umbrella that lets `mix test` compile and run. That scaffold is an empty core supervisor and an empty runtime supervisor, with no Ecto dependency, no release, and no `bin/setup`. Scenario tests use assertions, so a missing module or missing script is a failed assertion. After Task 1 the suite is red. Do not weaken those tests.
 
-`test/test_helper.exs` in each app may load `DB_PORT` from `.env.worktree` when the variable is unset. S5 starts a subprocess with `DB_PORT` stripped.
+`test/test_helper.exs` only starts ExUnit. It does not read `.env.worktree`. S5 starts a subprocess with `DB_PORT` removed from its environment.
 
 S6 is a negative test. It is green once the scaffold compiles with no forbidden dependency, and it must stay green when Task 3 adds Ecto. The rest of the suite stays red until the task that implements that scenario.
 
-`mix test` after Task 4 is the acceptance command. Run it from the umbrella root with Postgres up and `DB_PORT` available: `bin/setup`, then `mix deps.get && mix test`. Intermediate tasks run the test files they turn green. Task 3 leaves the release smoke red. Task 4 turns S1, S2, and S3 green.
+Acceptance command, from the umbrella root, after Postgres is up. The shell export is required because `mix test` will not load `.env.worktree`:
 
-Release smoke (S2 and S3) is an ExUnit test, not a hand-run script. It runs `MIX_ENV=prod mix release --overwrite` from the umbrella root, then `_build/prod/rel/alchemy/bin/alchemy eval` with `DB_PORT` in that process's environment. The eval prints started application names, `Supervisor.which_children(AlchemyCore.Supervisor)` ids, `AlchemyRuntime.plugins()`, the plugin supervisor's child count, and that the listener did not open a socket. Give the test a module timeout of at least three minutes. Do not exclude it from the default `mix test`.
+```bash
+bin/setup
+set -a; . ./.env.worktree; set +a
+mix deps.get && mix test
+```
+
+Intermediate tasks run the test files they turn green. Task 3 leaves the release smoke red. Task 4 turns S1, S2, and S3 green.
+
+S1 is verified from the per-app summaries `mix test` prints at the umbrella root (`==> alchemy_core` and `==> alchemy_runtime`, each with a test count). Both counts are at least 1 and the process exits 0. Do not add a meta-test that counts tests.
+
+Release smoke (S2 and S3) is one non-async ExUnit test, not a hand-run script. `bin/alchemy eval` does not boot the system; do not use it.
+
+- Build once, in `setup_all`, serially. The `mix test` process has `MIX_ENV=test`, so the build command's environment must set `MIX_ENV=prod` explicitly (`System.cmd` with that entry overriding the parent). The same environment includes `DB_PORT` and the Postgres role variables, because Mix loads `config/runtime.exs` while assembling the release.
+- `@moduletag timeout: 300_000` covers `setup_all` and the test, including the prod build and the daemon start. Do not exclude the test from the default `mix test`.
+- Start with `bin/alchemy daemon`, passing `DB_PORT` (and the Postgres role variables) in that process's environment so the booted `runtime.exs` sees them. Poll `bin/alchemy pid` until it exits 0, with a bounded timeout inside the test budget. Then query with `bin/alchemy rpc "<expr>"`.
+- The rpc expression runs on the booted node. It returns started application names, `Enum.reverse` of `Supervisor.which_children(AlchemyCore.Supervisor)` ids, `AlchemyRuntime.plugins()`, the plugin supervisor's child count, and that the listener did not open a socket.
+- `on_exit` always runs `bin/alchemy stop`, including when start or rpc fails.
 
 ### Out of scope
 
@@ -129,7 +145,7 @@ Plugin manifests and validation (#2), event dispatch (#30), tick logic (#31), so
 ### Invariants
 
 - No default for `DB_PORT`.
-- `Alchemy.Repo` in `:alchemy_core` is the only repo, and its migrations path stays Ecto's default `priv/repo/migrations` with no `:priv` override and no boot-time migrator.
+- `Alchemy.Repo` in `:alchemy_core` is the only repo. `:priv` stays unset, so Ecto uses `priv/repo` from the module's last segment. `migrations_path/1` is the `app_dir` path; the committed source directory is `apps/alchemy_core/priv/repo/migrations`. No boot-time migrator.
 - Setup and the repo refuse non-local database hosts.
 - Core's Mix and compiled application graph exclude `alchemy_web`, `alchemy_runtime`, protocol apps, and game plugins.
 - An empty plugin list starts no plugin workers.
@@ -148,18 +164,18 @@ Wave 1 writes the red suite and the host umbrella. Wave 2 adds setup. Wave 3 mak
 **Files:** mix.exs, .formatter.exs, .gitignore, README.md, config/config.exs, apps/alchemy_core/mix.exs, apps/alchemy_core/lib/alchemy_core/application.ex, apps/alchemy_core/test/test_helper.exs, apps/alchemy_core/test/repo_config_test.exs, apps/alchemy_core/test/dependency_graph_test.exs, apps/alchemy_core/test/supervision_order_test.exs, apps/alchemy_core/test/setup_command_test.exs, apps/alchemy_runtime/mix.exs, apps/alchemy_runtime/lib/alchemy_runtime/application.ex, apps/alchemy_runtime/test/test_helper.exs, apps/alchemy_runtime/test/plugin_list_test.exs, apps/alchemy_runtime/test/release_smoke_test.exs
 **Covers:** S1, S2, S3, S4, S5, S6
 
-Create the umbrella with `mix new` (Elixir `~> 1.20`) and one `--sup` app each for `alchemy_core` and `alchemy_runtime`. This is host scaffolding so the tests compile. Drop generated `hello` modules and their tests. Core's `mix.exs` has no Hex deps yet. Runtime's only dep is `{:alchemy_core, in_umbrella: true}`. Both application supervisors start with an empty child list. Root `mix.exs` has no release and no setup alias. `config/config.exs` sets no port and no plugin key yet. `.gitignore` is the Mix one (`/_build/`, `/deps/`, `/cover/`, `/tmp/`, `erl_crash.dump`, `*.ez`). README names `bin/setup`, the `DB_PORT` rule, `mix deps.get && mix test`, and `mix release`.
+Create the umbrella with `mix new` (Elixir `~> 1.20`) and one `--sup` app each for `alchemy_core` and `alchemy_runtime`. This is host scaffolding so the tests compile. Generate into a scratch directory and copy only new Mix files. Do not let `mix new` overwrite the tracked `.gitignore`, `AGENTS.md`, or `.maestro/`. Keep every existing `.gitignore` entry (including `.env.worktree`, `.maestro/signoff/*.local.json`, and `.maestro/maestro.db*`) and append `/tmp/` only if it is missing. Drop generated `hello` modules and their tests. Core's `mix.exs` has no Hex deps yet. Runtime's only dep is `{:alchemy_core, in_umbrella: true}`. Both application supervisors start with an empty child list. Root `mix.exs` has no release and no setup alias. `config/config.exs` sets no port and no plugin key yet. Each `test_helper.exs` only calls `ExUnit.start()`. README gives the acceptance command: `bin/setup`, then `set -a; . ./.env.worktree; set +a`, then `mix deps.get && mix test`, plus the `DB_PORT` rule and `mix release`.
 
 Write these tests, asserting the contracts in Global constraints, so they fail on the scaffold:
 
-- `repo_config_test.exs` (S4, S5): `Alchemy.Repo` is loaded from `:alchemy_core` with `otp_app: :alchemy_core`; `Ecto.Migrator.migrations_path/1` is `apps/alchemy_core/priv/repo/migrations` and config has no `:priv` override; with `DB_PORT` set to the worktree port, the repo's configured port equals that integer and `SELECT inet_server_port()` returns it; a source scan rejects a `DB_PORT` default, any `5432` outside the one compose mapping, and any explicit `Ecto.Migrator` path; a subprocess with `DB_PORT` unset exits non-zero and prints `DB_PORT is required and has no default`.
+- `repo_config_test.exs` (S4, S5): `Alchemy.Repo` is loaded from `:alchemy_core` with `otp_app: :alchemy_core`; `Ecto.Migrator.migrations_path/1` equals `Application.app_dir(:alchemy_core, "priv/repo/migrations")`; the source directory `apps/alchemy_core/priv/repo/migrations` exists and repo config has no `:priv` key; with `DB_PORT` set to the worktree port, `Alchemy.Repo.config()[:port]` equals that integer and `Alchemy.Repo.query!("SELECT 1")` succeeds (do not use `inet_server_port/0`; it returns the container's internal 5432); a source scan rejects a `DB_PORT` default, any `5432` outside the one compose mapping, and any explicit `Ecto.Migrator` path; a subprocess with `DB_PORT` removed exits non-zero and prints `DB_PORT is required and has no default`.
 - `dependency_graph_test.exs` (S6): load the compiled `alchemy_core.app` and Mix deps and reject `alchemy_web`, `alchemy_runtime`, `phoenix`, `thousand_island`, and names starting with `alchemy_protocol_`.
-- `supervision_order_test.exs` (S2 child order, in process): `Supervisor.which_children(AlchemyCore.Supervisor)` ids equal the ten-module list.
-- `setup_command_test.exs` (setup half of S4 and S5): `bin/setup` exits 1 with `DB_PORT is required and has no default` when the variable is unset, and exits 1 with `refusing non-local database host` for a host such as `db.example.com`. Missing script is a failed assertion.
+- `supervision_order_test.exs` (S2 child order, in process): `Enum.reverse` of `Supervisor.which_children(AlchemyCore.Supervisor)` ids equals the ten-module start list.
+- `setup_command_test.exs` (setup half of S4 and S5): with `ALCHEMY_ENV_FILE` pointed at a nonexistent file and `DB_PORT` unset, `bin/setup` exits 1 and prints `DB_PORT is required and has no default`; with that missing env file, `DB_PORT` set, and `DB_HOST=db.example.com`, it exits 1 and prints `refusing non-local database host`; with that missing env file, `DB_PORT` set, and `DOCKER_HOST=tcp://203.0.113.1:2375`, it exits 1 and prints `refusing non-local docker host`; a second `bin/setup` run, using the default env file, exits 0. Missing script is a failed assertion.
 - `plugin_list_test.exs` (S3): `AlchemyRuntime.plugins()` returns `[]`, `AlchemyRuntime.Supervisor` has no children, and `AlchemyCore.PluginSupervisor` has no children.
-- `release_smoke_test.exs` (S2, S3): build the `alchemy` release and eval the running system, as specified under Tests.
+- `release_smoke_test.exs` (S2, S3): boot the `alchemy` release with `daemon`, `pid`, `rpc`, and `stop`, as specified under Tests.
 
-S1 is this suite: both apps contain these tests, and `mix test` at the root is the command that must eventually exit 0. After this task it exits non-zero. S6 may already pass.
+S1's mechanical check is the umbrella `mix test` per-app summary: `==> alchemy_core` and `==> alchemy_runtime` each show at least one test, and the command exits 0. After this task it exits non-zero. S6 may already pass.
 
 ### Task 2. Add the local Postgres setup command
 **Role:** dev
@@ -169,9 +185,9 @@ S1 is this suite: both apps contain these tests, and `mix test` at the root is t
 **Files:** bin/setup, compose.yaml
 **Covers:** S1, S4, S5
 
-Add `compose.yaml` and executable `bin/setup` exactly as specified under Setup command and Database configuration. Published port binds `127.0.0.1` and uses `${DB_PORT:?DB_PORT is required and has no default}` with the container port `5432` on the right-hand side only. Image: `postgres:17-alpine`. No password and no port default in the compose file; the script exports the throwaway role before it runs compose.
+Add `compose.yaml` and executable `bin/setup` exactly as specified under Setup command and Database configuration. Published port binds `127.0.0.1` and uses `${DB_PORT:?DB_PORT is required and has no default}` with the container port `5432` on the right-hand side only. Image: `postgres:17-alpine`. No password and no port default in the compose file; the script exports the throwaway role before it runs compose. Honor `ALCHEMY_ENV_FILE`, and refuse a non-local `DOCKER_HOST` or a non-`unix://` endpoint from `docker context inspect` before `compose up`. Create `alchemy_dev` and `alchemy_test`.
 
-`setup_command_test.exs` goes green, including a second run that exits 0 while the container is already up. Do not change Task 1 assertions. Repo boot tests stay red until Task 3. The release smoke stays red until Task 4.
+`setup_command_test.exs` goes green, including the second run that exits 0. Do not change Task 1 assertions. Repo boot tests stay red until Task 3. The release smoke stays red until Task 4.
 
 ### Task 3. Implement core supervision, repo, and dependency boundary
 **Role:** dev
@@ -181,9 +197,9 @@ Add `compose.yaml` and executable `bin/setup` exactly as specified under Setup c
 **Files:** apps/alchemy_core/mix.exs, apps/alchemy_core/lib/alchemy_core/application.ex, apps/alchemy_core/lib/alchemy/repo.ex, apps/alchemy_core/lib/alchemy_core/config.ex, apps/alchemy_core/lib/alchemy_core/registries.ex, apps/alchemy_core/lib/alchemy_core/notifier.ex, apps/alchemy_core/lib/alchemy_core/event_bus.ex, apps/alchemy_core/lib/alchemy_core/tick_scheduler.ex, apps/alchemy_core/lib/alchemy_core/entity_supervisor.ex, apps/alchemy_core/lib/alchemy_core/plugin_supervisor.ex, apps/alchemy_core/lib/alchemy_core/connection_supervisor.ex, apps/alchemy_core/lib/alchemy_core/tcp_listener.ex, apps/alchemy_core/priv/repo/migrations/.gitkeep, config/config.exs, config/runtime.exs
 **Covers:** S2, S4, S5, S6
 
-Add the Ecto deps to `alchemy_core` only. Implement `config/runtime.exs`, `Alchemy.Repo`, the ten children, and the top-level supervisor in the order and with the failure strings under Global constraints. Set `config :alchemy_core, ecto_repos: [Alchemy.Repo]` and `config :alchemy_runtime, :plugins, []` in `config/config.exs`. Leave `:priv` unset so `priv/repo/migrations` stays the default directory #33 can extend.
+Add the Ecto deps to `alchemy_core` only. Implement `config/runtime.exs`, `Alchemy.Repo`, the ten children, and the top-level supervisor in the order and with the failure strings under Global constraints. Set `config :alchemy_core, ecto_repos: [Alchemy.Repo]` and `config :alchemy_runtime, :plugins, []` in `config/config.exs`. Choose the database with `config_env()` (`:test` → `alchemy_test`, otherwise `alchemy_dev`). Leave `:priv` unset so the default priv segment stays `repo`. Map a socket-path `DB_HOST` to Postgrex `socket_dir`.
 
-Run `bin/setup` first. `repo_config_test.exs`, `supervision_order_test.exs`, and `dependency_graph_test.exs` pass, including a real connection on the worktree `DB_PORT` and the unset-`DB_PORT` subprocess. `PluginSupervisor` still treats a non-empty list as a startup error that names issue #2. Placeholders do not subscribe, tick, accept, or create tables.
+Run `bin/setup`, then export `.env.worktree`, before the repo tests. `repo_config_test.exs`, `supervision_order_test.exs`, and `dependency_graph_test.exs` pass: configured `:port` equals `DB_PORT`, `SELECT 1` succeeds, `migrations_path/1` equals the `app_dir` path, and the reversed child ids match the start list. `PluginSupervisor` still treats a non-empty list as a startup error that names issue #2. Placeholders do not subscribe, tick, accept, or create tables.
 
 Leave the release smoke red. Do not add the release in this task.
 
@@ -197,4 +213,4 @@ Leave the release smoke red. Do not add the release in this task.
 
 Add `AlchemyRuntime.plugins/0` and the umbrella release `alchemy` from Release composition. Keep `AlchemyRuntime.Supervisor` empty. Do not add runtime deps beyond `alchemy_core`.
 
-`plugin_list_test.exs` and `release_smoke_test.exs` pass: the eval shows `:alchemy_core` and `:alchemy_runtime` started, the ten core children in order, `plugins == []`, no plugin children, and the listener not listening. From a clean environment with `bin/setup` and `DB_PORT` exported, `mix deps.get && mix test` at the umbrella root exits 0, with at least one passing test in each app (S1).
+`plugin_list_test.exs` and `release_smoke_test.exs` pass. The rpc result shows `:alchemy_core` and `:alchemy_runtime` started, the reversed child ids equal to the ten-module start list, `plugins == []`, no plugin children, and the listener not listening. The daemon was started with `DB_PORT` set and connects to `alchemy_dev`. `on_exit` stops it. After `bin/setup` and `set -a; . ./.env.worktree; set +a`, `mix deps.get && mix test` at the umbrella root exits 0, and the printed `==> alchemy_core` and `==> alchemy_runtime` summaries each show at least one test (S1).
