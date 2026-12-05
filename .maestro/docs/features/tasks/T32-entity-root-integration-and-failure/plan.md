@@ -67,6 +67,8 @@ Other API calls:
 
 An entity whose first start is still in progress reports `:restarting`. The status means "attached but not ready".
 
+**Known limitation for #21: the first start blocks the root.** The first bring-up runs inside `Branch.init/1`. `DynamicSupervisor.start_child/2` on the shared `EntitySupervisor` therefore blocks for the whole duration of the entity's `init/1` and its child starts. During that time, other attaches, detaches and root calls queue behind it. Entity `init/1` and child starts must stay fast, and slow loading belongs after `init`.
+
 `detach/1` waits for an `init/1` that is in progress to return, because the branch handles shutdown only between starts. Tests release any blocked fixture `init` before detaching.
 
 Rejected: relying on `@behaviour` compile warnings. They are not enforced at runtime, and AC4 asks for an attach-time error. Rejected: validating in the server's `init`. A partially started branch would already be registered.
@@ -107,7 +109,11 @@ All keys live in the existing `AlchemyCore.Registry`. Both are registered by **e
 
 1. Start each spec in order. Record `pid → child_id` immediately after each start returns, before the Branch reads any message. A start failure moves to step 4.
 2. **Completeness check.** Selectively receive, with `after 0`, any `{:EXIT, pid, reason}` already queued from a pid of incarnation N. Such a child exited after its start returned. If there is one, go to step 4 with that child and reason.
-3. **Publish.** Call `GenServer.call(server, :publish_ready)` inside `try`/`catch :exit`. The server registers `{AlchemyCore.Entity, id}` with value N and replies. If the call exits, the server died: selectively receive its `{:EXIT, server_pid, reason}`, which is guaranteed because it is linked, and go to step 4 with `AlchemyCore.Entity.Server` and that reason. On success, N is ready.
+3. **Publish.** Call `GenServer.call(server, :publish_ready, 5_000)` inside `try`/`catch :exit`. The server registers `{AlchemyCore.Entity, id}` with value N and replies.
+   - **The call exits because the server died.** Selectively receive its `{:EXIT, server_pid, reason}`, which is guaranteed because they are linked. Go to step 4 with `AlchemyCore.Entity.Server` and that reason.
+   - **The call times out.** The server may be alive but stuck, so the Branch sends `Process.exit(server_pid, :kill)`, then waits for and consumes its `{:EXIT, server_pid, _}`. Go to step 4 with `AlchemyCore.Entity.Server` and `reason: :publish_timeout`.
+
+   A late reply from a timed-out call is discarded by `GenServer.call`'s alias. On success, N is ready.
 4. **Bring-up failure.** Tear down the started processes in reverse order (see teardown below).
    - **N = 1:** unregister the branch key and return `{:stop, {:shutdown, {:init_failed, {child_id, reason}}}}` from `init/1`. The `{:shutdown, _}` wrapper keeps OTP from logging a crash report. `DynamicSupervisor.start_child/2` returns that error, and `attach` unwraps it.
    - **N > 1:** count it as a failure, as in section 5, with `reason: {:start_failed, reason}` for a step 1 failure or the exit reason for steps 2–3, then retry or give up.
@@ -163,8 +169,10 @@ The reason is exact because it comes from the link, and the event for N is emitt
 
 **Teardown** (shared by failure, bring-up failure and shutdown). In reverse start order, for each live process of N:
 
-- `:brutal_kill` → `Process.exit(pid, :kill)`;
+- `:brutal_kill` → `Process.exit(pid, :kill)`, then wait for the matching `{:EXIT, pid, _}` with no timeout. A kill always produces it.
 - otherwise `Process.exit(pid, :shutdown)`, then wait for the matching `{:EXIT, pid, _}` with the spec's timeout. `:infinity` means wait indefinitely. On timeout, send `:kill` and wait for the `EXIT`.
+
+Every path waits for the process's `EXIT` before teardown moves on. No replacement is ever started while an old process, and any name it holds, is still alive. Without the wait, a replacement can fail with `{:error, {:already_started, old_pid}}`.
 
 Teardown consumes each `EXIT` with a selective receive, so it never reaches `handle_info`. The address key disappears when the server dies.
 
@@ -337,7 +345,8 @@ Edit `@moduledoc`/`@doc` text only, with no code changes, so that a #21 implemen
   - the subtree contract: linked children, start order, reverse-order teardown honouring `shutdown`, any exit (including `:normal`) as failure, and the ignored `restart` field;
   - that a nested supervisor's internal restarts are invisible to core;
   - `[:alchemy, :entity, :failed]` with every metadata key and the observation rule;
-  - that the first start never emits `:failed`.
+  - that the first start never emits `:failed`;
+  - that the first start blocks the shared `EntitySupervisor` for the duration of entity `init`.
 - **`AlchemyCore.EventBus`.** Under API and Guarantees:
   - the `{:entity, id}` target;
   - serial per-entity handling and per-submitter order;
