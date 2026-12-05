@@ -18,7 +18,13 @@ defmodule AlchemyCore.TestFixtures do
     malformed: AlchemyCore.TestFixtures.Malformed,
     improper_requires: AlchemyCore.TestFixtures.ImproperRequires,
     invalid_child: AlchemyCore.TestFixtures.InvalidChild,
-    invalid_child_start: AlchemyCore.TestFixtures.InvalidChildStart
+    invalid_child_start: AlchemyCore.TestFixtures.InvalidChildStart,
+    event_a: AlchemyCore.TestFixtures.EventA,
+    event_b: AlchemyCore.TestFixtures.EventB,
+    same_filter_a: AlchemyCore.TestFixtures.SameFilterA,
+    same_filter_b: AlchemyCore.TestFixtures.SameFilterB,
+    exclusive_a: AlchemyCore.TestFixtures.ExclusiveA,
+    exclusive_b: AlchemyCore.TestFixtures.ExclusiveB
   }
 
   def app(name), do: :"alchemy_fixture_#{name}"
@@ -72,6 +78,10 @@ defmodule AlchemyCore.TestFixtures do
       contract_version: apply(Alchemy.Plugin, :contract_version, []),
       metadata: metadata
     )
+  end
+
+  def event_registration(owner, key, metadata) when is_map(metadata) do
+    registration(:event_handlers, key, owner, __MODULE__.EventHandler, metadata)
   end
 
   defmodule A do
@@ -160,6 +170,8 @@ defmodule AlchemyCore.TestFixtures do
 
       AlchemyCore.TestFixtures.manifest(:all_types, registrations: registrations)
     end
+
+    def handle_event(_event, _config), do: :ok
   end
 
   defmodule Unlisted do
@@ -222,6 +234,113 @@ defmodule AlchemyCore.TestFixtures do
         children: [%{id: :worker, start: :invalid}]
       )
     end
+  end
+
+  defmodule EventA do
+    def manifest do
+      AlchemyCore.TestFixtures.manifest(:event_a,
+        registrations: [
+          AlchemyCore.TestFixtures.event_registration(:event_a, {:event_a, :listener}, %{
+            filter: %{type: :fixture_a_event},
+            mode: :sync,
+            config: :event_a
+          })
+        ]
+      )
+    end
+  end
+
+  defmodule EventB do
+    def manifest do
+      AlchemyCore.TestFixtures.manifest(:event_b,
+        registrations: [
+          AlchemyCore.TestFixtures.event_registration(:event_b, {:event_b, :listener}, %{
+            filter: %{type: :fixture_b_event},
+            mode: :sync,
+            config: :event_b
+          })
+        ]
+      )
+    end
+  end
+
+  defmodule SameFilterA do
+    def manifest do
+      AlchemyCore.TestFixtures.manifest(:same_filter_a,
+        registrations: [
+          AlchemyCore.TestFixtures.event_registration(
+            :same_filter_a,
+            {:same_filter_a, :listener},
+            %{
+              filter: %{type: :fixture_same_event},
+              mode: :sync,
+              order: 1,
+              config: :same_filter_a
+            }
+          )
+        ]
+      )
+    end
+  end
+
+  defmodule SameFilterB do
+    def manifest do
+      AlchemyCore.TestFixtures.manifest(:same_filter_b,
+        registrations: [
+          AlchemyCore.TestFixtures.event_registration(
+            :same_filter_b,
+            {:same_filter_b, :listener},
+            %{
+              filter: %{type: :fixture_same_event},
+              mode: :sync,
+              order: 0,
+              config: :same_filter_b
+            }
+          )
+        ]
+      )
+    end
+  end
+
+  defmodule ExclusiveA do
+    def manifest do
+      AlchemyCore.TestFixtures.manifest(:exclusive_a,
+        registrations: [
+          AlchemyCore.TestFixtures.event_registration(:exclusive_a, {:exclusive_a, :resolver}, %{
+            filter: %{type: :fixture_exclusive_event},
+            mode: :sync,
+            exclusive: :fixture_resolver,
+            config: :exclusive_a
+          })
+        ]
+      )
+    end
+  end
+
+  defmodule ExclusiveB do
+    def manifest do
+      AlchemyCore.TestFixtures.manifest(:exclusive_b,
+        registrations: [
+          AlchemyCore.TestFixtures.event_registration(:exclusive_b, {:exclusive_b, :resolver}, %{
+            filter: %{type: :fixture_exclusive_event},
+            mode: :sync,
+            exclusive: :fixture_resolver,
+            config: :exclusive_b
+          })
+        ]
+      )
+    end
+  end
+
+  defmodule EventHandler do
+    @moduledoc false
+
+    def handle_event(%{id: id}, {:forward, pid, tag}) when is_pid(pid) do
+      send(pid, {:delivered, tag, id})
+      :ok
+    end
+
+    def handle_event(_event, value), do: {:ok, value}
   end
 end
 
