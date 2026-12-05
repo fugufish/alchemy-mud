@@ -23,8 +23,8 @@ Core starts one `:one_for_one` supervisor in this order:
 9. `AlchemyCore.ConnectionSupervisor`
 10. `AlchemyCore.TcpListener`
 
-Several entries remain placeholders: Notifier (#4), EventBus (#30),
-TickScheduler (#31), and EntitySupervisor (#32).
+Several entries remain placeholders: Notifier (#4), TickScheduler (#31), and
+EntitySupervisor (#32).
 
 ## Telnet socket server
 
@@ -182,6 +182,285 @@ contracts before the listener stage. Missing dependencies, dependency cycles,
 duplicate plugin IDs or `{type, key}` entries, and contract mismatches stop
 startup. Plugin child workers run under a per-plugin supervisor; exhausting
 that supervisor's restart limit stops the plugin subtree without stopping core.
+
+## Event bus
+
+`AlchemyCore.EventBus` routes an in-memory `Alchemy.Event` envelope to sync
+handlers and async subscribers. It is not an event store: events are not
+persisted or replayed, and in-flight or queued events are lost on a restart.
+Plugin subscriptions are restored from the plugin registry after a bus
+restart (issue #22). Durable delivery belongs to the notifier (issue #4).
+
+### Envelopes
+
+| Field | Set by | Notes |
+| --- | --- | --- |
+| `id` | bus | Non-empty binary; `Alchemy.Event.new/1` generates it. |
+| `type` | caller | Atom other than `nil`, `true`, or `false`. |
+| `schema_version` | caller | Must be `1`; the only supported version. |
+| `source` | caller | Any non-nil term. |
+| `target` | caller | Any term; mutually exclusive with `topic`. |
+| `topic` | caller | Atom; mutually exclusive with `target`. |
+| `correlation_id` | caller or bus | Root default is the event `id`; `emit/1` sets it from the cause. |
+| `causation_id` | caller or bus | Root default is `nil`; `emit/1` sets it to the cause `id`. |
+| `seq` | route worker | Starts at 1 per worker lifetime. |
+| `timestamp` | bus | UTC `DateTime`; `Alchemy.Event.new/1` generates it. |
+| `payload` | caller | Map, default `%{}`. |
+
+`id`, `seq`, and `timestamp` are bus-assigned. Passing any of them to
+`Alchemy.Event.new/1`, `dispatch/2`, or `emit/1` is rejected with reason
+`{:bus_assigned, field}`.
+
+`new/1` accepts a map or keyword list and returns `{:ok, event}` or
+`{:error, %Alchemy.Event.ValidationError{field: field, reason: reason}}`.
+The exception message names the field. Reasons include:
+
+- `{:missing, field}`, including `field: :target_or_topic` when neither route
+  field is set;
+- `{:conflict, [:target, :topic]}` when both are set;
+- `{:unsupported, version}` for any `schema_version` except `1`;
+- `{:invalid, value}` for a wrong-typed field;
+- `{:unknown_field, key}` for an attribute the envelope does not define;
+- `{:bus_assigned, field}` for a caller-supplied bus field.
+
+```elixir
+{:ok, event} =
+  Alchemy.Event.new(%{
+    type: :player_said,
+    schema_version: 1,
+    source: {:plugin, :my_plugin},
+    target: {:player, 42},
+    payload: %{text: "hello"}
+  })
+```
+
+A root event's `correlation_id` defaults to its own `id` when omitted or
+`nil`; `causation_id` defaults to `nil`. Inside a handler, `emit/1` copies the
+handled event's `correlation_id` and sets `causation_id` to its `id`.
+Supplying either key inside a handler returns
+`{:error, %Alchemy.Event.ValidationError{reason: {:set_by_bus, field}}}` and
+fires `event.rejected` telemetry. A handler that spawns processes must pass
+the ids from `current_event/0` explicitly.
+
+### Dispatch and emit
+
+`dispatch/2` validates the attributes, routes the event, and waits for its
+sync handlers. It returns:
+
+- `{:ok, event, results}`, where `results` is `[{subscription_id, value}]` in
+  run order; a handler returning `:ok` contributes `:ok`;
+- `{:error, %Alchemy.Event.ValidationError{}}` before any handler runs;
+- `{:error, %AlchemyCore.EventBus.HandlerError{}}` for the first failing sync
+  handler;
+- `{:error, :timeout}` when the timeout expires; the event may still be
+  handled;
+- `{:error, {:route_down, reason}}` when the route worker cannot be started or
+  exits during the dispatch call, for example while the bus is restarting;
+- `{:error, :nested_dispatch}` when called from inside a handler.
+
+The default timeout is 5 seconds. Override it with `dispatch(attrs,
+timeout: 2_000)`; `timeout: nil` also uses the 5 second default.
+
+`emit/1` validates and casts the event to its route without waiting. It
+returns `{:ok, event}` or `{:error, %Alchemy.Event.ValidationError{}}`, and
+`{:error, {:route_down, reason}}` when the route cannot start. A cast lost
+because the worker dies before handling it is not reported. Sync handler
+failures of an emitted event only fire telemetry and a log entry.
+
+Handlers must use `emit/1` for further events: `dispatch/2` inside a handler
+returns `{:error, :nested_dispatch}`. `emit/1` also fills the correlation and
+causation ids:
+
+```elixir
+AlchemyCore.EventBus.dispatch(%{
+  type: :player_said,
+  schema_version: 1,
+  source: {:plugin, :my_plugin},
+  target: {:player, 42},
+  payload: %{text: "hello"}
+})
+#=> {:ok, %Alchemy.Event{}, [{{:plugin, :my_plugin, {:my_plugin, :on_say}}, :ok}]}
+```
+
+```elixir
+def handle_event(event, _config) do
+  AlchemyCore.EventBus.emit(%{
+    type: :player_heard,
+    schema_version: 1,
+    source: {:plugin, :my_plugin},
+    target: {:player, 42},
+    payload: event.payload
+  })
+end
+```
+
+### Routing and ordering
+
+An event's route is `{:target, target}` or `{:topic, topic}`. Each route has
+one worker that handles one event at a time, so each submitter's events for
+that route are handled in submission order. There is no ordering across
+routes. `seq` counts events within one route worker's lifetime only: it
+starts at 1 and restarts at 1 when the worker is replaced.
+
+Route workers are `:temporary`; a crashed worker stops, and the next
+submission starts a new one. `stop_route/1` stops a worker and drops the
+events still queued to it.
+
+Matching sync handlers run in ascending `{order, id}` order. `order` is an
+integer defaulting to `0`, and `id` sorts in Erlang term order. The first
+failure stops the chain, is returned to the `dispatch/2` caller as an
+`AlchemyCore.EventBus.HandlerError`, fires `handler.failed` telemetry, and
+skips async delivery. A handler failure never crashes the route worker.
+`HandlerError.kind` is `:error` for `{:error, reason}` or an unexpected
+return, and `:raise`, `:throw`, or `:exit` for those failures.
+
+### Async delivery
+
+Async subscribers receive the event only after the whole sync chain succeeds.
+Delivery is in-memory and best effort. Each subscriber holds at most its
+`queue_limit` events (default `1_000`); the newest event beyond that is
+dropped with `subscriber.dropped` telemetry and reason `:full`. An event for
+a subscriber whose worker is not registered is dropped with reason
+`:unavailable`. Events queued in a crashed or replaced subscriber are lost,
+and reinstalling plugin handlers drops events still queued in the old
+workers.
+
+An async handler failure fires `subscriber.failed` telemetry and an error log,
+and the worker continues with its next event.
+
+### Subscriber crashes
+
+Every async subscription runs in its own worker, started fresh on each
+restart with a new reference and counter. A `:normal` or `:shutdown` exit is
+ignored, as is a `{:shutdown, reason}` exit. Any other exit restarts the
+worker; more than three such crashes in a rolling 5 second window disables
+the subscription. A disabled subscription is removed from routing and fires
+`subscriber.disabled` telemetry.
+
+A failed plugin subscription stays disabled until the next
+`install_plugin_handlers/1` call or a bus restart. A failed runtime
+subscription stays disabled until it is unsubscribed and subscribed again.
+
+`AlchemyCore.EventBus` is a `:rest_for_one` supervisor of the subscriber
+supervisor, `AlchemyCore.EventBus.Subscriptions`, and the route supervisor. If
+`Subscriptions` restarts, route workers stop and start again on their next
+submission, runtime subscriptions are lost, and plugin subscriptions are
+restored from the plugin registry. Worker crashes do not consume a
+supervisor's restart intensity.
+
+### Plugin handlers
+
+An `:event_handlers` registration becomes a subscription with id
+`{:plugin, owner, key}`. Runtime subscription ids may not use that shape.
+`module` must implement `Alchemy.EventHandler`; `handle_event/2` receives the
+event and the registration's `config`. Return `:ok` or `{:ok, value}` for
+success. The value from a sync handler appears in the dispatch results.
+`{:error, reason}`, a raise, a throw, or an exit counts as a failure.
+
+```elixir
+defmodule MyPlugin.Manifest do
+  @behaviour Alchemy.Plugin
+
+  @impl true
+  def manifest do
+    %Alchemy.Plugin.Manifest{
+      id: :my_plugin,
+      version: "1.0.0",
+      contract_version: Alchemy.Plugin.contract_version(),
+      registrations: [
+        %Alchemy.Plugin.Registration{
+          type: :event_handlers,
+          key: {:my_plugin, :on_say},
+          owner: :my_plugin,
+          module: MyPlugin.OnSay,
+          contract_version: Alchemy.Plugin.contract_version(),
+          metadata: %{
+            filter: %{type: :player_said},
+            mode: :sync,
+            order: 10,
+            config: %{reply: true}
+          }
+        },
+        %Alchemy.Plugin.Registration{
+          type: :event_handlers,
+          key: {:my_plugin, :audit_say},
+          owner: :my_plugin,
+          module: MyPlugin.AuditSay,
+          contract_version: Alchemy.Plugin.contract_version(),
+          metadata: %{
+            filter: %{type: :player_said},
+            mode: :async,
+            queue_limit: 500
+          }
+        }
+      ]
+    }
+  end
+end
+
+defmodule MyPlugin.OnSay do
+  @behaviour Alchemy.EventHandler
+
+  @impl true
+  def handle_event(event, _config), do: {:ok, %{handled: event.id}}
+end
+
+defmodule MyPlugin.AuditSay do
+  @behaviour Alchemy.EventHandler
+
+  @impl true
+  def handle_event(event, _config), do: {:ok, %{audited: event.id}}
+end
+```
+
+The metadata keys are:
+
+- `:filter` (required) - `:all`, or a non-empty map with any of `:type`,
+  `:topic`, and `:target`. A present key matches by exact equality.
+- `:mode` (required) - `:sync` or `:async`.
+- `:order` - integer, default `0`. Orders sync handlers.
+- `:exclusive` - any non-nil term naming a slot only one subscription may
+  fill.
+- `:queue_limit` - positive integer, default `1_000`. Used by async handlers.
+- `:config` - passed as the second argument of `handle_event/2`; default `nil`.
+
+Other metadata keys are ignored. Only an omitted optional key takes its
+default; a present `nil` for `:order`, `:queue_limit`, or `:exclusive` is
+invalid. An invalid event handler fails startup with
+`{:invalid_event_handler, detail}`.
+
+Because `key` is the registry identity, two plugins that both register
+`:event_handlers` key `:on_say` fail startup with a duplicate `{type, key}`
+error, as any other registry type would. Prefer plugin-namespaced keys such
+as `{:my_plugin, :on_say}`. Handlers with the same filter do not collide; each
+one runs. The `exclusive` metadata is the only cross-plugin slot rule: two
+`:event_handlers` registrations that share a non-nil `exclusive` term fail
+startup with `{:duplicate_exclusive_key, :event_handlers}`.
+At runtime, `subscribe/1` with an `exclusive` key already used by another
+subscription returns `{:error, {:exclusive_conflict, key}}`.
+
+At startup `AlchemyCore.PluginSupervisor` passes every `:event_handlers`
+registration to `AlchemyCore.EventBus.install_plugin_handlers/1`, which
+replaces all plugin subscriptions; an error aborts startup before the
+listener starts. `subscribe/1` and `unsubscribe/1` manage runtime
+subscriptions. Plugin subscriptions cannot be unsubscribed
+(`{:error, :plugin_owned}`).
+
+### Telemetry
+
+The bus emits these events:
+
+| Event | Measurements | Metadata |
+| --- | --- | --- |
+| `[:alchemy, :event_bus, :event, :rejected]` | `%{count: 1}` | `field`, `reason`, `error` |
+| `[:alchemy, :event_bus, :handler, :failed]` | `%{count: 1}` | `subscription_id`, `owner`, `event_id`, `type`, `kind`, `reason` |
+| `[:alchemy, :event_bus, :subscriber, :failed]` | `%{count: 1}` | `subscription_id`, `owner`, `event_id`, `type`, `kind`, `reason` |
+| `[:alchemy, :event_bus, :subscriber, :dropped]` | `%{count: 1, queue_len: n}` | `subscription_id`, `owner`, `event_id`, `type`, `limit`, `reason` |
+| `[:alchemy, :event_bus, :subscriber, :disabled]` | `%{count: 1}` | `subscription_id`, `owner`, `crashes`, `reason` |
+
+`subscriber.dropped` metadata `reason` is `:full` or `:unavailable`.
+`subscriber.disabled` metadata `crashes` is the crash count in the current
+window.
 
 ## Plugin migrations
 

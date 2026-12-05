@@ -10,9 +10,9 @@ defmodule AlchemyCore.PluginRegistry do
 
   Each object is `{{type, key}, registration}`, where `registration` is an
   `%Alchemy.Plugin.Registration{}`. A plugin's `:plugin_manifest` module
-  declares those entries from `manifest/0`. Event filters, execution mode,
-  command aliases, and subscriptions stay in the registration's `metadata`;
-  this module does not execute them.
+  declares those entries from `manifest/0`. This module does not execute
+  registration `metadata`; `AlchemyCore.EventBus` executes `:event_handlers`
+  registrations. `all/1` and `all/2` list every registration of one type.
 
   There is no replacement policy in v1. Duplicate `{type, key}` entries are
   rejected before installation. Lookup does not overwrite an entry or choose
@@ -46,6 +46,34 @@ defmodule AlchemyCore.PluginRegistry do
     case lookup(table_name, {type, key}) do
       [{_stored_key, registration}] -> {:ok, registration}
       _missing -> :error
+    end
+  end
+
+  @doc """
+  Returns every registration of `type` in the production table.
+  """
+  @spec all(atom()) :: [Alchemy.Plugin.Registration.t()]
+  def all(type) when is_atom(type), do: all(type, table_name())
+
+  @doc """
+  Returns every registration of `type` in `table_name`, in no defined order.
+
+  Returns `[]` when the table is absent.
+  """
+  @spec all(atom(), atom()) :: [Alchemy.Plugin.Registration.t()]
+  def all(type, table_name) when is_atom(type) and is_atom(table_name) do
+    case :ets.whereis(table_name) do
+      :undefined ->
+        []
+
+      tid ->
+        try do
+          tid
+          |> :ets.match_object({{type, :_}, :_})
+          |> Enum.map(fn {_stored_key, registration} -> registration end)
+        rescue
+          ArgumentError -> []
+        end
     end
   end
 
