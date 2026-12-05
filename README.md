@@ -83,8 +83,9 @@ that supervisor's restart limit stops the plugin subtree without stopping core.
 
 `AlchemyCore.EventBus` routes an in-memory `Alchemy.Event` envelope to sync
 handlers and async subscribers. It is not an event store: events are not
-persisted or replayed, and nothing survives a restart (issue #22). Durable
-delivery belongs to the notifier (issue #4).
+persisted or replayed, and in-flight or queued events are lost on a restart.
+Plugin subscriptions are restored from the plugin registry after a bus
+restart (issue #22). Durable delivery belongs to the notifier (issue #4).
 
 ### Envelopes
 
