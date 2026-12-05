@@ -3,7 +3,8 @@ defmodule AlchemyCore.DependencyGraphTest do
   # web app, the composition app, protocol plugins, or game plugins.
   use ExUnit.Case, async: true
 
-  @forbidden [:alchemy_web, :alchemy_runtime, :phoenix, :thousand_island]
+  # The TCP acceptor is a core dependency per #3.
+  @forbidden [:alchemy_web, :alchemy_runtime, :phoenix]
 
   defp forbidden?(app) do
     app in @forbidden or String.starts_with?(Atom.to_string(app), "alchemy_protocol_")
