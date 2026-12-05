@@ -18,7 +18,14 @@ defmodule AlchemyCore.TestFixtures do
     malformed: AlchemyCore.TestFixtures.Malformed,
     improper_requires: AlchemyCore.TestFixtures.ImproperRequires,
     invalid_child: AlchemyCore.TestFixtures.InvalidChild,
-    invalid_child_start: AlchemyCore.TestFixtures.InvalidChildStart
+    invalid_child_start: AlchemyCore.TestFixtures.InvalidChildStart,
+    mig_a: AlchemyCore.TestFixtures.MigA,
+    mig_b: AlchemyCore.TestFixtures.MigB,
+    mig_c: AlchemyCore.TestFixtures.MigC,
+    collide_a: AlchemyCore.TestFixtures.CollideA,
+    collide_b: AlchemyCore.TestFixtures.CollideB,
+    rb_a: AlchemyCore.TestFixtures.RbA,
+    rb_b: AlchemyCore.TestFixtures.RbB
   }
 
   def app(name), do: :"alchemy_fixture_#{name}"
@@ -56,6 +63,15 @@ defmodule AlchemyCore.TestFixtures do
       registrations: Keyword.get(opts, :registrations, []),
       children: Keyword.get(opts, :children, [])
     ]
+
+    # Include migrations only when the caller sets it. Existing fixtures then
+    # keep building before that manifest field exists.
+    fields =
+      if Keyword.has_key?(opts, :migrations) do
+        fields ++ [migrations: Keyword.fetch!(opts, :migrations)]
+      else
+        fields
+      end
 
     manifest_module = Alchemy.Plugin.Manifest
     struct!(manifest_module, fields)
@@ -220,6 +236,64 @@ defmodule AlchemyCore.TestFixtures do
     def manifest do
       AlchemyCore.TestFixtures.manifest(:invalid_child_start,
         children: [%{id: :worker, start: :invalid}]
+      )
+    end
+  end
+
+  defmodule MigA do
+    def manifest do
+      AlchemyCore.TestFixtures.manifest(:mig_a,
+        migrations: Path.expand("../fixtures/migrations/mig_a", __DIR__)
+      )
+    end
+  end
+
+  defmodule MigB do
+    def manifest do
+      AlchemyCore.TestFixtures.manifest(:mig_b,
+        requires: [:mig_a],
+        migrations: Path.expand("../fixtures/migrations/mig_b", __DIR__)
+      )
+    end
+  end
+
+  defmodule MigC do
+    def manifest do
+      AlchemyCore.TestFixtures.manifest(:mig_c,
+        migrations: Path.expand("../fixtures/migrations/mig_c", __DIR__)
+      )
+    end
+  end
+
+  defmodule CollideA do
+    def manifest do
+      AlchemyCore.TestFixtures.manifest(:collide_a,
+        migrations: Path.expand("../fixtures/migrations/collide_a", __DIR__)
+      )
+    end
+  end
+
+  defmodule CollideB do
+    def manifest do
+      AlchemyCore.TestFixtures.manifest(:collide_b,
+        migrations: Path.expand("../fixtures/migrations/collide_b", __DIR__)
+      )
+    end
+  end
+
+  defmodule RbA do
+    def manifest do
+      AlchemyCore.TestFixtures.manifest(:rb_a,
+        migrations: Path.expand("../fixtures/migrations/rb_a", __DIR__)
+      )
+    end
+  end
+
+  defmodule RbB do
+    def manifest do
+      AlchemyCore.TestFixtures.manifest(:rb_b,
+        requires: [:rb_a],
+        migrations: Path.expand("../fixtures/migrations/rb_b", __DIR__)
       )
     end
   end
