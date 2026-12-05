@@ -1,5 +1,5 @@
 # Plan: Entity root integration and failure contract
-**Status:** Draft
+**Status:** Approved
 **Task:** T32 Entity root integration and failure contract (#32)
 **PRD:** GitHub issue #32@5792ec2
 
