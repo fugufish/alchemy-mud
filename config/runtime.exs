@@ -16,6 +16,23 @@ db_port =
       end
   end
 
+mud_port =
+  case System.get_env("MUD_PORT") do
+    value when value in [nil, ""] ->
+      raise "MUD_PORT is required and has no default"
+
+    value ->
+      case Integer.parse(value) do
+        {port, ""} when port in 1..65_535 -> port
+        _ -> raise "MUD_PORT must be an integer between 1 and 65535"
+      end
+  end
+
+config :alchemy_core, :mud_port, mud_port
+
+config :alchemy_core, AlchemyCore.TcpListener,
+  port: if(config_env() == :test, do: 0, else: mud_port)
+
 username = System.get_env("POSTGRES_USER") || "postgres"
 password = System.get_env("POSTGRES_PASSWORD") || "postgres"
 

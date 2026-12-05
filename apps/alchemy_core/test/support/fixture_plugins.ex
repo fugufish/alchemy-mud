@@ -19,6 +19,7 @@ defmodule AlchemyCore.TestFixtures do
     improper_requires: AlchemyCore.TestFixtures.ImproperRequires,
     invalid_child: AlchemyCore.TestFixtures.InvalidChild,
     invalid_child_start: AlchemyCore.TestFixtures.InvalidChildStart,
+    protocol: AlchemyCore.TestFixtures.Protocol,
     event_a: AlchemyCore.TestFixtures.EventA,
     event_b: AlchemyCore.TestFixtures.EventB,
     same_filter_a: AlchemyCore.TestFixtures.SameFilterA,
@@ -250,6 +251,22 @@ defmodule AlchemyCore.TestFixtures do
     def manifest do
       AlchemyCore.TestFixtures.manifest(:invalid_child_start,
         children: [%{id: :worker, start: :invalid}]
+      )
+    end
+  end
+
+  defmodule Protocol do
+    def manifest do
+      AlchemyCore.TestFixtures.manifest(:protocol,
+        registrations: [
+          AlchemyCore.TestFixtures.registration(
+            :protocol_handlers,
+            :test_line,
+            :protocol,
+            AlchemyCore.TestProtocol.Line,
+            []
+          )
+        ]
       )
     end
   end
