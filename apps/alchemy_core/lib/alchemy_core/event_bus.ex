@@ -65,6 +65,7 @@ defmodule AlchemyCore.EventBus do
 
   alias Alchemy.Event
   alias Alchemy.Event.ValidationError
+  alias AlchemyCore.EntitySupervisor
   alias AlchemyCore.EventBus.{Route, Subscription, Subscriptions}
 
   @subscriber_supervisor AlchemyCore.EventBus.SubscriberSupervisor
@@ -99,6 +100,8 @@ defmodule AlchemyCore.EventBus do
              | AlchemyCore.EventBus.HandlerError.t()
              | :timeout
              | :nested_dispatch
+             | :entity_not_found
+             | :entity_restarting
              | {:route_down, term()}}
   def dispatch(attrs, opts \\ []) do
     if current_event() do
@@ -123,8 +126,7 @@ defmodule AlchemyCore.EventBus do
           {:ok, Event.t()} | {:error, ValidationError.t() | {:route_down, term()}}
   def emit(attrs) do
     with {:ok, event} <- build(attrs),
-         {:ok, pid} <- route_pid(route(event)) do
-      GenServer.cast(pid, {:emit, event})
+         :ok <- cast(route(event), event) do
       {:ok, event}
     end
   end
@@ -196,8 +198,31 @@ defmodule AlchemyCore.EventBus do
 
   defp with_context(attrs, _cause), do: {:ok, attrs}
 
-  defp call(event, timeout) do
-    with {:ok, pid} <- route_pid(route(event)) do
+  defp call(event, timeout), do: call(route(event), event, timeout)
+
+  defp call({:entity, id}, event, timeout) do
+    case EntitySupervisor.whereis(id) do
+      nil ->
+        {:error, entity_unavailable(id)}
+
+      pid ->
+        try do
+          GenServer.call(pid, {:dispatch, event}, timeout)
+        catch
+          :exit, {:timeout, {GenServer, :call, _args}} ->
+            {:error, :timeout}
+
+          # Apart from `:timeout` and `:calling_self`, a call exits only with
+          # the callee's death reason (`:noproc`, `{:nodedown, _}` or the
+          # reason from its monitor), which may be any crash term.
+          :exit, {reason, {GenServer, :call, _args}} when reason != :calling_self ->
+            {:error, entity_unavailable(id)}
+        end
+    end
+  end
+
+  defp call(route, event, timeout) do
+    with {:ok, pid} <- route_pid(route) do
       try do
         GenServer.call(pid, {:dispatch, event}, timeout)
       catch
@@ -207,6 +232,37 @@ defmodule AlchemyCore.EventBus do
     end
   end
 
+  defp cast({:entity, id}, event) do
+    case EntitySupervisor.whereis(id) do
+      nil ->
+        :telemetry.execute(
+          [:alchemy, :entity, :event, :dropped],
+          %{count: 1},
+          %{entity_id: id, reason: entity_unavailable(id), event_id: event.id, type: event.type}
+        )
+
+      pid ->
+        GenServer.cast(pid, {:emit, event})
+    end
+
+    :ok
+  end
+
+  defp cast(route, event) do
+    with {:ok, pid} <- route_pid(route) do
+      GenServer.cast(pid, {:emit, event})
+    end
+  end
+
+  # Re-read after the server is gone: the branch outlives a restart.
+  defp entity_unavailable(id) do
+    case EntitySupervisor.status(id) do
+      :not_found -> :entity_not_found
+      _attached -> :entity_restarting
+    end
+  end
+
+  defp route(%Event{topic: nil, target: {:entity, id}}), do: {:entity, id}
   defp route(%Event{topic: nil, target: target}), do: {:target, target}
   defp route(%Event{topic: topic}), do: {:topic, topic}
 
