@@ -27,13 +27,6 @@ defmodule AlchemyRuntime.ReleaseSmokeTest do
   @inspect_expr """
   listener = Process.whereis(AlchemyCore.TcpListener)
 
-  listener_ports =
-    if is_pid(listener),
-      do: for(p <- Port.list(), Port.info(p, :connected) == {:connected, listener}, do: p),
-      else: []
-
-  listener_sockets = if is_pid(listener), do: :socket.which_sockets(listener), else: []
-
   result = %{
     apps: Enum.map(Application.started_applications(), &elem(&1, 0)),
     child_ids:
@@ -45,8 +38,6 @@ defmodule AlchemyRuntime.ReleaseSmokeTest do
     plugin_children: length(Supervisor.which_children(AlchemyCore.PluginSupervisor)),
     runtime_children: length(Supervisor.which_children(AlchemyRuntime.Supervisor)),
     listener_alive: is_pid(listener) and Process.alive?(listener),
-    listener_ports: length(listener_ports),
-    listener_sockets: length(listener_sockets),
     repo_port: Alchemy.Repo.config()[:port],
     repo_database: Alchemy.Repo.config()[:database],
     select_one: Alchemy.Repo.query!("SELECT 1").rows
@@ -57,10 +48,12 @@ defmodule AlchemyRuntime.ReleaseSmokeTest do
 
   setup_all do
     db_port = System.get_env("DB_PORT")
+    mud_port = System.get_env("MUD_PORT")
 
     env = [
       {"MIX_ENV", "prod"},
       {"DB_PORT", db_port},
+      {"MUD_PORT", mud_port},
       {"POSTGRES_USER", System.get_env("POSTGRES_USER", "postgres")},
       {"POSTGRES_PASSWORD", System.get_env("POSTGRES_PASSWORD", "postgres")},
       # Unset an inherited POSTGRES_DB so the release uses the default
@@ -77,7 +70,7 @@ defmodule AlchemyRuntime.ReleaseSmokeTest do
         stderr_to_stdout: true
       )
 
-    %{env: env, db_port: db_port, build: build}
+    %{env: env, db_port: db_port, mud_port: mud_port, build: build}
   end
 
   defp release(args, env) do
@@ -105,9 +98,11 @@ defmodule AlchemyRuntime.ReleaseSmokeTest do
   test "release boots core and runtime with an empty plugin list", %{
     env: env,
     db_port: db_port,
+    mud_port: mud_port,
     build: {build_output, build_status}
   } do
     assert db_port not in [nil, ""], "export DB_PORT before mix test"
+    assert mud_port not in [nil, ""], "export MUD_PORT before mix test"
     assert build_status == 0, "mix release failed:\n#{build_output}"
     assert File.exists?(@bin)
 
@@ -143,8 +138,16 @@ defmodule AlchemyRuntime.ReleaseSmokeTest do
     assert result.plugin_children == 0
     assert result.runtime_children == 0
     assert result.listener_alive
-    assert result.listener_ports == 0
-    assert result.listener_sockets == 0
+
+    assert {:ok, socket} =
+             :gen_tcp.connect(
+               ~c"127.0.0.1",
+               String.to_integer(mud_port),
+               [:binary, active: false],
+               1_000
+             )
+
+    :ok = :gen_tcp.close(socket)
     assert result.repo_port == String.to_integer(db_port)
     assert result.repo_database == "alchemy_dev"
     assert result.select_one == [[1]]

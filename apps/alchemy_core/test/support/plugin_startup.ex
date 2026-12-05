@@ -6,6 +6,10 @@ defmodule AlchemyCore.TestPluginStartup do
   def with_peer(configured, callback), do: with_peer(configured, configured, callback)
 
   def with_peer(configured, loaded, callback) do
+    with_peer(configured, loaded, [], callback)
+  end
+
+  def with_peer(configured, loaded, overrides, callback) when is_function(callback, 3) do
     paths = :code.get_path()
     {:ok, peer, _node} = :peer.start_link(%{connection: :standard_io, args: [~c"-pa" | paths]})
 
@@ -17,6 +21,13 @@ defmodule AlchemyCore.TestPluginStartup do
         |> Enum.map(fn app -> {app, Application.get_all_env(app)} end)
 
       :ok = :peer.call(peer, Application, :put_all_env, [env])
+
+      Enum.each(overrides, fn {app, key, value} ->
+        existing = :peer.call(peer, Application, :get_env, [app, key])
+        merged = deep_merge(existing, value)
+        :ok = :peer.call(peer, Application, :put_env, [app, key, merged])
+      end)
+
       :ok = :peer.call(peer, Logger, :configure, [[level: :warning]])
 
       Enum.each(loaded, fn name ->
@@ -38,6 +49,20 @@ defmodule AlchemyCore.TestPluginStartup do
       :peer.stop(peer)
     end
   end
+
+  def listener_port do
+    apply(AlchemyCore.TcpListener, :port, [])
+  end
+
+  defp deep_merge(old, new) when is_list(old) and is_list(new) do
+    if Keyword.keyword?(old) and Keyword.keyword?(new) do
+      Keyword.merge(old, new, fn _, left, right -> deep_merge(left, right) end)
+    else
+      new
+    end
+  end
+
+  defp deep_merge(_, new), do: new
 
   def observe_crash do
     plugin_supervisor = Process.whereis(AlchemyCore.PluginSupervisor)
