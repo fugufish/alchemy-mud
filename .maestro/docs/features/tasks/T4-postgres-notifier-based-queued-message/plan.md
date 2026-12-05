@@ -1,5 +1,5 @@
 # Plan: Postgres notifier-based queued message handling
-**Status:** Draft
+**Status:** Approved
 **Task:** T4 Postgres notifier-based queued message handling (#4)
 **PRD:** GitHub issue #4@b3598fa
 
