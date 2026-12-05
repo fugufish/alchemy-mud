@@ -178,7 +178,9 @@ The event is `[:alchemy, :entity, :failed]`, measurements `%{count: 1}`, metadat
 | `max_restarts` | the intensity in effect |
 | `action` | `:restart` or `:give_up` when this failure exceeds the intensity |
 
-A clean detach emits nothing. The root terminates the branch, so the Watcher gets a shutdown `EXIT`, not a monitored failure. The restart count lives in the Watcher and is reset only by a new `attach` or by a Watcher crash.
+**Detach and shutdown.** `detach/1` calls `Watcher.detach/1`. The Watcher flushes every monitor of the current incarnation, tears the subtree down, and stops with `{:shutdown, :detached}`. `auto_shutdown` then ends the branch, and `detach/1` waits for the branch's `DOWN`. A clean detach therefore emits no failure event.
+
+When the whole root or application shuts down, `Branch` terminates `Subtree` before the Watcher. The Watcher may then see `Subtree` `DOWN`s first, emit one spurious failure event, and block calling its terminating parent. Its child spec uses `shutdown: :brutal_kill`, so the branch is not delayed. No scenario depends on events during application shutdown, and the docs mention this. The restart count lives in the Watcher and is reset only by a new `attach` or by a Watcher crash.
 
 **Resolved concern from the previous draft.** That draft relied on message ordering between different senders: child `DOWN`s against `Subtree` `DOWN` and against the branch's shutdown. Erlang does not guarantee that order. This design removes the dependency: the first `DOWN` the Watcher receives is a real failure by construction, and everything after it is flushed.
 
@@ -275,7 +277,7 @@ Implement sections 1, 2, 3 and 5 of Global constraints:
 - **Branch, Subtree, Watcher, Server.** Build them with the registry keys and child options from sections 2 and 3:
   - `Subtree` forces `restart: :temporary` on every child spec.
   - The server registers its address key only in `handle_call(:publish_ready, ...)`.
-  - The Watcher implements the bring-up, observation and intensity rules exactly as written. It runs bring-up from `handle_continue`, never in `init`, and does the flush-before-act in one callback. It keeps a ref-to-child-ID map per incarnation.
+  - The Watcher implements the bring-up, observation, intensity and detach rules exactly as written. Its child spec uses `shutdown: :brutal_kill`. It runs bring-up from `handle_continue`, never in `init`, and does the flush-before-act in one callback. It keeps a ref-to-child-ID map per incarnation.
 - **`route.ex`.** Extract the existing sync-chain-plus-async-enqueue into `run_chain(event, results)`, `@doc false`, and have `Route` call it with no behavioural change. All T30 tests must stay green.
 - **Server event handling.** `Server.handle_call({:dispatch, event}, ...)` and `handle_cast({:emit, event}, ...)` implement section 4's per-event steps. Put the handler context under `Subscription.context_key/0` around `handle_event/2`, and delete it afterwards.
 
