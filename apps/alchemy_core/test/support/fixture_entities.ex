@@ -1,0 +1,121 @@
+defmodule AlchemyCore.FixtureEntities.RecordingEntity do
+  def init(data), do: {:ok, data}
+
+  def handle_event(event, %{test_pid: test_pid, active: active, max: max} = state) do
+    current = :atomics.add_get(active, 1, 1)
+    record_max(max, current)
+    %{label: label} = event.payload
+    send(test_pid, {:handling, label, self(), event.seq, event.id})
+
+    if event.payload[:block] do
+      receive do
+        {:release, ^label} -> :ok
+      end
+    end
+
+    :atomics.sub(active, 1, 1)
+    {:ok, label, state}
+  end
+
+  def terminate(_reason, _state), do: :ok
+
+  defp record_max(max, current) do
+    previous = :atomics.get(max, 1)
+
+    if current > previous and :atomics.compare_exchange(max, 1, previous, current) != previous do
+      record_max(max, current)
+    end
+  end
+end
+
+defmodule AlchemyCore.FixtureEntities.FixtureChild do
+  use GenServer
+
+  def start_link(test_pid) do
+    case GenServer.start_link(__MODULE__, test_pid) do
+      {:ok, pid} = result ->
+        send(test_pid, {:child_started, pid})
+        result
+
+      error ->
+        error
+    end
+  end
+
+  def init(test_pid), do: {:ok, test_pid}
+  def handle_info({:exit, reason}, state), do: {:stop, reason, state}
+end
+
+defmodule AlchemyCore.FixtureEntities.ChildFailsStart do
+  def start_link(_test_pid), do: {:error, :child_nope}
+end
+
+defmodule AlchemyCore.FixtureEntities.CrashingEntity do
+  alias AlchemyCore.FixtureEntities.FixtureChild
+
+  def child_specs(%{test_pid: test_pid}), do: [{FixtureChild, test_pid}]
+  def init(data), do: {:ok, data}
+
+  def handle_event(%{payload: %{crash: reason}}, _state),
+    do: raise("fixture crash: #{inspect(reason)}")
+
+  def handle_event(%{payload: %{label: label}}, state), do: {:ok, label, state}
+  def terminate(_reason, _state), do: :ok
+end
+
+defmodule AlchemyCore.FixtureEntities.SlowRestartEntity do
+  def init(%{test_pid: test_pid, starts: starts} = data) do
+    if :counters.add(starts, 1, 1) == :ok and :counters.get(starts, 1) > 1 do
+      send(test_pid, {:init, self()})
+
+      receive do
+        :go -> :ok
+      end
+    end
+
+    {:ok, data}
+  end
+
+  def handle_event(%{payload: %{crash: reason}}, _state),
+    do: raise("fixture crash: #{inspect(reason)}")
+
+  def handle_event(%{payload: %{label: label}} = event, %{test_pid: test_pid} = state) do
+    send(test_pid, {:handling, label, self(), event.seq, event.id})
+    {:ok, label, state}
+  end
+
+  def terminate(_reason, _state), do: :ok
+end
+
+defmodule AlchemyCore.FixtureEntities.StopInitEntity do
+  def init(_data), do: {:stop, :nope}
+  def handle_event(_event, state), do: {:ok, :ok, state}
+  def terminate(_reason, _state), do: :ok
+end
+
+defmodule AlchemyCore.FixtureEntities.ChildFailsStartEntity do
+  alias AlchemyCore.FixtureEntities.{ChildFailsStart, FixtureChild}
+
+  def child_specs(data), do: [%{id: FixtureChild, start: {ChildFailsStart, :start_link, [data]}}]
+  def init(data), do: {:ok, data}
+  def handle_event(_event, state), do: {:ok, :ok, state}
+  def terminate(_reason, _state), do: :ok
+end
+
+defmodule AlchemyCore.FixtureEntities.MissingInit do
+  def handle_event(_event, state), do: {:ok, :ok, state}
+  def terminate(_reason, _state), do: :ok
+end
+
+defmodule AlchemyCore.FixtureEntities.MissingHandleEvent do
+  def init(data), do: {:ok, data}
+  def terminate(_reason, _state), do: :ok
+end
+
+defmodule AlchemyCore.FixtureEntities.MissingTerminate do
+  def init(data), do: {:ok, data}
+  def handle_event(_event, state), do: {:ok, :ok, state}
+end
+
+defmodule AlchemyCore.FixtureEntities.MissingAll do
+end
