@@ -1,5 +1,5 @@
 # QA Plan: Protocol plugin: Telnet
-**Status:** Draft
+**Status:** Approved
 **Task:** T6 Protocol plugin: Telnet (#6)
 **PRD:** GitHub issue #6@b3598fa
 
