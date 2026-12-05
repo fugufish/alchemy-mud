@@ -23,9 +23,8 @@ Core starts one `:one_for_one` supervisor in this order:
 9. `AlchemyCore.ConnectionSupervisor`
 10. `AlchemyCore.TcpListener`
 
-Several entries remain placeholders; their planned implementation is tracked
-in issues #4 (notifier), #30 (event bus), #31 (tick scheduler), and #32
-(entities).
+Several entries remain placeholders: Notifier (#4), EventBus (#30),
+TickScheduler (#31), and EntitySupervisor (#32).
 
 ## Telnet socket server
 
@@ -253,7 +252,9 @@ mix deps.get && mix test
 ```
 
 `bin/setup` starts a local Postgres on `127.0.0.1:$DB_PORT` and creates
-`alchemy_dev` and `alchemy_test`. It is safe to run again.
+`alchemy_dev` and `alchemy_test`. It is safe to run again. Export both `DB_PORT`
+and `MUD_PORT` before `mix test`; the test listener binds to port `0`, but the
+configuration still requires `MUD_PORT`.
 
 ### `DB_PORT`
 
