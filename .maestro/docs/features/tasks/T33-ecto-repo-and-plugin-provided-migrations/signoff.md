@@ -1,0 +1,12 @@
+# Sign-off: T33 Ecto repo and plugin-provided migrations
+**Feature:** T33 Ecto repo and plugin-provided migrations (#33)
+**Readiness:** Unverified
+
+| Id | Scenario | Mode | User-facing | QA | User | Note |
+|---|---|---|---|---|---|---|
+| S1 | Configure fixture plugins A and B, where B's manifest requires A (per the T2 dependency graph), each shipping one migration in its own `priv/repo/migrations`. Run the migrator against a clean database. Expected: core's own migration(s) run first, then A's, then B's — never B before A, regardless of configured list order. | automated | n | Pass |  |  |
+| S2 | Configure only plugin A (not B) in the plugin list, where an unconfigured fixture plugin C also has migrations on the code path. Run the migrator. Expected: C's migration path is never collected and its migration is not applied — no `schema_migrations` row references it and C's target table/effect does not exist. | automated | n | Pass |  |  |
+| S3 | Build the `alchemy_plugin_fixture` release with the fixture plugin configured, against a clean database, and run `bin/alchemy_plugin_fixture eval` (without Mix or rpc into a running node). Expected: the plugin's migrations folder is inside the built release, and core's and the plugin's migrations are applied with owners `:alchemy_core` and `:fixture_plugin`. | automated | n | Pass |  |  |
+| S4 | Configure two fixture plugins that each ship a migration file with the same timestamp/version but different migration module names. Run the migrator. Expected: the migrator fails before either migration runs (or aborts cleanly), and the error names both plugin owners and the colliding version. | automated | n | Pass |  |  |
+| S5 | Run `mix test` from the new test-only umbrella app `apps/alchemy_fixture_plugin`, which depends on core, declares a plugin manifest, and ships one migration in its default `priv/repo/migrations`. Its test helper calls `Alchemy.TestSupport.setup_database!/1`. Expected: core's and the plugin's migrations are recorded, the plugin table exists, and SQL sandbox isolates tests. | automated | n | Pass |  |  |
+| S6 | Starting from a database with core's and two plugins' (A, A requires nothing extra; B requires A) migrations fully applied, run the rollback task for one step. Expected: exactly the most recently applied migration (by version, whichever plugin owns it) is reverted; `schema_migrations` loses only that row and the owning plugin's table/effect is undone. | automated | n | Pass |  |  |

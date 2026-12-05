@@ -79,6 +79,64 @@ duplicate plugin IDs or `{type, key}` entries, and contract mismatches stop
 startup. Plugin child workers run under a per-plugin supervisor; exhausting
 that supervisor's restart limit stops the plugin subtree without stopping core.
 
+## Plugin migrations
+
+Plugins share `Alchemy.Repo` with core and define no repositories of their
+own. Migrations do not run at boot.
+
+`Alchemy.Plugin.Manifest` accepts a `migrations` field, which defaults to
+`nil`. `nil` uses the plugin application's `priv/repo/migrations`. When
+that directory is absent, the plugin contributes no migrations. A relative
+path is resolved against the application directory. An absolute path is used
+as written. An explicit path must be an existing directory.
+
+`mix alchemy.migrate` runs core's migrations in
+`apps/alchemy_core/priv/repo/migrations` first, then each configured plugin
+in dependency order. Plugins left out of `config :alchemy_runtime, :plugins`
+are not migrated. `mix alchemy.rollback --step N` reverts the N highest
+applied versions across those sources; the default step is 1. If one of
+those versions is no longer in a configured source, rollback stops and
+reports the missing migration file. `mix alchemy.migrations` prints one line
+per version: status, version, owner, and name. All three tasks accept
+`--repo` (default `Alchemy.Repo`) and `--quiet`.
+
+A version declared by two configured sources is an error. The migrator stops
+before either migration runs and names both owners, for example
+`migration version 20261204000100 is declared by both plugin_a and plugin_b`.
+
+The Mix tasks run in the `alchemy_core` project, so a real umbrella plugin's
+code must be on the code path. It is when the tasks are run from the
+umbrella root.
+
+In a release, use `Alchemy.Release` instead of Mix. `migrate/0` applies
+pending migrations, `rollback/1` reverts that many highest versions (default
+1), and `migrations/0` returns status:
+
+```bash
+bin/alchemy eval "Alchemy.Release.migrate()"
+bin/alchemy eval "Alchemy.Release.rollback(1)"
+bin/alchemy eval "Alchemy.Release.migrations()"
+```
+
+Plugin tests call `Alchemy.TestSupport.setup_database!/1` from
+`test_helper.exs` with the plugin's OTP application atom. The helper migrates
+core and those apps, then leaves the SQL sandbox in manual mode. It refuses
+to run unless the repo pool is `Ecto.Adapters.SQL.Sandbox` and the database
+host is local. Each test checks out a connection:
+
+```elixir
+# test_helper.exs
+Alchemy.TestSupport.setup_database!([:my_plugin])
+```
+
+```elixir
+setup do
+  :ok = Ecto.Adapters.SQL.Sandbox.checkout(Alchemy.Repo)
+end
+```
+
+`apps/alchemy_fixture_plugin` is a worked example.
+
 ## Running the suite
 
 From the umbrella root:
@@ -105,9 +163,8 @@ that host, so it rejects a socket path. `POSTGRES_USER` and
 `POSTGRES_PASSWORD` default to the local throwaway values `postgres`;
 `POSTGRES_DB`, if set, selects the database. Otherwise tests use
 `alchemy_test` and other environments use `alchemy_dev`. The shared
-`Alchemy.Repo` is defined by `alchemy_core`. Core migration files belong in
-`apps/alchemy_core/priv/repo/migrations`. This skeleton does not run migrations;
-plugin migration paths and a release migration task are planned in issue #33.
+`Alchemy.Repo` is defined by `alchemy_core`. See Plugin migrations for how
+core and plugins apply migrations.
 
 ## Release
 

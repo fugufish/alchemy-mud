@@ -8,7 +8,8 @@ defmodule Alchemy.Plugin.Manifest do
   entries owned by this plugin. `children` defaults to `[]` and holds the
   plugin's supervisor child specs; core does not start those children while
   resolving the manifest. `contract_version` must equal
-  `Alchemy.Plugin.contract_version/0`.
+  `Alchemy.Plugin.contract_version/0`. `migrations` defaults to the app's
+  `priv/repo/migrations`; an explicit path may be relative to the app or absolute.
 
   There is no replacement policy in v1. Duplicate plugin IDs are startup
   errors, never last-wins.
@@ -20,7 +21,8 @@ defmodule Alchemy.Plugin.Manifest do
     :contract_version,
     requires: [],
     registrations: [],
-    children: []
+    children: [],
+    migrations: nil
   ]
 
   @type t :: %__MODULE__{
@@ -29,6 +31,7 @@ defmodule Alchemy.Plugin.Manifest do
           requires: [atom()],
           contract_version: pos_integer(),
           registrations: [Alchemy.Plugin.Registration.t()],
-          children: [term()]
+          children: [term()],
+          migrations: Path.t() | nil
         }
 end
