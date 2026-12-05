@@ -29,8 +29,12 @@ defmodule AlchemyCore.EntitySupervisor do
       for an unloaded module (`missing: [], reason: :not_loaded`) or missing
       required callbacks (`missing` lists `{name, arity}` pairs).
     * `{:error, {:already_attached, entity_id}}` when that ID is attached.
-    * `{:error, {:invalid_child_specs, {:duplicate_id, id}}}` when child IDs
-      repeat or use the reserved `AlchemyCore.Entity.Server` ID.
+    * `{:error, {:invalid_child_specs, reason}}` when the first
+      `child_specs/1` result is unusable: `{:duplicate_id, id}` when child IDs
+      repeat or use the reserved `AlchemyCore.Entity.Server` ID,
+      `{:bad_return, value}` when it does not return a list, or
+      `{kind, reason}` when it or child spec normalization raises, throws or
+      exits.
     * `{:error, {:init_failed, {child_id, reason}}}` when the initial entity
       or child start fails. No part of that failed attachment remains.
     * `{:error, reason}` for other startup errors returned by the dynamic root.
@@ -40,8 +44,10 @@ defmodule AlchemyCore.EntitySupervisor do
   child spec `restart` values are ignored and `shutdown` values are honoured.
   Failures within the sliding window restart the whole subtree. Once failures
   exceed `max_restarts`, the branch gives up and the entity becomes
-  `:not_found`. Each restart calls `Alchemy.Entity.init/1` with the original
-  `attach_data`; state is not restored.
+  `:not_found`. Each restart calls `child_specs/1` and `Alchemy.Entity.init/1`
+  again with the original `attach_data`; state is not restored. An unusable
+  `child_specs/1` result on a restart is a counted failure of that
+  incarnation, not a branch crash.
 
   `status/1` returns `:running` when ready, `:restarting` while attached but
   not ready, or `:not_found`. `whereis/1` returns the ready live server pid or
@@ -80,7 +86,7 @@ defmodule AlchemyCore.EntitySupervisor do
              ContractError.t()
              | {:already_attached, term()}
              | {:init_failed, {term(), term()}}
-             | {:invalid_child_specs, {:duplicate_id, term()}}
+             | {:invalid_child_specs, term()}
              | term()}
   def attach(entity_id, module, attach_data \\ nil, opts \\ []) do
     with :ok <- validate(module) do

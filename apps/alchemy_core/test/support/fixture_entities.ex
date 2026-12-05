@@ -119,3 +119,24 @@ end
 
 defmodule AlchemyCore.FixtureEntities.MissingAll do
 end
+
+defmodule AlchemyCore.FixtureEntities.RespecEntity do
+  alias AlchemyCore.FixtureEntities.FixtureChild
+
+  # Reports each call; raises once the call number reaches `raise_from`, if set.
+  def child_specs(%{test_pid: test_pid, calls: calls} = data) do
+    :counters.add(calls, 1, 1)
+    call = :counters.get(calls, 1)
+    send(test_pid, {:child_specs, call, self()})
+
+    if data[:raise_from] && call >= data.raise_from do
+      raise "fixture child_specs failure #{call}"
+    end
+
+    [{FixtureChild, test_pid}]
+  end
+
+  def init(data), do: {:ok, data}
+  def handle_event(_event, state), do: {:ok, :ok, state}
+  def terminate(_reason, _state), do: :ok
+end

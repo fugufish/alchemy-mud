@@ -60,6 +60,11 @@ defmodule AlchemyCore.EventBus do
       `subtree` lists child IDs in start order, ending with
       `AlchemyCore.Entity.Server`; `reason` is the observed exit reason or
       `{:start_failed, reason}`, `:publish_timeout`, or a raw early-exit reason.
+      When `child_specs/1` returns an unusable result on a restart,
+      `failed_child` is `:child_specs`, `subtree` is
+      `[AlchemyCore.Entity.Server]` and `reason` is
+      `{:start_failed, {:invalid_child_specs, reason}}`, with the same inner
+      `reason` shapes as the attach error.
       `action` is `:restart` or
       `:give_up`. The initial attach failure is returned to the caller and
       does not emit this event.

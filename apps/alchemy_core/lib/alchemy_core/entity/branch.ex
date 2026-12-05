@@ -8,7 +8,8 @@ defmodule AlchemyCore.Entity.Branch do
   subtree process, `:normal` included, fails the whole subtree: the Branch
   ignores each child spec's `restart` field, emits
   `[:alchemy, :entity, :failed]`, tears the rest down in reverse start
-  order honouring each `shutdown`, and starts a fresh subtree, up to
+  order honouring each `shutdown`, and starts a fresh subtree, calling
+  `child_specs/1` again with the original `attach_data`, up to
   `max_restarts` failures in `max_seconds`. Beyond that it stops with
   `{:shutdown, :max_restarts}`.
 
@@ -17,7 +18,8 @@ defmodule AlchemyCore.Entity.Branch do
   `max_restarts`.
 
   The `:failed` event fires for a subtree process failure, including a failed
-  restart start, before teardown and the restart/give-up action. Its metadata
+  restart start or an unusable `child_specs/1` result on restart, before
+  teardown and the restart/give-up action. Its metadata
   is documented in `AlchemyCore.EventBus`.
   The first start never emits `:failed`; startup errors are returned by
   `attach/4`. The first start runs in `init/1`, so it blocks the shared root
@@ -60,7 +62,8 @@ defmodule AlchemyCore.Entity.Branch do
     state = %{
       id: entity_id,
       module: module,
-      specs: specs(entity_id, module, attach_data),
+      attach_data: attach_data,
+      specs: [],
       max_restarts: Keyword.get(opts, :max_restarts, 3),
       max_seconds: Keyword.get(opts, :max_seconds, 5),
       incarnation: 0,
@@ -69,16 +72,13 @@ defmodule AlchemyCore.Entity.Branch do
       restart_count: 0
     }
 
-    with :ok <- check_ids(state.specs),
-         {:ok, state} <- bring_up(state) do
-      {:ok, state}
-    else
-      # Each child id must be unique, and `AlchemyCore.Entity.Server` is
-      # reserved for the server; attach/4 returns
-      # `{:error, {:invalid_child_specs, {:duplicate_id, id}}}`.
-      {:error, {:duplicate_id, _id} = reason} ->
+    case bring_up(state) do
+      {:ok, state} ->
+        {:ok, state}
+
+      {:error, {:invalid_child_specs, _reason} = error, _state} ->
         Registry.unregister(@registry, {__MODULE__, entity_id})
-        {:stop, {:shutdown, {:invalid_child_specs, reason}}}
+        {:stop, {:shutdown, error}}
 
       {:error, child_id, reason, _state} ->
         Registry.unregister(@registry, {__MODULE__, entity_id})
@@ -137,18 +137,36 @@ defmodule AlchemyCore.Entity.Branch do
 
       :restart ->
         case bring_up(state) do
-          {:ok, state} -> {:noreply, state}
-          {:error, child_id, reason, state} -> fail(state, child_id, reason)
+          {:ok, state} ->
+            {:noreply, state}
+
+          {:error, {:invalid_child_specs, _reason} = error, state} ->
+            fail(state, :child_specs, {:start_failed, error})
+
+          {:error, child_id, reason, state} ->
+            fail(state, child_id, reason)
         end
     end
   end
 
-  # Starts incarnation N + 1. On failure everything it started is torn down
-  # and `{:error, child_id, reason, state}` is returned, where `reason` is
+  # Starts incarnation N + 1, calling `child_specs/1` again. Invalid specs
+  # return `{:error, {:invalid_child_specs, reason}, state}` before anything
+  # starts. On a later failure everything it started is torn down and
+  # `{:error, child_id, reason, state}` is returned, where `reason` is
   # `{:start_failed, reason}` for a start function failure.
   defp bring_up(state) do
     state = %{state | incarnation: state.incarnation + 1, children: []}
 
+    case build_specs(state) do
+      {:ok, specs} ->
+        start_specs(%{state | specs: specs})
+
+      {:error, reason} ->
+        {:error, {:invalid_child_specs, reason}, %{state | specs: [server_spec(state)]}}
+    end
+  end
+
+  defp start_specs(state) do
     with {:ok, children} <- start_children(state.specs, []),
          :ok <- check_exits(children),
          :ok <- publish(children, state.incarnation) do
@@ -240,19 +258,33 @@ defmodule AlchemyCore.Entity.Branch do
     end
   end
 
-  defp specs(entity_id, module, attach_data) do
+  # Returns `{:ok, specs}` or `{:error, reason}`, where `reason` is
+  # `{:duplicate_id, id}`, `{:bad_return, value}` for a non-list, or
+  # `{kind, reason}` when `child_specs/1` or spec normalization raises,
+  # throws or exits.
+  defp build_specs(state) do
     extra =
-      if function_exported?(module, :child_specs, 1),
-        do: module.child_specs(attach_data),
+      if function_exported?(state.module, :child_specs, 1),
+        do: state.module.child_specs(state.attach_data),
         else: []
 
-    server = %{
+    if is_list(extra) do
+      specs = Enum.map(extra, &Supervisor.child_spec(&1, [])) ++ [server_spec(state)]
+
+      with :ok <- check_ids(specs), do: {:ok, specs}
+    else
+      {:error, {:bad_return, extra}}
+    end
+  catch
+    kind, reason -> {:error, {kind, reason}}
+  end
+
+  defp server_spec(state) do
+    %{
       id: Server,
-      start: {Server, :start_link, [{entity_id, module, attach_data}]},
+      start: {Server, :start_link, [{state.id, state.module, state.attach_data}]},
       shutdown: 5_000
     }
-
-    Enum.map(extra, &Supervisor.child_spec(&1, [])) ++ [server]
   end
 
   # The server spec is last, so an extra child using its id is a duplicate.

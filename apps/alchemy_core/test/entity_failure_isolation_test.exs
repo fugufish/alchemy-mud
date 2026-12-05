@@ -2,7 +2,7 @@ defmodule AlchemyCore.EntityFailureIsolationTest do
   use ExUnit.Case, async: false
 
   alias AlchemyCore.EntityHelpers, as: H
-  alias AlchemyCore.FixtureEntities.{CrashingEntity, FixtureChild, RecordingEntity}
+  alias AlchemyCore.FixtureEntities.{CrashingEntity, FixtureChild, RecordingEntity, RespecEntity}
 
   test "S2 server and child failures restart only their entity subtree" do
     id = H.unique_id(:failure)
@@ -125,6 +125,67 @@ defmodule AlchemyCore.EntityFailureIsolationTest do
     end
 
     assert apply(AlchemyCore.EntitySupervisor, :status, [id]) == :not_found
+    refute_receive {:entity_telemetry, [:alchemy, :entity, :failed], _, %{entity_id: ^id}}, 50
+  end
+
+  test "S2 child_specs/1 runs again with the original attach_data on every restart" do
+    id = H.unique_id(:respec)
+    H.attach_telemetry(self(), id)
+    data = %{test_pid: self(), calls: :counters.new(1, [])}
+    branch = H.attach!(id, RespecEntity, data)
+    assert_receive {:child_specs, 1, ^branch}, 5_000
+    assert_receive {:child_started, child_1}, 5_000
+
+    send(child_1, {:exit, :child_boom})
+    assert {%{count: 1}, %{incarnation: 1, action: :restart}} = H.await_failure(id)
+    assert_receive {:child_specs, 2, ^branch}, 5_000
+    assert_receive {:child_started, child_2}, 5_000
+    H.await_running(id)
+    assert child_2 != child_1
+    assert H.child_pid(branch, FixtureChild) == child_2
+  end
+
+  test "S2 a child_specs/1 failure on restart is a counted failure, not a branch crash" do
+    id = H.unique_id(:respec_raise)
+    H.attach_telemetry(self(), id)
+    baseline = H.service_pids()
+    data = %{test_pid: self(), calls: :counters.new(1, []), raise_from: 2}
+    branch = H.attach!(id, RespecEntity, data, max_restarts: 1)
+    monitor = Process.monitor(branch)
+    assert_receive {:child_started, child}, 5_000
+
+    send(child, {:exit, :child_boom})
+    assert {_, %{incarnation: 1, restart_count: 1, action: :restart}} = H.await_failure(id)
+    assert_receive {:child_specs, 2, ^branch}, 5_000
+    assert {%{count: 1}, second} = H.await_failure(id)
+
+    assert %{
+             incarnation: 2,
+             restart_count: 2,
+             action: :give_up,
+             failed_child: :child_specs,
+             subtree: [AlchemyCore.Entity.Server],
+             reason:
+               {:start_failed, {:invalid_child_specs, {:error, %RuntimeError{message: message}}}}
+           } = second
+
+    assert message =~ "fixture child_specs failure 2"
+    assert_receive {:DOWN, ^monitor, :process, ^branch, {:shutdown, :max_restarts}}, 5_000
+    assert apply(AlchemyCore.EntitySupervisor, :status, [id]) == :not_found
+    assert H.service_pids() == baseline
+  end
+
+  test "S2 a child_specs/1 failure on attach is returned as invalid_child_specs" do
+    id = H.unique_id(:respec_attach)
+    H.attach_telemetry(self(), id)
+    before_count = DynamicSupervisor.count_children(AlchemyCore.EntitySupervisor)
+    data = %{test_pid: self(), calls: :counters.new(1, []), raise_from: 1}
+
+    assert {:error, {:invalid_child_specs, {:error, %RuntimeError{}}}} =
+             apply(AlchemyCore.EntitySupervisor, :attach, [id, RespecEntity, data, []])
+
+    assert apply(AlchemyCore.EntitySupervisor, :status, [id]) == :not_found
+    assert DynamicSupervisor.count_children(AlchemyCore.EntitySupervisor) == before_count
     refute_receive {:entity_telemetry, [:alchemy, :entity, :failed], _, %{entity_id: ^id}}, 50
   end
 
