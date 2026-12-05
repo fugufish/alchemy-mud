@@ -68,7 +68,11 @@ defmodule Alchemy.Entity do
   avoid clashes with core's `{AlchemyCore.Entity, _}` and
   `{AlchemyCore.Entity.Branch, _}` keys.
 
-  Core calls these callbacks from the entity's server process:
+  Core calls `init/1`, `handle_event/2`, and `terminate/2` from the entity's
+  server process. Core calls optional `child_specs/1` from the Branch process
+  during attach and each restart, before starting the server. Do not rely on
+  `self()` or process-local state in `child_specs/1`; it does not run in the
+  entity server and may run more than once.
 
     * `init/1` runs on every (re)start with the original `attach_data`.
     * `handle_event/2` handles one event at a time, with the handler context
