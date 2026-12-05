@@ -442,9 +442,8 @@ that host, so it rejects a socket path. `POSTGRES_USER` and
 `POSTGRES_PASSWORD` default to the local throwaway values `postgres`;
 `POSTGRES_DB`, if set, selects the database. Otherwise tests use
 `alchemy_test` and other environments use `alchemy_dev`. The shared
-`Alchemy.Repo` is defined by `alchemy_core`. Core migration files belong in
-`apps/alchemy_core/priv/repo/migrations`. This skeleton does not run migrations;
-plugin migration paths and a release migration task are planned in issue #33.
+`Alchemy.Repo` is defined by `alchemy_core`. See Plugin migrations for how
+core and plugins apply migrations.
 
 ## Release
 
