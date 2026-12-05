@@ -11,6 +11,7 @@ defmodule AlchemyCore.MixProject do
       lockfile: "../../mix.lock",
       elixir: "~> 1.20",
       elixirc_paths: elixirc_paths(Mix.env()),
+      test_ignore_filters: [&String.starts_with?(&1, "test/fixtures/migrations/")],
       start_permanent: Mix.env() == :prod,
       deps: deps()
     ]
