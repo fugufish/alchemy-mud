@@ -2,6 +2,72 @@ defmodule Alchemy.Entity do
   @moduledoc """
   Behaviour for an entity attached beneath `AlchemyCore.EntitySupervisor`.
 
+  Implement the required callbacks, then attach the module with an ID and
+  optional data. `attach/4` attaches one entity directly under the entity
+  root; it has no parent-entity argument. Use `child_specs/1` as the container
+  hook to start processes in the entity's subtree. This example starts one
+  named worker child:
+
+      defmodule Game.Room do
+        @behaviour Alchemy.Entity
+
+        @impl true
+        def init(attach_data), do: {:ok, attach_data}
+
+        @impl true
+        def handle_event(event, state) do
+          worker = {:via, Registry, {AlchemyCore.Registry, {Game.RoomWorker, state.id}}}
+          reply = GenServer.call(worker, {:handle, event})
+          {:ok, reply, state}
+        end
+
+        @impl true
+        def terminate(_reason, _state), do: :ok
+
+        @impl true
+        def child_specs(attach_data) do
+          [
+            %{
+              id: {Game.RoomWorker, attach_data.id},
+              start: {Game.RoomWorker, :start_link, [attach_data.id]}
+            }
+          ]
+        end
+      end
+
+      defmodule Game.RoomWorker do
+        use GenServer
+
+        def start_link(id) do
+          GenServer.start_link(__MODULE__, id,
+            name: {:via, Registry, {AlchemyCore.Registry, {__MODULE__, id}}}
+          )
+        end
+
+        def init(id), do: {:ok, id}
+        def handle_call({:handle, event}, _from, id), do: {:reply, event.type, id}
+      end
+
+      {:ok, _branch} =
+        AlchemyCore.EntitySupervisor.attach(:room_1, Game.Room, %{id: :room_1})
+
+  `attach/4` returns after the server is ready. Supply the callback set before
+  attaching; runtime validation returns `%AlchemyCore.Entity.ContractError{}`
+  for an unloaded module or missing required callbacks. `child_specs/1` is
+  optional and defaults to `[]`. A nested supervisor is just a child spec:
+  its internal restarts are invisible to core, but if it exits, that top-level
+  child exit fails and restarts the entire entity. Processes under a nested
+  supervisor do not have an entity address; attach them separately if they
+  need their own `{:entity, id}` route.
+
+  The server can reach subtree processes through names included in
+  `child_specs/1` or through `AlchemyCore.Registry`. `init/1` receives only
+  `attach_data`, not the branch pid, so it cannot discover children from the
+  branch. Game code that registers keys in `AlchemyCore.Registry` should
+  prefix them with its own module (for example `{Game.Room.Worker, id}`) to
+  avoid clashes with core's `{AlchemyCore.Entity, _}` and
+  `{AlchemyCore.Entity.Branch, _}` keys.
+
   Core calls these callbacks from the entity's server process:
 
     * `init/1` runs on every (re)start with the original `attach_data`.
@@ -11,6 +77,18 @@ defmodule Alchemy.Entity do
       error. It does not run when the server is killed.
     * `child_specs/1` (optional) lists extra processes of the entity subtree,
       started before the server, in order.
+
+  `handle_event/2` is serialized per entity. It is not protected from
+  exceptions: a raise or exit fails the
+  entity subtree and starts a fresh incarnation. A child process exiting for
+  any reason, including `:normal`, has the same effect. Core honours a child
+  spec's `shutdown` value but ignores its `restart` value. `terminate/2` may
+  not run if the server is killed after its 5 s shutdown timeout or killed
+  after the readiness publication timeout.
+
+  See `AlchemyCore.EntitySupervisor` for attach errors, lifecycle calls,
+  restart limits and `[:alchemy, :entity, :failed]` metadata, and
+  `AlchemyCore.EventBus` for dispatch results and drop behavior.
   """
 
   @callback init(attach_data :: term()) :: {:ok, state :: term()} | {:stop, reason :: term()}

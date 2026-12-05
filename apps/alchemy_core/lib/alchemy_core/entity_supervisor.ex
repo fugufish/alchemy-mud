@@ -3,6 +3,57 @@ defmodule AlchemyCore.EntitySupervisor do
   The entity root: a `DynamicSupervisor` of one `AlchemyCore.Entity.Branch`
   per attached entity. Branches are `:temporary`, so an entity failure never
   restarts the root or any other core service.
+
+  ```text
+  AlchemyCore.Supervisor
+  └─ AlchemyCore.EntitySupervisor (DynamicSupervisor, :one_for_one)
+     └─ AlchemyCore.Entity.Branch (one per attached ID, temporary)
+        ├─ child_specs(attach_data) children (in order)
+        └─ AlchemyCore.Entity.Server (last)
+  ```
+
+  Branches register `{AlchemyCore.Entity.Branch, entity_id}` in
+  `AlchemyCore.Registry`. A ready server registers
+  `{AlchemyCore.Entity, entity_id}` in the same registry. Ready means its
+  `init/1` returned `{:ok, state}` and it has been published after all subtree
+  children started. `:restarting` also covers a first start still in progress.
+
+  ## Attach and lifecycle
+
+  `attach(entity_id, module, attach_data \\ nil, opts \\ [])` validates the
+  required `Alchemy.Entity` callbacks before starting a branch. It returns
+  `{:ok, branch_pid}` only after the first subtree is ready. Possible errors
+  include:
+
+    * `{:error, %AlchemyCore.Entity.ContractError{module: module, missing: callbacks}}`
+      for an unloaded module (`missing: [], reason: :not_loaded`) or missing
+      required callbacks (`missing` lists `{name, arity}` pairs).
+    * `{:error, {:already_attached, entity_id}}` when that ID is attached.
+    * `{:error, {:invalid_child_specs, {:duplicate_id, id}}}` when child IDs
+      repeat or use the reserved `AlchemyCore.Entity.Server` ID.
+    * `{:error, {:init_failed, {child_id, reason}}}` when the initial entity
+      or child start fails. No part of that failed attachment remains.
+    * `{:error, reason}` for other startup errors returned by the dynamic root.
+
+  `opts` accepts `max_restarts` (default `3`) and `max_seconds` (default `5`).
+  Every top-level child exit, including `:normal`, fails the whole entity;
+  child spec `restart` values are ignored and `shutdown` values are honoured.
+  Failures within the sliding window restart the whole subtree. Once failures
+  exceed `max_restarts`, the branch gives up and the entity becomes
+  `:not_found`. Each restart calls `Alchemy.Entity.init/1` with the original
+  `attach_data`; state is not restored.
+
+  `status/1` returns `:running` when ready, `:restarting` while attached but
+  not ready, or `:not_found`. `whereis/1` returns the ready live server pid or
+  `nil`. `detach/1` returns `:ok` after the subtree is gone, or
+  `{:error, :not_found}`. The initial `init/1` and child starts run while the
+  root starts the branch, so a slow first initialization blocks other root
+  attaches and detaches until it finishes.
+
+  See `AlchemyCore.EventBus` for the `[:alchemy, :entity, :failed]` event and
+  all its metadata. A branch crash is a core bug: the temporary branch and its
+  subtree are removed without restarting the entity and without emitting the
+  entity `:failed` telemetry event.
   """
 
   use DynamicSupervisor, restart: :permanent

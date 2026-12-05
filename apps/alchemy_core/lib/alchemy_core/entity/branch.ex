@@ -6,12 +6,25 @@ defmodule AlchemyCore.Entity.Branch do
   `child_specs/1` in order and then `AlchemyCore.Entity.Server`, so every
   process is linked to it from the moment it is spawned. Any exit of a
   subtree process, `:normal` included, fails the whole subtree: the Branch
-  emits `[:alchemy, :entity, :failed]`, tears the rest down in reverse start
+  ignores each child spec's `restart` field, emits
+  `[:alchemy, :entity, :failed]`, tears the rest down in reverse start
   order honouring each `shutdown`, and starts a fresh subtree, up to
   `max_restarts` failures in `max_seconds`. Beyond that it stops with
   `{:shutdown, :max_restarts}`.
 
-  The first start runs inside `init/1`, so `attach/4` gets its result.
+  A nested supervisor handles its own internal restarts invisibly to core. If
+  it gives up and exits, its exit fails the whole entity and counts toward
+  `max_restarts`.
+
+  The `:failed` event fires for a subtree process failure, including a failed
+  restart start, before teardown and the restart/give-up action. Its metadata
+  is documented in `AlchemyCore.EventBus`.
+  The first start never emits `:failed`; startup errors are returned by
+  `attach/4`. The first start runs in `init/1`, so it blocks the shared root
+  and `attach/4` receives its result only after startup completes.
+
+  A branch crash is not handled by this failure path and emits no `:failed`
+  event.
   """
 
   use GenServer, restart: :temporary, shutdown: :infinity
