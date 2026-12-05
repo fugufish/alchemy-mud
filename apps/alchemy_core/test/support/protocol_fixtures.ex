@@ -67,8 +67,8 @@ end
 defmodule AlchemyCore.TestSession do
   @behaviour Alchemy.Session
   @impl true
-  def init(%{connection: conn}, opts) do
-    if opts[:notify], do: send(opts[:notify], {:session_started, conn})
+  def init(%{connection: conn, peer: peer}, opts) do
+    if opts[:notify], do: send(opts[:notify], {:session_started, conn, peer})
     {:ok, {conn, opts}, []}
   end
 
@@ -82,8 +82,8 @@ end
 defmodule AlchemyCore.TestEchoSession do
   @behaviour Alchemy.Session
   @impl true
-  def init(%{connection: conn}, opts) do
-    if opts[:notify], do: send(opts[:notify], {:session_started, conn})
+  def init(%{connection: conn, peer: peer}, opts) do
+    if opts[:notify], do: send(opts[:notify], {:session_started, conn, peer})
     {:ok, opts, []}
   end
 

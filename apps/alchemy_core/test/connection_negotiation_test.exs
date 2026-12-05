@@ -6,9 +6,10 @@ defmodule AlchemyCore.ConnectionNegotiationTest do
     wire = offer(200, 5_000)
     t_offer = receive_offer(wire)
     assert_timeout_between(t_offer, 200, 1_200)
-    assert Process.alive?(Pipeline.conn_pid(wire))
+    conn = Pipeline.conn_pid(wire)
+    assert Process.alive?(conn)
     assert :ok = Pipeline.send_bytes(wire, "alive\r\n")
-    assert_receive {:session_frame, _, {:line, "alive"}}, 1_000
+    assert_receive {:session_frame, ^conn, {:line, "alive"}}, 1_000
   end
 
   test "S14 ordinary inbound traffic does not reset negotiation timer" do

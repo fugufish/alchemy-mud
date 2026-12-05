@@ -19,6 +19,39 @@ defmodule AlchemyCore.ConnectionSessionStopTest do
     end
   end
 
+  defmodule InitStopSession do
+    @behaviour Alchemy.Session
+
+    # Linking lets a test that traps exits observe the exit reason even when
+    # the connection stops before the test could monitor it.
+    @impl true
+    def init(_context, opts) do
+      Process.link(opts[:test])
+      {:stop, :normal, [{:text, "full\n"}]}
+    end
+
+    @impl true
+    def handle_frame(_frame, opts), do: {:ok, opts, []}
+  end
+
+  test "a session init stop flushes its final message, then closes normally" do
+    Process.flag(:trap_exit, true)
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        wire =
+          Pipeline.open(:test_transport, handlers: [], session: {InitStopSession, test: self()})
+
+        conn = Pipeline.conn_pid(wire)
+
+        assert {:ok, "full\r\n"} = Pipeline.recv(wire, 500)
+        assert :ok = Pipeline.await_closed(wire, 500)
+        assert_receive {:EXIT, ^conn, :normal}, 500
+      end)
+
+    refute log =~ "terminating"
+  end
+
   test "a session stop acks the chunk, flushes its final message, then closes" do
     wire = Pipeline.open(:test_transport, handlers: [], session: StopSession)
     conn = Pipeline.conn_pid(wire)

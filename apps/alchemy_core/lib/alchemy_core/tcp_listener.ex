@@ -14,7 +14,8 @@ defmodule AlchemyCore.TcpListener do
         _key, _base, override -> override
       end)
 
-    with {:ok, connection} <- prepare_connection(Keyword.fetch!(opts, :connection)) do
+    with :ok <- plugin_gate(),
+         {:ok, connection} <- prepare_connection(Keyword.fetch!(opts, :connection)) do
       opts = Keyword.put(opts, :connection, connection)
       Supervisor.start_link(__MODULE__, opts, name: Keyword.get(opts, :name, __MODULE__))
     end
@@ -29,10 +30,6 @@ defmodule AlchemyCore.TcpListener do
 
   @impl true
   def init(opts) do
-    if Process.whereis(PluginSupervisor) == nil do
-      raise "AlchemyCore.TcpListener requires AlchemyCore.PluginSupervisor to be registered"
-    end
-
     transport = Keyword.fetch!(opts, :transport)
     port = Keyword.fetch!(opts, :port)
 
@@ -44,6 +41,13 @@ defmodule AlchemyCore.TcpListener do
       )
 
     Supervisor.init([child], strategy: :one_for_one)
+  end
+
+  # No port may open unless plugin registration succeeded.
+  defp plugin_gate do
+    if Process.whereis(PluginSupervisor),
+      do: :ok,
+      else: {:error, :plugin_supervisor_not_running}
   end
 
   defp prepare_connection(connection) do
@@ -76,14 +80,10 @@ defmodule AlchemyCore.TcpListener do
     Enum.reduce_while(handlers, {:ok, %{}}, fn spec, {:ok, owners} ->
       module = if is_tuple(spec), do: elem(spec, 0), else: spec
 
-      Enum.reduce_while(module.options(), {:ok, owners}, fn option, {:ok, owners} ->
-        case Map.fetch(owners, option) do
-          {:ok, first} -> {:halt, {:error, {:duplicate_option_owner, option, first, module}}}
-          :error -> {:cont, {:ok, Map.put(owners, option, module)}}
-        end
-      end)
-      |> case do
-        {:ok, owners} -> {:cont, {:ok, owners}}
+      with {:ok, options} <- handler_options(module),
+           {:ok, owners} <- claim_options(options, module, owners) do
+        {:cont, {:ok, owners}}
+      else
         error -> {:halt, error}
       end
     end)
@@ -91,5 +91,20 @@ defmodule AlchemyCore.TcpListener do
       {:ok, _owners} -> :ok
       error -> error
     end
+  end
+
+  defp handler_options(module) do
+    if Code.ensure_loaded?(module) and function_exported?(module, :options, 0),
+      do: {:ok, module.options()},
+      else: {:error, {:invalid_protocol_handler, module}}
+  end
+
+  defp claim_options(options, module, owners) do
+    Enum.reduce_while(options, {:ok, owners}, fn option, {:ok, owners} ->
+      case Map.fetch(owners, option) do
+        {:ok, first} -> {:halt, {:error, {:duplicate_option_owner, option, first, module}}}
+        :error -> {:cont, {:ok, Map.put(owners, option, module)}}
+      end
+    end)
   end
 end

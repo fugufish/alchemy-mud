@@ -177,7 +177,10 @@ defmodule AlchemyCore.Connection do
         |> enqueue_messages(messages)
 
       {:stop, reason, messages} ->
-        state |> enqueue_messages(messages) |> begin_close(reason)
+        case enqueue_messages(state, messages) do
+          {:ok, state} -> begin_close(state, reason)
+          other -> other
+        end
     end
   end
 

@@ -81,9 +81,13 @@ defmodule AlchemyCore.TestPipeline do
 
   def conn_pid(%{driver: :test_transport, conn: conn}), do: conn
 
-  def conn_pid(%{driver: :tcp}) do
+  # Only the session whose peer is this client's socket counts: other local
+  # processes may connect to the ephemeral listener port during a test.
+  def conn_pid(%{driver: :tcp, client: socket}) do
+    {:ok, peer} = :inet.sockname(socket)
+
     receive do
-      {:session_started, conn} -> conn
+      {:session_started, conn, ^peer} -> conn
     after
       1_000 -> flunk("session did not start")
     end
