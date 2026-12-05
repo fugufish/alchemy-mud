@@ -1,5 +1,5 @@
 # Plan: Core event envelope, dispatch and subscriptions
-**Status:** Draft
+**Status:** Approved
 **Task:** T30 Core event envelope, dispatch and subscriptions (#30)
 **PRD:** GitHub issue #30@7ab32f4
 
