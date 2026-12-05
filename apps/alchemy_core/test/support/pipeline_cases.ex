@@ -241,10 +241,12 @@ defmodule AlchemyCore.TestPipeline do
       case :erlang.process_info(conn, [:memory, :binary]) do
         [memory: memory, binary: binaries] ->
           retained = Enum.reduce(binaries, 0, fn {_, size, _}, acc -> acc + size end)
-          assert retained <= 1_024 + 8_192 + 1_024
+          # TCP recv size is set by Thousand Island, not the client's 8 KiB writes.
+          # An in-flight chunk can be larger; retaining the 1 MiB stream still fails.
+          assert retained <= 64 * 1_024
           assert memory < 512 * 1_024
 
-        nil ->
+        :undefined ->
           :ok
       end
     end
