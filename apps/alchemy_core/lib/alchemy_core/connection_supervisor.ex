@@ -1,14 +1,19 @@
 defmodule AlchemyCore.ConnectionSupervisor do
-  @moduledoc "Connection supervisor placeholder (#3)."
+  @moduledoc """
+  Dynamic supervisor for `AlchemyCore.Connection` processes.
 
-  use Supervisor, restart: :permanent
+  Connections are `:temporary` children: a socket cannot be restarted, so a
+  crashed connection is never replaced.
+  """
+
+  use DynamicSupervisor, restart: :permanent
 
   def start_link(opts) do
-    Supervisor.start_link(__MODULE__, opts, name: __MODULE__)
+    DynamicSupervisor.start_link(__MODULE__, opts, name: __MODULE__)
   end
 
   @impl true
   def init(_opts) do
-    Supervisor.init([], strategy: :one_for_one)
+    DynamicSupervisor.init(strategy: :one_for_one)
   end
 end

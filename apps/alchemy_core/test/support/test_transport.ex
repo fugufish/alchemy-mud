@@ -165,7 +165,7 @@ defmodule AlchemyCore.TestTransport do
     do: {:noreply, closed(state)}
 
   defp closed(state) do
-    if state.closed_waiter and state.transport_closed,
+    if state.closed_waiter && state.transport_closed,
       do: GenServer.reply(state.closed_waiter, :ok)
 
     if state.recv, do: GenServer.reply(state.recv, {:error, :closed})
