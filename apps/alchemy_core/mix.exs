@@ -30,7 +30,8 @@ defmodule AlchemyCore.MixProject do
   defp deps do
     [
       {:ecto_sql, "~> 3.15"},
-      {:postgrex, "~> 0.23"}
+      {:postgrex, "~> 0.23"},
+      {:telemetry, "~> 1.3"}
     ]
   end
 end

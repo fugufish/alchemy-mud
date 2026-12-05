@@ -8,15 +8,19 @@ defmodule AlchemyCore.PluginSupervisor do
   or worker start, so the listener that follows this stage never starts.
 
   On success this process creates the named `:protected` ETS table read by
-  `AlchemyCore.PluginRegistry`, inserts the complete registration snapshot,
-  and then starts one `AlchemyCore.PluginWorkerSupervisor` for each plugin
-  that declares children. The table is created even when no plugins are
-  configured. The `:table` start option selects its name; the default is
-  `AlchemyCore.PluginRegistry.table_name/0`.
+  `AlchemyCore.PluginRegistry` and inserts the complete registration
+  snapshot. It then passes the `:event_handlers` registrations to
+  `AlchemyCore.EventBus.install_plugin_handlers/1`; an error there aborts
+  startup with `{:shutdown, reason}` before any worker start. Finally it
+  starts one `AlchemyCore.PluginWorkerSupervisor` for each plugin that
+  declares children. The table is created even when no plugins are
+  configured. The `:table` start option selects the table name; the default
+  is `AlchemyCore.PluginRegistry.table_name/0`.
   """
 
   use Supervisor, restart: :permanent
 
+  alias AlchemyCore.EventBus
   alias AlchemyCore.PluginLoader
   alias AlchemyCore.PluginRegistry
   alias AlchemyCore.PluginWorkerSupervisor
@@ -32,6 +36,7 @@ defmodule AlchemyCore.PluginSupervisor do
     case PluginLoader.load(Application.get_env(:alchemy_runtime, :plugins, [])) do
       {:ok, snapshot} ->
         install(table, snapshot.registrations)
+        install_event_handlers(snapshot.registrations)
 
         snapshot.children
         |> Enum.reject(&(&1.specs == []))
@@ -40,6 +45,16 @@ defmodule AlchemyCore.PluginSupervisor do
 
       {:error, error} ->
         exit({:shutdown, error})
+    end
+  end
+
+  defp install_event_handlers(registrations) do
+    registrations
+    |> Enum.filter(&(&1.type == :event_handlers))
+    |> EventBus.install_plugin_handlers()
+    |> case do
+      :ok -> :ok
+      {:error, reason} -> exit({:shutdown, reason})
     end
   end
 
