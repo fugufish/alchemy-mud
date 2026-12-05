@@ -51,6 +51,7 @@ defmodule AlchemyCore.RepoConfigTest do
       repo = assert_loaded!(repo())
 
       assert repo.config()[:port] == port
+      :ok = Ecto.Adapters.SQL.Sandbox.checkout(repo)
       assert %{rows: [[1]]} = repo.query!("SELECT 1")
     end
   end

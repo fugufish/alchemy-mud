@@ -63,10 +63,17 @@ connection =
       raise "refusing non-local database host"
   end
 
+sandbox_pool =
+  if config_env() == :test do
+    [pool: Ecto.Adapters.SQL.Sandbox]
+  else
+    []
+  end
+
 config :alchemy_core,
        Alchemy.Repo,
        [
          username: username,
          password: password,
          database: database
-       ] ++ connection
+       ] ++ connection ++ sandbox_pool
