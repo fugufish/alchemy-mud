@@ -25,7 +25,9 @@ defmodule AlchemyCore.TestFixtures do
     collide_a: AlchemyCore.TestFixtures.CollideA,
     collide_b: AlchemyCore.TestFixtures.CollideB,
     rb_a: AlchemyCore.TestFixtures.RbA,
-    rb_b: AlchemyCore.TestFixtures.RbB
+    rb_b: AlchemyCore.TestFixtures.RbB,
+    same_name_a: AlchemyCore.TestFixtures.SameNameA,
+    same_name_b: AlchemyCore.TestFixtures.SameNameB
   }
 
   def app(name), do: :"alchemy_fixture_#{name}"
@@ -294,6 +296,22 @@ defmodule AlchemyCore.TestFixtures do
       AlchemyCore.TestFixtures.manifest(:rb_b,
         requires: [:rb_a],
         migrations: Path.expand("../fixtures/migrations/rb_b", __DIR__)
+      )
+    end
+  end
+
+  defmodule SameNameA do
+    def manifest do
+      AlchemyCore.TestFixtures.manifest(:same_name_a,
+        migrations: Path.expand("../fixtures/migrations/same_name_a", __DIR__)
+      )
+    end
+  end
+
+  defmodule SameNameB do
+    def manifest do
+      AlchemyCore.TestFixtures.manifest(:same_name_b,
+        migrations: Path.expand("../fixtures/migrations/same_name_b", __DIR__)
       )
     end
   end
