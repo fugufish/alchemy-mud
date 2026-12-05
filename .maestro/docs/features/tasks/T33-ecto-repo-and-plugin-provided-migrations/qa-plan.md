@@ -1,5 +1,5 @@
 # QA Plan: Ecto repo and plugin-provided migrations
-**Status:** Draft
+**Status:** Approved
 **Task:** T33 Ecto repo and plugin-provided migrations (#33)
 **PRD:** GitHub issue #33@7ab32f4
 
