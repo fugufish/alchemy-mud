@@ -57,21 +57,24 @@ defmodule AlchemyCore.EventBus.Route do
   defp handle_event(event, state) do
     seq = state.seq + 1
     event = %{event | seq: seq}
+    {run_chain(event, []), %{state | seq: seq}}
+  end
 
+  # Runs the matching sync subscriptions after the already collected
+  # `results`, then enqueues the event to the async subscribers.
+  @doc false
+  def run_chain(event, results) do
     {sync, async} = event |> Subscriptions.match() |> Enum.split_with(&(&1.mode == :sync))
 
-    reply =
-      case run_sync(sync, event, []) do
-        {:ok, results} ->
-          Enum.each(async, &Subscriber.enqueue(&1, event))
-          {:ok, event, results}
+    case run_sync(sync, event, Enum.reverse(results)) do
+      {:ok, results} ->
+        Enum.each(async, &Subscriber.enqueue(&1, event))
+        {:ok, event, results}
 
-        {:error, %HandlerError{} = error} ->
-          report_failure(event, error)
-          {:error, error}
-      end
-
-    {reply, %{state | seq: seq}}
+      {:error, %HandlerError{} = error} ->
+        report_failure(event, error)
+        {:error, error}
+    end
   end
 
   defp run_sync([], _event, acc), do: {:ok, Enum.reverse(acc)}
