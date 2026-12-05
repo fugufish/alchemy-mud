@@ -4,9 +4,10 @@ defmodule AlchemyCore.PluginLoader.Error do
 
   `plugins` names the plugin IDs involved, or the application atom when no
   manifest ID exists. `key` is the conflicting registry key for a duplicate
-  `{type, key}`, and `nil` otherwise. `reason` is a tagged cause. The message
-  names the plugins, the key, and the contract versions when those are part
-  of the failure.
+  `{type, key}`, the shared `exclusive` term for a duplicate exclusive event
+  handler, the registration key for an invalid event handler, and `nil`
+  otherwise. `reason` is a tagged cause. The message names the plugins, the
+  key, and the contract versions when those are part of the failure.
   """
 
   @type t :: %__MODULE__{
@@ -88,6 +89,22 @@ defmodule AlchemyCore.PluginLoader.Error do
     "#{named(plugins)} register duplicate #{inspect(type)} key #{inspect(key)}"
   end
 
+  def message(%__MODULE__{
+        reason: {:duplicate_exclusive_key, type},
+        plugins: [owner, owner],
+        key: key
+      }) do
+    "plugin #{inspect(owner)} declares exclusive #{inspect(type)} key #{inspect(key)} more than once"
+  end
+
+  def message(%__MODULE__{reason: {:duplicate_exclusive_key, type}, plugins: plugins, key: key}) do
+    "#{named(plugins)} declare the same exclusive #{inspect(type)} key #{inspect(key)}"
+  end
+
+  def message(%__MODULE__{reason: {:invalid_event_handler, detail}, plugins: plugins, key: key}) do
+    "#{named(plugins)} has an invalid event handler #{inspect(key)}: #{inspect(detail)}"
+  end
+
   def message(%__MODULE__{reason: {:invalid_child_spec, {:duplicate_id, id}}, plugins: plugins}) do
     "#{named(plugins)} declares duplicate child id #{inspect(id)}"
   end
@@ -129,8 +146,10 @@ defmodule AlchemyCore.PluginLoader do
   The loader rejects a missing `.app`, a missing or malformed manifest,
   duplicate plugin IDs, an unconfigured required ID, a dependency cycle, a
   contract version other than `Alchemy.Plugin.contract_version/0`, a
-  duplicate `{registry type, key}`, a child spec that
-  `Supervisor.child_spec/2` rejects, a child id repeated inside one plugin,
+  duplicate `{registry type, key}`, an `:event_handlers` registration that
+  `AlchemyCore.EventBus.Subscription.validate_registration/1` rejects, two
+  `:event_handlers` registrations that share a non-nil `exclusive` term, a
+  child spec that `Supervisor.child_spec/2` rejects, a child id repeated inside one plugin,
   and a normalized spec list that `:supervisor.check_childspecs/1` rejects.
   Dependency order is Kahn's algorithm.
   When several plugins are ready together, the earlier configured application
@@ -143,6 +162,7 @@ defmodule AlchemyCore.PluginLoader do
   alias Alchemy.Plugin
   alias Alchemy.Plugin.Manifest
   alias Alchemy.Plugin.Registration
+  alias AlchemyCore.EventBus.Subscription
   alias AlchemyCore.PluginLoader.Error
 
   @type child_plan :: %{id: atom(), specs: [Supervisor.child_spec()]}
@@ -168,6 +188,7 @@ defmodule AlchemyCore.PluginLoader do
          :ok <- reject_missing_requirements(manifests),
          {:ok, ordered} <- order_manifests(manifests),
          :ok <- reject_duplicate_keys(ordered),
+         :ok <- reject_duplicate_exclusive_keys(ordered),
          {:ok, children} <- normalize_children(ordered) do
       {:ok, snapshot(ordered, children)}
     end
@@ -330,6 +351,9 @@ defmodule AlchemyCore.PluginLoader do
         {:error,
          error({:contract_version, registration.contract_version, expected}, [manifest.id], nil)}
 
+      registration.type == :event_handlers ->
+        validate_event_handler(manifest, registration)
+
       true ->
         :ok
     end
@@ -337,6 +361,16 @@ defmodule AlchemyCore.PluginLoader do
 
   defp validate_registration(manifest, _other, _expected) do
     {:error, error({:malformed_registration, :struct}, [manifest.id], nil)}
+  end
+
+  defp validate_event_handler(manifest, registration) do
+    case Subscription.validate_registration(registration) do
+      :ok ->
+        :ok
+
+      {:error, detail} ->
+        {:error, error({:invalid_event_handler, detail}, [manifest.id], registration.key)}
+    end
   end
 
   defp owner_plugins(id, owner) when is_atom(owner) and not is_nil(owner) and owner != id,
@@ -520,6 +554,35 @@ defmodule AlchemyCore.PluginLoader do
     |> case do
       {type, key, owners} -> {type, key, owners}
       _seen -> nil
+    end
+  end
+
+  # Validation has already accepted every :event_handlers metadata map.
+  defp reject_duplicate_exclusive_keys(ordered) do
+    ordered
+    |> Enum.flat_map(fn {_app, manifest} -> manifest.registrations end)
+    |> Enum.filter(&(&1.type == :event_handlers))
+    |> Enum.reduce_while(%{}, fn registration, seen ->
+      case Map.get(registration.metadata, :exclusive) do
+        nil ->
+          {:cont, seen}
+
+        exclusive ->
+          case Map.fetch(seen, exclusive) do
+            :error ->
+              {:cont, Map.put(seen, exclusive, registration.owner)}
+
+            {:ok, owner} ->
+              owners = Enum.sort([owner, registration.owner])
+
+              {:halt,
+               {:error, error({:duplicate_exclusive_key, :event_handlers}, owners, exclusive)}}
+          end
+      end
+    end)
+    |> case do
+      {:error, _error} = error -> error
+      _seen -> :ok
     end
   end
 

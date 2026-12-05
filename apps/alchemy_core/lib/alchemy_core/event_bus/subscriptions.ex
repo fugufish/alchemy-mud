@@ -427,14 +427,7 @@ defmodule AlchemyCore.EventBus.Subscriptions do
     end
   end
 
-  # Task 5 adds `PluginRegistry.all/1`; until then there is nothing to restore.
-  defp plugin_registrations do
-    registry = AlchemyCore.PluginRegistry
-
-    if Code.ensure_loaded?(registry) and function_exported?(registry, :all, 1),
-      do: apply(registry, :all, [:event_handlers]),
-      else: []
-  end
+  defp plugin_registrations, do: AlchemyCore.PluginRegistry.all(:event_handlers)
 
   defp empty_snapshot, do: %{version: 0, sync: [], async: []}
 end
