@@ -18,7 +18,8 @@ defmodule AlchemyCore.TestFixtures do
     malformed: AlchemyCore.TestFixtures.Malformed,
     improper_requires: AlchemyCore.TestFixtures.ImproperRequires,
     invalid_child: AlchemyCore.TestFixtures.InvalidChild,
-    invalid_child_start: AlchemyCore.TestFixtures.InvalidChildStart
+    invalid_child_start: AlchemyCore.TestFixtures.InvalidChildStart,
+    protocol: AlchemyCore.TestFixtures.Protocol
   }
 
   def app(name), do: :"alchemy_fixture_#{name}"
@@ -220,6 +221,22 @@ defmodule AlchemyCore.TestFixtures do
     def manifest do
       AlchemyCore.TestFixtures.manifest(:invalid_child_start,
         children: [%{id: :worker, start: :invalid}]
+      )
+    end
+  end
+
+  defmodule Protocol do
+    def manifest do
+      AlchemyCore.TestFixtures.manifest(:protocol,
+        registrations: [
+          AlchemyCore.TestFixtures.registration(
+            :protocol_handlers,
+            :test_line,
+            :protocol,
+            AlchemyCore.TestProtocol.Line,
+            []
+          )
+        ]
       )
     end
   end
