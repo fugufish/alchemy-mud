@@ -1,0 +1,78 @@
+defmodule AlchemyCore.Entity.Server do
+  @moduledoc """
+  The process that runs an entity's `Alchemy.Entity` callbacks. Started last
+  in the entity subtree by `AlchemyCore.Entity.Branch`, it registers the
+  entity's address `{AlchemyCore.Entity, id}` only when the Branch publishes
+  it as ready.
+  """
+
+  use GenServer
+
+  alias AlchemyCore.EventBus.{Route, Subscription}
+
+  @registry AlchemyCore.Registry
+
+  @doc false
+  def start_link({entity_id, module, attach_data}) do
+    GenServer.start_link(__MODULE__, {entity_id, module, attach_data})
+  end
+
+  @impl true
+  def init({entity_id, module, attach_data}) do
+    Process.flag(:trap_exit, true)
+
+    case module.init(attach_data) do
+      {:ok, entity_state} ->
+        {:ok,
+         %{
+           id: entity_id,
+           module: module,
+           entity_state: entity_state,
+           seq: 0
+         }}
+
+      {:stop, reason} ->
+        {:stop, reason}
+
+      other ->
+        {:stop, {:bad_return, other}}
+    end
+  end
+
+  @impl true
+  def handle_call({:publish_ready, incarnation}, _from, state) do
+    {:ok, _owner} = Registry.register(@registry, {AlchemyCore.Entity, state.id}, incarnation)
+    {:reply, :ok, state}
+  end
+
+  def handle_call({:dispatch, event}, _from, state) do
+    {reply, state} = handle_event(event, state)
+    {:reply, reply, state}
+  end
+
+  @impl true
+  def handle_cast({:emit, event}, state) do
+    {_reply, state} = handle_event(event, state)
+    {:noreply, state}
+  end
+
+  @impl true
+  def terminate(reason, state), do: state.module.terminate(reason, state.entity_state)
+
+  defp handle_event(event, state) do
+    seq = state.seq + 1
+    event = %{event | seq: seq}
+
+    Process.put(Subscription.context_key(), event)
+
+    {:ok, reply, entity_state} =
+      try do
+        state.module.handle_event(event, state.entity_state)
+      after
+        Process.delete(Subscription.context_key())
+      end
+
+    result = Route.run_chain(event, [{{:entity, state.id}, reply}])
+    {result, %{state | seq: seq, entity_state: entity_state}}
+  end
+end
