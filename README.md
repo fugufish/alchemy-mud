@@ -23,8 +23,30 @@ Core starts one `:one_for_one` supervisor in this order:
 9. `AlchemyCore.ConnectionSupervisor`
 10. `AlchemyCore.TcpListener`
 
-Several entries remain placeholders: Notifier (#4), TickScheduler (#31), and
-EntitySupervisor (#32).
+Several entries remain placeholders: Notifier (#4) and TickScheduler (#31).
+
+## Entities
+
+`AlchemyCore.EntitySupervisor` attaches one in-memory entity subtree per ID.
+Implement `Alchemy.Entity` (`init/1`, `handle_event/2`, and `terminate/2`),
+then call `attach/4`; it validates the callbacks and returns only when the
+entity is ready. Those required callbacks run in the entity server. Optional
+`child_specs/1` runs in the Branch process during attach and restart to define
+the entity's supporting processes; it should not rely on `self()` or
+process-local state. Use `detach/1`, `status/1`, and `whereis/1` to manage and
+inspect attachments. The entity's first initialization and child starts
+should be fast because they block other operations on the shared entity root.
+
+Dispatch to an entity with an event whose target is `{:entity, id}` and whose
+topic is unset. `dispatch/1,2` waits for `handle_event/2` and returns its reply
+in the results; `emit/1` is best effort and drops events when the entity is
+absent or restarting. A subtree failure restarts that entity alone within its
+configured restart limit; initial attach failures are returned to the caller.
+Failures after attachment emit `[:alchemy, :entity, :failed]` telemetry. The
+full lifecycle, dispatch errors, and telemetry metadata are documented in
+[`Alchemy.Entity`](apps/alchemy_core/lib/alchemy/entity.ex),
+[`AlchemyCore.EntitySupervisor`](apps/alchemy_core/lib/alchemy_core/entity_supervisor.ex),
+and [`AlchemyCore.EventBus`](apps/alchemy_core/lib/alchemy_core/event_bus.ex).
 
 ## Telnet socket server
 
