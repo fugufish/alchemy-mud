@@ -34,7 +34,10 @@ defmodule AlchemyCore.TestFixtures do
     rb_a: AlchemyCore.TestFixtures.RbA,
     rb_b: AlchemyCore.TestFixtures.RbB,
     same_name_a: AlchemyCore.TestFixtures.SameNameA,
-    same_name_b: AlchemyCore.TestFixtures.SameNameB
+    same_name_b: AlchemyCore.TestFixtures.SameNameB,
+    scheduled: AlchemyCore.TestFixtures.Scheduled,
+    bad_scheduled: AlchemyCore.TestFixtures.BadScheduled,
+    scheduled_no_handler: AlchemyCore.TestFixtures.ScheduledNoHandler
   }
 
   def app(name), do: :"alchemy_fixture_#{name}"
@@ -376,6 +379,189 @@ defmodule AlchemyCore.TestFixtures do
     end
 
     def handle_event(_event, value), do: {:ok, value}
+  end
+
+  defmodule Scheduled do
+    @moduledoc false
+
+    def manifest do
+      AlchemyCore.TestFixtures.manifest(:scheduled,
+        registrations: [
+          AlchemyCore.TestFixtures.registration(
+            :scheduled_systems,
+            :every_third,
+            :scheduled,
+            AlchemyCore.TestFixtures.TickSystem,
+            %{every: 3, config: %{sink: :every_third}}
+          ),
+          AlchemyCore.TestFixtures.registration(
+            :scheduled_systems,
+            :every_tick,
+            :scheduled,
+            AlchemyCore.TestFixtures.TickSystem,
+            %{config: %{sink: :every_tick}}
+          )
+        ]
+      )
+    end
+  end
+
+  defmodule BadScheduled do
+    @moduledoc false
+
+    def manifest do
+      AlchemyCore.TestFixtures.manifest(:bad_scheduled,
+        registrations: [
+          AlchemyCore.TestFixtures.registration(
+            :scheduled_systems,
+            :zero,
+            :bad_scheduled,
+            AlchemyCore.TestFixtures.TickSystem,
+            %{every: 0}
+          )
+        ]
+      )
+    end
+  end
+
+  defmodule ScheduledNoHandler do
+    @moduledoc false
+
+    def manifest do
+      AlchemyCore.TestFixtures.manifest(:scheduled_no_handler,
+        registrations: [
+          AlchemyCore.TestFixtures.registration(
+            :scheduled_systems,
+            :no_handler,
+            :scheduled_no_handler,
+            __MODULE__,
+            %{every: 2}
+          )
+        ]
+      )
+    end
+  end
+
+  defmodule TickSystem do
+    @moduledoc """
+    A scheduled system for tick scheduler tests. Its config map selects the
+    behaviour for each tick:
+
+      * `pid` and `tag`: send `{:tick, tag, number, event}` to `pid` first.
+      * `active`: an atomics ref; an overlapping call sends `{:overlap, tag}`.
+      * `barrier`: wait on an `AlchemyCore.EventBusHelpers.start_barrier/0`.
+      * `crash_on`: tick numbers on which the handler raises, or `:all`.
+      * `emit_to`: emit a `:tick_entity_event` to that target.
+      * `sink`: record the tick in `AlchemyCore.TestFixtures.TickSink`.
+    """
+
+    @behaviour Alchemy.EventHandler
+
+    @impl true
+    def handle_event(%{payload: %{number: number}} = event, config) when is_map(config) do
+      if pid = config[:pid], do: send(pid, {:tick, config[:tag], number, event})
+      if sink = config[:sink], do: AlchemyCore.TestFixtures.TickSink.record(sink, event)
+
+      with_active(config[:active], config, fn ->
+        if barrier = config[:barrier], do: wait_for_release(barrier)
+
+        if crash?(Map.get(config, :crash_on, []), number) do
+          raise "tick fixture crash on #{number}"
+        end
+
+        if target = config[:emit_to] do
+          {:ok, _event} =
+            AlchemyCore.EventBus.emit(%{
+              type: :tick_entity_event,
+              schema_version: 1,
+              source: {:system, :tick_fixture},
+              target: target,
+              payload: %{from: :tick, n: number}
+            })
+        end
+
+        :ok
+      end)
+    end
+
+    defp crash?(:all, _number), do: true
+    defp crash?(numbers, number), do: number in numbers
+
+    defp with_active(nil, _config, fun), do: fun.()
+
+    defp with_active(active, config, fun) do
+      if :atomics.add_get(active, 1, 1) > 1, do: send(config[:pid], {:overlap, config[:tag]})
+
+      try do
+        fun.()
+      after
+        :atomics.sub(active, 1, 1)
+      end
+    end
+
+    defp wait_for_release(barrier) do
+      send(barrier, {:wait, self()})
+
+      receive do
+        {:released, ^barrier} -> :ok
+      end
+    end
+  end
+
+  defmodule TickSink do
+    @moduledoc """
+    A registered, node-local collector of ticks recorded by `TickSystem`,
+    for peer-node tests without distribution.
+    """
+
+    use GenServer
+
+    def start, do: GenServer.start(__MODULE__, [], name: __MODULE__)
+
+    def record(sink, event) do
+      case Process.whereis(__MODULE__) do
+        nil -> :ok
+        pid -> send(pid, {:record, sink, event.payload.number, event.target, event.type})
+      end
+    end
+
+    @doc "Waits until `sink` has at least `count` ticks, then returns them in order."
+    def await(sink, count, timeout),
+      do: GenServer.call(__MODULE__, {:await, sink, count}, timeout)
+
+    @impl true
+    def init(_), do: {:ok, %{ticks: %{}, waiters: []}}
+
+    @impl true
+    def handle_info({:record, sink, number, target, type}, state) do
+      ticks =
+        Map.update(state.ticks, sink, [{number, target, type}], &(&1 ++ [{number, target, type}]))
+
+      state = %{state | ticks: ticks}
+
+      waiters =
+        Enum.reject(state.waiters, fn {from, waited, count} ->
+          list = Map.get(ticks, waited, [])
+
+          if length(list) >= count do
+            GenServer.reply(from, list)
+            true
+          else
+            false
+          end
+        end)
+
+      {:noreply, %{state | waiters: waiters}}
+    end
+
+    @impl true
+    def handle_call({:await, sink, count}, from, state) do
+      list = Map.get(state.ticks, sink, [])
+
+      if length(list) >= count,
+        do: {:reply, list, state},
+        else: {:noreply, %{state | waiters: [{from, sink, count} | state.waiters]}}
+    end
   end
 
   defmodule MigA do
