@@ -22,8 +22,19 @@ defmodule AlchemyCore.Notifier.SessionRoutes do
   A connection exit clears that pid's identity and any binding still pointing
   at it.
 
+  `bind/4` also records the `Alchemy.Outbound` module that delivers frames to
+  the pid, and `bind/3` records the default `AlchemyCore.Connection`. Like its
+  incarnation, a pid's module is fixed for the pid's whole life. The holder
+  may repeat a bind with the same module. A bind of that pid with a different
+  module, including a `bind/3` on a pid first bound with another module,
+  returns `{:error, :module_mismatch}` and changes nothing. The superseded,
+  already-bound and idempotency rules above are checked first. The module is
+  cleared when the pid exits. `lookup/2` returns `{:ok, pid}` and
+  `lookup_receiver/2` returns `{:ok, {pid, module}}`; both return `:error`
+  when the pair has no binding.
+
   Because a pid cannot move to another incarnation, a lookup followed by
-  `Connection.push/2` reaches that incarnation's connection or a dead pid.
+  the bound module's `push/2` reaches that incarnation's connection or a dead pid.
   Lookup and push are not serialized with replacement, so a superseded but
   still-live connection may receive a message of its own incarnation that was
   already in flight. It can never receive another incarnation's message.
@@ -41,7 +52,10 @@ defmodule AlchemyCore.Notifier.SessionRoutes do
   def start_link(_opts), do: GenServer.start_link(__MODULE__, %{}, name: __MODULE__)
 
   def bind(session_id, incarnation, pid),
-    do: GenServer.call(__MODULE__, {:bind, {session_id, incarnation}, pid})
+    do: bind(session_id, incarnation, pid, AlchemyCore.Connection)
+
+  def bind(session_id, incarnation, pid, module) when is_atom(module),
+    do: GenServer.call(__MODULE__, {:bind, {session_id, incarnation}, pid, module})
 
   def unbind(session_id, incarnation), do: unbind(session_id, incarnation, self())
 
@@ -51,21 +65,30 @@ defmodule AlchemyCore.Notifier.SessionRoutes do
   def lookup(session_id, incarnation),
     do: GenServer.call(__MODULE__, {:lookup, {session_id, incarnation}})
 
-  @impl true
-  def init(_), do: {:ok, %{bindings: %{}, identities: %{}, monitors: %{}}}
+  def lookup_receiver(session_id, incarnation),
+    do: GenServer.call(__MODULE__, {:lookup_receiver, {session_id, incarnation}})
 
   @impl true
-  def handle_call({:bind, {session_id, _incarnation} = key, pid}, _from, state)
+  def init(_), do: {:ok, %{bindings: %{}, identities: %{}, monitors: %{}, modules: %{}}}
+
+  @impl true
+  def handle_call({:bind, {session_id, _incarnation} = key, pid, module}, _from, state)
       when is_pid(pid) do
     case Map.get(state.identities, pid) do
       {:superseded, _key} ->
         {:reply, {:error, :superseded}, state}
 
       {:current, ^key} ->
-        {:reply, :ok, state |> drop_session(session_id, pid) |> put_binding(key, pid)}
+        case Map.fetch!(state.modules, pid) do
+          ^module ->
+            {:reply, :ok, state |> drop_session(session_id, pid) |> put_binding(key, pid)}
+
+          _other ->
+            {:reply, {:error, :module_mismatch}, state}
+        end
 
       nil ->
-        {:reply, :ok, state |> drop_session(session_id, pid) |> track(key, pid)}
+        {:reply, :ok, state |> drop_session(session_id, pid) |> track(key, pid, module)}
 
       {:current, _other} ->
         {:reply, {:error, :already_bound}, state}
@@ -85,6 +108,13 @@ defmodule AlchemyCore.Notifier.SessionRoutes do
   def handle_call({:lookup, key}, _from, state) do
     case Map.get(state.bindings, key) do
       pid when is_pid(pid) -> {:reply, {:ok, pid}, state}
+      _ -> {:reply, :error, state}
+    end
+  end
+
+  def handle_call({:lookup_receiver, key}, _from, state) do
+    case Map.get(state.bindings, key) do
+      pid when is_pid(pid) -> {:reply, {:ok, {pid, Map.fetch!(state.modules, pid)}}, state}
       _ -> {:reply, :error, state}
     end
   end
@@ -140,19 +170,21 @@ defmodule AlchemyCore.Notifier.SessionRoutes do
 
   defp put_binding(state, key, pid), do: %{state | bindings: Map.put(state.bindings, key, pid)}
 
-  defp track(state, key, pid) do
+  defp track(state, key, pid, module) do
     ref = Process.monitor(pid)
 
     %{
       put_binding(state, key, pid)
       | identities: Map.put(state.identities, pid, {:current, key}),
-        monitors: Map.put(state.monitors, pid, ref)
+        monitors: Map.put(state.monitors, pid, ref),
+        modules: Map.put(state.modules, pid, module)
     }
   end
 
   defp forget_pid(state, pid) do
     {identity, identities} = Map.pop(state.identities, pid)
     {_ref, monitors} = Map.pop(state.monitors, pid)
+    modules = Map.delete(state.modules, pid)
     key = identity_key(identity)
 
     bindings =
@@ -162,7 +194,7 @@ defmodule AlchemyCore.Notifier.SessionRoutes do
         state.bindings
       end
 
-    %{state | bindings: bindings, identities: identities, monitors: monitors}
+    %{state | bindings: bindings, identities: identities, monitors: monitors, modules: modules}
   end
 
   defp identity_key({:current, key}), do: key

@@ -14,6 +14,8 @@ defmodule AlchemyCore.Connection do
   `{:shutdown, _}`, so none of them reach the crash log.
   """
 
+  @behaviour Alchemy.Outbound
+
   use GenServer, restart: :temporary
 
   require Logger
@@ -52,6 +54,7 @@ defmodule AlchemyCore.Connection do
   (the connection then stops), or `{:error, :closed}` when the connection is
   gone.
   """
+  @impl Alchemy.Outbound
   @spec push(GenServer.server(), term()) :: :ok | {:error, :slow_client | :closed}
   def push(conn, message) do
     GenServer.call(conn, {:push, message})

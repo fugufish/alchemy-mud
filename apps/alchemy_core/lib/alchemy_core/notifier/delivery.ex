@@ -23,9 +23,35 @@ defmodule AlchemyCore.Notifier.Delivery do
   superseded but still-live connection may receive a message of its own
   incarnation that was already in flight. It can never receive another
   incarnation's message. Connections must close promptly when superseded.
-  `Connection.push/2` returns `{:error, :closed}` for a dead pid. That outbound
-  result is a non-chargeable `{:error, :closed_session}`, as is a missing
-  binding. An inbound delivery that returns `{:error, :closed_session}` is a
+
+  Outbound delivery dispatches per binding: it looks up the pid and the
+  `Alchemy.Outbound` module recorded for it by
+  `AlchemyCore.Notifier.SessionRoutes.bind/4` (`bind/3` records the default
+  Telnet connection module) and calls `module.push(pid, frame)`. Results map
+  as follows:
+
+    * `:ok` is `:ok`.
+    * A missing binding, `{:error, :closed}` and `{:error, :closed_session}`
+      are a non-chargeable `{:error, :closed_session}`, which the worker
+      postpones.
+    * An exit whose reason is `:noproc`, `:normal`, `:shutdown`,
+      `{:shutdown, _}`, `:killed` or `:noconnection`, wrapped in a
+      `GenServer`, `:gen_server` or `:gen` call context that names the bound
+      pid, is also `{:error, :closed_session}`.
+    * Any other exit is a charged `{:error, {:receiver_exit, reason}}`. This
+      includes bare `:shutdown` or `:noproc` with no call context, `:timeout`,
+      custom reasons, and calls to another process. Exits are classified by
+      reason alone, never by checking whether the pid is still alive.
+    * Any other `{:error, reason}` is returned unchanged and charged.
+    * Raises and non-conforming returns are not caught and are charged by the
+      worker.
+
+  The default Telnet connection module catches every call exit in its own
+  `push/2`, timeouts and crash reasons included, and returns
+  `{:error, :closed}`. For bindings made with `bind/3` those failures therefore
+  stay non-chargeable closed sessions, as before per-binding dispatch.
+
+  An inbound delivery that returns `{:error, :closed_session}` is a
   charged failure: inbound rows have no TTL, so postponing that error would
   retry forever.
   """
@@ -70,21 +96,41 @@ defmodule AlchemyCore.Notifier.Delivery do
         nil
       ) do
     with {:ok, frame} <- presentation_frame(delivery.payload) do
-      case SessionRoutes.lookup(delivery.session_id, delivery.incarnation) do
-        {:ok, pid} ->
-          case AlchemyCore.Connection.push(pid, frame) do
-            :ok -> :ok
-            {:error, :closed} -> {:error, :closed_session}
-            {:error, reason} -> {:error, reason}
-          end
-
-        :error ->
-          {:error, :closed_session}
+      case SessionRoutes.lookup_receiver(delivery.session_id, delivery.incarnation) do
+        {:ok, {pid, module}} -> push(module, pid, frame)
+        :error -> {:error, :closed_session}
       end
     end
   end
 
   def deliver(_, nil), do: {:error, :unsupported_message}
+
+  defp push(module, pid, frame) do
+    case module.push(pid, frame) do
+      :ok -> :ok
+      {:error, :closed} -> {:error, :closed_session}
+      {:error, :closed_session} -> {:error, :closed_session}
+      {:error, reason} -> {:error, reason}
+    end
+  catch
+    :exit, reason ->
+      if closed_exit?(reason, pid),
+        do: {:error, :closed_session},
+        else: {:error, {:receiver_exit, reason}}
+  end
+
+  @call_modules [GenServer, :gen_server, :gen]
+
+  defp closed_exit?({reason, {mod, :call, [pid | _]}}, pid) when mod in @call_modules,
+    do: gone_reason?(reason)
+
+  defp closed_exit?(_reason, _pid), do: false
+
+  defp gone_reason?(reason) when reason in [:noproc, :normal, :shutdown, :killed, :noconnection],
+    do: true
+
+  defp gone_reason?({:shutdown, _}), do: true
+  defp gone_reason?(_), do: false
 
   defp presentation_frame(%{"text" => text}) when is_binary(text), do: {:ok, {:text, text}}
   defp presentation_frame(_), do: {:error, :unsupported_presentation}
