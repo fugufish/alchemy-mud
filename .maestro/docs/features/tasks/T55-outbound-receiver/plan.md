@@ -1,5 +1,5 @@
 # Plan: Outbound receiver
-**Status:** Draft
+**Status:** Approved
 **Task:** T55 Outbound receiver (#55)
 **PRD:** GitHub issue #55@e83c82d
 
