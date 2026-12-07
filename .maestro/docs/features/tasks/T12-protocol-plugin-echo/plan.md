@@ -1,5 +1,5 @@
 # Plan: Protocol plugin: ECHO
-**Status:** Draft
+**Status:** Approved
 **Task:** T12 Protocol plugin: ECHO (#12)
 **PRD:** GitHub issue #12@b44981a
 **QA:** qa-plan.md@e71bc25 (AC1–AC6, S1–S18)
