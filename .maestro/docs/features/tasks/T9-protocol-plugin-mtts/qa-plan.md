@@ -1,5 +1,5 @@
 # QA Plan: Protocol plugin: MTTS
-**Status:** Draft
+**Status:** Approved
 **Task:** T9 Protocol plugin: MTTS (#9)
 **PRD:** GitHub issue #9@b44981a
 
