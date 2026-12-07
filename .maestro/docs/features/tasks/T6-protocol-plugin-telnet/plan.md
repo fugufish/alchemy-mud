@@ -1,22 +1,34 @@
 # Plan: Protocol plugin: Telnet
-**Status:** Approved
+**Status:** Draft
 **Task:** T6 Protocol plugin: Telnet (#6)
 **PRD:** GitHub issue #6@b3598fa
 
 ## Global constraints
 
-Source of truth: issue #6, the user's scope decision, and `qa-plan.md` @ `b1a3b27` (AC1–AC9, S1–S9). Every scenario is automated, and none is user-facing. No UX document, seed data, sign-off accounts, flags or `.maestro/signoff/*.local.json` are needed.
+Source of truth: issue #6, the user's scope decision, the user-approved AC10 scope addition, and `qa-plan.md` @ `6e37648` (AC1–AC10, S1–S10). Every scenario is automated, and none is user-facing. No UX document, seed data, sign-off accounts, flags or `.maestro/signoff/*.local.json` are needed.
 
 **Scope.** Add a new umbrella app, `apps/alchemy_telnet`. It is a T2 plugin that registers one `:protocol_handlers` handler owning the baseline options BINARY (0, RFC 856), SGA (3, RFC 858) and TIMING-MARK (6, RFC 860). It also exports a reusable RFC 1143 Q-method helper that sibling option plugins (#5: GMCP, MCCP, …) can call.
 
+**Core encoder fix (AC10).** The one core change is to `AlchemyCore.Telnet.Encoder.escape/1`. Per RFC 854, it must send a bare `CR` (one not immediately followed by `LF`) as `CR NUL`. These stay as they are: an existing `CR LF` is one `CR LF`, a bare `LF` becomes `CR LF`, and `0xFF` becomes `IAC IAC`, including next to a `CR`. `escape/1`'s signature and its caller (`Connection.encode/2`, `connection.ex:376`) are unchanged. `Encoder.command/2`, including subnegotiation payloads, is unchanged; it never rewrites `CR`.
+
 Out of scope:
-- any change to `apps/alchemy_core/lib/**`. `AlchemyCore.Telnet.Parser`, `AlchemyCore.Telnet.Encoder`, `AlchemyCore.Connection` and `AlchemyCore.Connection.Negotiation` are the frozen T3 contract;
-- any BINARY framing change in core (see Risks);
+- any other change to `apps/alchemy_core/lib/**`. `AlchemyCore.Telnet.Parser`, `AlchemyCore.Connection` and `AlchemyCore.Connection.Negotiation` remain the frozen T3 contract. Only `encoder.ex` changes, and only `escape/1`;
+- any BINARY framing or encoding mode in core (see Risks);
 - turning the plugin on by default in `config/config.exs` or in the `alchemy` release.
 
 ### Verified project facts
 
-Checked on this worktree at `b1a3b27`. These describe the current code; they are not proposals.
+Checked on this worktree at `b1a3b27`, and re-checked at `6e37648` after the merge of `origin/main`, which brings in T32 @ `a5111ef`. These describe the current code; they are not proposals.
+
+- **T32 impact.** The merge adds the entity runtime: `Alchemy.Entity`, `AlchemyCore.Entity.*`, a richer `EntitySupervisor` and `EventBus`, entity tests, `test/support/entity_helpers.ex`, `test/support/fixture_entities.ex`, and a README entities section. None of these touch the following, which are byte-identical to `ece7a27`:
+  - `application.ex` (the root child order);
+  - `config/**`;
+  - `plugin_startup.ex`, `pipeline_cases.ex` and `protocol_fixtures.ex`;
+  - `connection.ex`, `negotiation.ex`, `parser.ex` and `encoder.ex`.
+  
+  No interface this plan relies on changed. The S8 peer copies all `:alchemy_core` env, so any entity config travels with it. Task 5 must merge into the README as it now stands.
+- **Current encoder.** `Encoder.escape/1` doubles `0xFF` and then normalises `CR LF` → `LF` → `CR LF`. A bare `CR` currently passes through unchanged. `escape/1` works on one whole message at a time (`iodata` → binary) and keeps no state between messages.
+- **Existing encoder test.** The only `escape/1` test is `"escape/1 doubles IAC and turns LF into CRLF"` (`apps/alchemy_core/test/telnet_parser_test.exs:175`), and it has no bare-`CR` input. No `{:text, ...}` push in any existing test contains a bare `CR`. Line-oriented fixture output (`TestProtocol.Line.encode/2` → `"<<..>>\r\n"`) bypasses `escape/1`. So no existing assertion changes; S4's exact-byte stream is also unaffected.
 
 - `Alchemy.Protocol.Handler` (`apps/alchemy_core/lib/alchemy/protocol/handler.ex`) has these callbacks: `options/0`, `init/1`, `negotiate/2` (events `{:will|:wont|:do|:dont|:timeout, byte}`), `decode/2`, `encode/2`, and the optional `output_transform/1`.
 - `AlchemyCore.Connection.Negotiation.inbound/3`:
@@ -156,7 +168,9 @@ timeout(t, side, opt) :: {t, [out]}                    # WANTYES/WANTNO with no 
 
 ### Invariants
 
-- `apps/alchemy_core/**` and `config/**` are untouched, apart from what Mix writes to `mix.lock`. No new hex dependencies are added.
+- `apps/alchemy_core/lib/**` is untouched except for `escape/1` in `telnet/encoder.ex`. `config/**` is untouched. `mix.lock` changes only if Mix writes it. No new hex dependencies are added.
+- `escape/1` never emits `CR` unless it is followed by `LF` or `NUL`. It never emits `CR NUL LF`. Every `0xFF` in the input appears as exactly `IAC IAC`.
+- Core test changes are additive only. Task 1 adds S10 cases to `telnet_parser_test.exs` and the new `test/telnet/encoder_cr_nul_test.exs`; it changes no existing assertion.
 - `alchemy_core`'s compiled `.app` graph and Mix deps tree never reach `:alchemy_telnet` (S1 asserts this).
 - The handler never answers, consumes or mutates events for options other than 0, 3 and 6.
 - Core's local state for option 6 is always `:no` after every handler call.
@@ -176,19 +190,19 @@ A Postgres instance on `DB_PORT` is needed only because booting `:alchemy_core` 
 
 ## Waves
 
-The plan runs in four waves. Each wave integrates the one before it, so they are sequential:
-1. Task 1 scaffolds the app and writes every failing scenario test.
-2. Task 2 builds the pure Q-method helper.
-3. Task 3 builds the handler and manifest on top of the helper.
-4. Task 4 documents the plugin.
+The plan runs in four waves:
+1. Task 1 scaffolds the app and writes every failing scenario test, S1–S10.
+2. Task 2 builds the pure Q-method helper, and Task 3 fixes the core encoder. They run in parallel: they are independent and file-disjoint (`apps/alchemy_telnet/lib/alchemy_telnet/q_method.ex` versus `apps/alchemy_core/lib/alchemy_core/telnet/encoder.ex`), and neither one's tests depend on the other.
+3. Task 4 builds the handler and manifest on top of the helper. It depends on Task 3 too, because its gate is the full green suite.
+4. Task 5 documents the plugin and the encoder change.
 
-### Task 1. Scaffold `apps/alchemy_telnet` and write failing tests for S1–S9
+### Task 1. Scaffold `apps/alchemy_telnet` and write failing tests for S1–S10
 **Role:** dev
 **Tier:** pool
 **Wave:** 1
 **Depends on:** none
-**Files:** apps/alchemy_telnet/mix.exs, apps/alchemy_telnet/.formatter.exs, apps/alchemy_telnet/test/test_helper.exs, apps/alchemy_telnet/test/support/test_peer.ex, apps/alchemy_telnet/test/support/fixtures.ex, apps/alchemy_telnet/test/telnet_registration_test.exs, apps/alchemy_telnet/test/telnet_binary_option_test.exs, apps/alchemy_telnet/test/telnet_sga_option_test.exs, apps/alchemy_telnet/test/telnet_timing_mark_test.exs, apps/alchemy_telnet/test/telnet_q_method_simultaneous_offer_test.exs, apps/alchemy_telnet/test/telnet_sibling_coexistence_test.exs, apps/alchemy_telnet/test/telnet_q_method_helper_test.exs, apps/alchemy_telnet/test/telnet_live_boot_test.exs, apps/alchemy_telnet/test/telnet_core_regression_test.exs, mix.lock
-**Covers:** S1, S2, S3, S4, S5, S6, S7, S8, S9
+**Files:** apps/alchemy_telnet/mix.exs, apps/alchemy_telnet/.formatter.exs, apps/alchemy_telnet/test/test_helper.exs, apps/alchemy_telnet/test/support/test_peer.ex, apps/alchemy_telnet/test/support/fixtures.ex, apps/alchemy_telnet/test/telnet_registration_test.exs, apps/alchemy_telnet/test/telnet_binary_option_test.exs, apps/alchemy_telnet/test/telnet_sga_option_test.exs, apps/alchemy_telnet/test/telnet_timing_mark_test.exs, apps/alchemy_telnet/test/telnet_q_method_simultaneous_offer_test.exs, apps/alchemy_telnet/test/telnet_sibling_coexistence_test.exs, apps/alchemy_telnet/test/telnet_q_method_helper_test.exs, apps/alchemy_telnet/test/telnet_live_boot_test.exs, apps/alchemy_telnet/test/telnet_core_regression_test.exs, apps/alchemy_core/test/telnet_parser_test.exs, apps/alchemy_core/test/telnet/encoder_cr_nul_test.exs, mix.lock
+**Covers:** S1, S2, S3, S4, S5, S6, S7, S8, S9, S10
 
 Create the app skeleton described under "Package and interfaces": `mix.exs`, `.formatter.exs`, and `test_helper.exs` mirroring `apps/alchemy_fixture_plugin`. Add **no** `lib/` modules. Tests and support reach `AlchemyTelnet.Manifest`, `AlchemyTelnet.Handler` and `AlchemyTelnet.QMethod` through module attributes and `apply/3`, so that `MIX_ENV=test mix compile --warnings-as-errors` passes while every new test fails at runtime. This is the T3 Task 1 pattern.
 
@@ -211,8 +225,9 @@ Per-scenario assertions. Use `AlchemyCore.TestPipeline` `:test_transport` unless
 | S7 | Pure unit tests on `AlchemyTelnet.QMethod`, with no connection. Run the full RFC 1143 table for both sides on option 202: clean enable (`request :enable` → `WANTYES` + `{:will, 202}`, then inbound `DO` → `YES`, `[]`); clean refuse (`WANTYES` + `DONT` → `NO`, `[]`); peer enable accepted and refused (`accept?` true/false → `{:will}`/`{:wont}`); peer disable from `YES` (→ `NO` + `WONT`); our disable (`YES` → `WANTNO` + `WONT`, then `DONT` → `NO`); the crossed offer (`WANTYES` + `DO` → `YES`, `[]`); both queue transitions (`WANTYES`/`:empty` + `request :disable` → `:opposite`, then `DO` → `WANTNO` + `WONT`; and the mirror for `WANTNO`); duplicates ignored in `YES` and `NO`; and `timeout/3` → `{:no, :empty}`. Then drive `AlchemyTelnet.TestQMethodOption` through a connection: `DO 202` → `WILL 202`, the repeat is silent, and `DONT 202` → `WONT 202`. |
 | S8 | `async: false`. Read `mud_port`, assert it equals the env value, then bind and release it to precheck that it is free. Call `with_live_peer([{:alchemy_core, AlchemyCore.TcpListener, [port: mud_port, connection: [protocol_handlers: [:telnet_baseline]]]}], cb)`. Assert `ensure_all_started` returned `{:ok, _}`. From the parent, `:gen_tcp.connect(~c"127.0.0.1", mud_port, [:binary, active: false], 2_000)`, send `IAC DO 3` and receive `IAC WILL 3`, then send `IAC DO 0` and receive `IAC WILL 0`. |
 | S9 | Handlers `[{AlchemyTelnet.Handler, notify: self()}, {AlchemyCore.TestProtocol.Line, notify: self()}, {AlchemyTelnet.TestSibling, notify: self()}]` in every case. (a) Split: write `IAC`, `DO`, `0`, then `IAC SB 201`, … one byte per `TestTransport.write`, and assert replies identical to the unsplit control. (b) Write `"x" 255 255 "y\r\n"`, and assert the frame `{:test_line, <<"x", 255, "y">>}`. (c) Use `max_frame_bytes: 1_024`, `oversize_policy: :truncate`, and a 4 KiB SB body for option 201. Assert one frame with a 1 024-byte payload and that a later line still round-trips. (d) Send `IAC DO 99` three times and receive exactly `IAC WONT 99` for each one. Send `IAC WILL 99` three times and receive exactly `IAC DONT 99` for each one. Core refuses unowned positive verbs without keeping state (`negotiation.ex:69-72`), so every repeat draws its own refusal. Then send `IAC DONT 99` and `IAC WONT 99` and assert silence for 200 ms. Assert no `{:alchemy_telnet, …}` message for (a)'s option 201 or for 99. |
+| S10 | **Unit tests.** Add these tests to the existing `describe "encoder"` block in `apps/alchemy_core/test/telnet_parser_test.exs`, next to the line-175 test, which stays unchanged. Each asserts `IO.iodata_to_binary(Encoder.escape(input))` exactly. (a) `"a\rb"` → `"a\r\0b"`. (b) `"ab\r"` → `"ab\r\0"`. (c) `"a\r\nb"` → `"a\r\nb"`. (d) `"a\r\r\nb"` → `"a\r\0\r\nb"`. (e1) `<<"a\r", 255, "b">>` → `<<"a\r\0", 255, 255, "b">>`. (e2) `<<"a", 255, "\rb">>` → `<<"a", 255, 255, "\r\0b">>`. Also cover a bare `LF` and a `0xFF` right before `CR LF`: `<<255, "\r\n">>` → `<<255, 255, "\r\n">>`, so the `CR LF` is not turned into `CR NUL LF`. **Connection test.** In the new `apps/alchemy_core/test/telnet/encoder_cr_nul_test.exs` (`async: true`, `AlchemyCore.TestPipeline` `:test_transport`, default handlers, `TestSession`), call `Connection.push(conn, {:text, "x\ry\n"})` and assert that exactly `"x\r\0y\r\n"` arrives on the wire. |
 
-Finish with `MIX_ENV=test mix compile --warnings-as-errors` passing (this proves A1) and every new test failing. Commit `mix.lock` only if Mix changed it.
+Finish with `MIX_ENV=test mix compile --warnings-as-errors` passing (this proves A1) and every new test failing. S10 fails against the current encoder because a bare `CR` passes through unchanged. Commit `mix.lock` only if Mix changed it.
 
 ### Task 2. Implement the RFC 1143 Q-method helper
 **Role:** dev
@@ -228,11 +243,27 @@ Implement `AlchemyTelnet.QMethod` exactly as specified under "Package and interf
 
 `telnet_q_method_helper_test.exs` must be fully green, including its connection case (it uses only `TestQMethodOption`). Do not edit Task 1 tests.
 
-### Task 3. Implement the Telnet handler and manifest
+### Task 3. Send bare CR as CR NUL in the core encoder
+**Role:** dev
+**Tier:** pool
+**Wave:** 2
+**Depends on:** 1
+**Files:** apps/alchemy_core/lib/alchemy_core/telnet/encoder.ex
+**Covers:** S10
+
+Change only `AlchemyCore.Telnet.Encoder.escape/1`, keeping its `@spec` and staying pure. In one pass over the binary, in this order:
+1. Double every `0xFF`.
+2. Normalise line endings: `CR LF` → `CR LF`, a bare `LF` → `CR LF`, and a bare `CR` (followed by anything other than `LF`, or at the end of the input) → `CR NUL`.
+
+Do not re-scan the output, so an emitted `CR NUL` or `CR LF` is never rewritten. A recursive binary match or a single `:binary.split`/`Regex` pass are both acceptable. Update the `@moduledoc` and `@doc` to state the `CR NUL` rule. Leave `command/2` and its subnegotiation escaping unchanged; T3 S15/MCCP payloads must not gain `NUL`s.
+
+Change nothing else under `apps/alchemy_core`, and do not edit Task 1 tests. Run the following, all of which must be green: `telnet_parser_test.exs`, `test/telnet/encoder_cr_nul_test.exs`, the whole `alchemy_core` suite (`set -a; . ./.env.worktree; set +a; mix test` from `apps/alchemy_core`, or the umbrella run filtered to that app), and `MIX_ENV=test mix compile --warnings-as-errors`.
+
+### Task 4. Implement the Telnet handler and manifest
 **Role:** dev
 **Tier:** pool
 **Wave:** 3
-**Depends on:** 1, 2
+**Depends on:** 1, 2, 3
 **Files:** apps/alchemy_telnet/lib/alchemy_telnet/handler.ex, apps/alchemy_telnet/lib/alchemy_telnet/manifest.ex
 **Covers:** S1, S2, S3, S4, S5, S6, S8, S9
 
@@ -242,15 +273,15 @@ Implement `AlchemyTelnet.Manifest` and `AlchemyTelnet.Handler` per "Package and 
 - `decode/2` and `encode/2` always pass;
 - notifications go out only for owned options.
 
-Change nothing under `apps/alchemy_core` or `config`. Run `set -a; . ./.env.worktree; set +a; mix test`, `MIX_ENV=test mix compile --warnings-as-errors` and `mix format --check-formatted`. All of S1–S9 and every existing T29, T2 and T3 test must pass. Do not edit Task 1 tests. A failing S4 or S5 is a handler bug, not a reason to loosen the test.
+Change nothing under `apps/alchemy_core` or `config`. Run `set -a; . ./.env.worktree; set +a; mix test`, `MIX_ENV=test mix compile --warnings-as-errors` and `mix format --check-formatted`. All of S1–S10 and every existing T29, T2, T3 and T32 test must pass. Do not edit Task 1 tests. A failing S4 or S5 is a handler bug, not a reason to loosen the test.
 
-### Task 4. Document the Telnet plugin
+### Task 5. Document the Telnet plugin and the encoder change
 **Role:** tech-writer
 **Tier:** pool
 **Wave:** 4
-**Depends on:** 2, 3
+**Depends on:** 2, 3, 4
 **Files:** README.md
-**Covers:** S1, S4, S7, S8
+**Covers:** S1, S4, S7, S8, S10
 
 Add a "Telnet baseline options plugin" section to `README.md`. It should cover:
 - the `apps/alchemy_telnet` app, plugin ID `:telnet`, and registration key `:telnet_baseline`;
@@ -258,15 +289,20 @@ Add a "Telnet baseline options plugin" section to `README.md`. It should cover:
 - the owned options 0, 3 and 6, with the exact replies, including TIMING-MARK's `WILL 6` followed by `WONT 6` and why (point-in-time; core settles state);
 - the `offer:` and `notify:` opts;
 - that BINARY does not change core line framing;
-- a short `AlchemyTelnet.QMethod` example for a sibling option handler, with the core-interaction note from Task 2.
+- a short `AlchemyTelnet.QMethod` example for a sibling option handler, with the core-interaction note from Task 2;
+- in the existing "Telnet socket server" section, an update to the `{:text, iodata}` NVT encoding note: `0xFF` is doubled, `LF` becomes `CR LF`, and a bare `CR` becomes `CR NUL` (RFC 854). This applies whether or not BINARY is agreed.
+
+Merge into the README as it stands after the T32 merge, which added an entities section.
 
 Do not touch code or tests.
 
 ## Risks
 
-- **BINARY framing.** RFC 856 relaxes NVT conventions once BINARY is agreed. Core's frozen parser keeps `CR LF`/`CR NUL` framing and has no BINARY mode. This task only agrees to BINARY; framing that actually changes needs a future core API change and a new scenario.
+- **BINARY framing.** RFC 856 relaxes NVT conventions once BINARY is agreed. Core's frozen parser keeps `CR LF`/`CR NUL` framing and has no BINARY mode. The AC10 `CR` → `CR NUL` encoding applies unconditionally too. This task only agrees to BINARY; framing or encoding that actually changes under BINARY needs a future core API change and a new scenario.
+- **`CR` split across messages.** `escape/1` is per message and keeps no state. A session that ends one `{:text, ...}` with `CR` and starts the next with `LF` gets `CR NUL CR LF`, not one `CR LF`. That is valid NVT (a bare return, then a newline), but it is visible to clients. Producers should keep `CR LF` within one message. Carrying state across pushes would change the connection, and is rejected here.
+- **Encoder hot path.** `escape/1` runs on every outbound text message. The single-pass rewrite must stay linear and avoid re-scanning; S10 pins correctness, not speed.
 - **TIMING-MARK wire shape.** `IAC WILL 6 IAC WONT 6` is unusual. A strict client may answer `DONT 6`, which core ignores, so the exchange stays bounded. If a real client misbehaves, revisit the rejected core option.
-- **Helper/core drift.** Core has no `WANTNO`, and it swallows confirmations before the handler sees them. A sibling's helper view can therefore read `:wantno` while core reads `:no`. The plugin's own handler never self-disables BINARY/SGA, so it is unaffected. The documentation (Task 2 moduledoc, Task 4) tells siblings how to resync. Add a real-caller scenario when the first #5 plugin lands.
+- **Helper/core drift.** Core has no `WANTNO`, and it swallows confirmations before the handler sees them. A sibling's helper view can therefore read `:wantno` while core reads `:no`. The plugin's own handler never self-disables BINARY/SGA, so it is unaffected. The documentation (Task 2 moduledoc, Task 5) tells siblings how to resync. Add a real-caller scenario when the first #5 plugin lands.
 - **Assumption A1 fails.** If the core `test/support` modules are not on the path, Task 1 must copy the needed driver code into `apps/alchemy_telnet/test/support` rather than change core.
 - **Port contention (A2).** S8 binds `MUD_PORT` and so do core's S2 and the release smoke test. Its precheck makes contention fail loudly rather than flake.
 
