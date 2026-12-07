@@ -155,7 +155,7 @@ In `negotiate/2` the handler reads `before = QMethod.state(q, :him, 24)` and the
 That `SEND` is ordinary negotiation output, so core enqueues it after every earlier event's frames and replies (AC3).
 
 - On the normal and crossed paths (`:wantyes` → `:yes`), `QMethod` returns `[]`, so `SEND` is the only output.
-- On the `:no` path (`WILL` after our offer timed out), `QMethod` returns `[{:do, 24}]`. The cycle has already been reported, so no `SEND` follows (AC7 "never retries").
+- On the `:no` path (a `WILL` after our offer timed out or after a `WONT`), `QMethod` returns `[{:do, 24}]`. This late-`WILL` reply is the only way the handler re-sends `DO 24` (see Invariants). The cycle has already been reported, so no `SEND` follows (AC7 "never retries").
 - Core swallows a duplicate `WILL 24` on a `:yes` side, so `SEND` cannot be sent twice.
 
 Rejected: triggering on `{:will, 24}` itself. On the `:no` path it would send `SEND` before the side is settled, or twice.
@@ -320,7 +320,8 @@ parse(term) :: {:ok, %{bitvector: non_neg_integer, flags: %{atom => boolean}}} |
 - No existing test file and no file under `apps/alchemy_core/test/support/**` changes. `apps/alchemy_telnet/**`, `config/**` and the root `mix.exs` are untouched. No hex dependencies are added.
 - Every pre-existing return shape behaves exactly as before (AC15). `{:pass, f, o, s}` never claims an event (AC16).
 - `alchemy_core`'s compiled `.app` closure never reaches `:alchemy_mtts` (S1).
-- Each connection sends at most one `DO 24`, at most `max_sends()` `SEND`s, and exactly one `{:mtts, _}` frame, unless the connection stops by a path other than the idle timeout before the cycle closes. Client close, slow-client and transport-error stops report nothing, per QA's `flush/1` scope. The frame is never emitted before the cycle closes.
+- **`DO 24` rule.** The handler sends exactly one unsolicited `DO 24`, from `init/1`. Any later `DO 24` is only the late-`WILL` reply in the `negotiate/2` table (`{:will, 24}` while the remote side is `:no`, after a timeout or a `WONT`). Each such reply answers one inbound `WILL 24` and carries no `SEND`. Core swallows a `WILL 24` on a `:yes` side, so a peer must turn the option off (`WONT 24`, answered by core's `DONT 24`) before it can draw another. The number of re-sent `DO 24`s is therefore bounded by the peer's own `WILL`/`WONT` toggles, never by the server, and negotiation cannot loop (RFC 1143).
+- Each connection runs at most one `SEND` cycle, sends at most `max_sends()` `SEND`s, and emits exactly one `{:mtts, _}` frame, unless the connection stops by a path other than the idle timeout before the cycle closes. Client close, slow-client and transport-error stops report nothing, per QA's `flush/1` scope. The frame is never emitted before the cycle closes.
 - The handler never claims, alters or answers another option's event.
 - `AlchemyTelnet.QMethod` is the only option-24 negotiation state.
 - There is no hard-coded port. S14 reads `MUD_PORT`; everything else binds 0.
