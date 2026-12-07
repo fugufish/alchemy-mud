@@ -66,6 +66,7 @@ defmodule AlchemyCore.TickSchedulerCadenceTest do
 
     for interval <- [40, 250] do
       test "a scheduler started with configured interval_ms #{interval} ticks at it" do
+        Sched.attach_telemetry()
         interval = unquote(interval)
         Application.put_env(:alchemy_core, @scheduler, interval_ms: interval)
 
@@ -176,9 +177,15 @@ defmodule AlchemyCore.TickSchedulerCadenceTest do
     end
   end
 
+  # AC1 is about the scheduler's own tick numbers: its wakeups (wakeup lag
+  # telemetry, no system_id) must be contiguous with a mean interval within
+  # tolerance. Every wakeup must also be accounted for at the system: either
+  # delivered, or withheld by the documented skip policy (reason :busy), so
+  # none is lost.
   defp assert_real_cadence(interval, opts \\ []) do
     test_pid = self()
     id = Helpers.unique(:real)
+    telemetry = Sched.attach_telemetry()
 
     scheduler_opts =
       if opts[:configured], do: [name: nil], else: [name: nil, interval_ms: interval]
@@ -195,24 +202,59 @@ defmodule AlchemyCore.TickSchedulerCadenceTest do
                }
              )
 
-    arrivals =
-      for _ <- 1..(@ticks + 1) do
-        assert_receive {:tick, ^id, n, _event}, interval * 20
-        {n, System.monotonic_time(:millisecond)}
-      end
+    # The window starts after the first delivery, so the system is active
+    # for every wakeup in it and each arrival is timed as it happens.
+    assert_receive {:tick, ^id, first, _event}, interval * 20
+
+    {wakeups, _last} =
+      Enum.map_reduce(1..(@ticks + 1), first, fn _, previous ->
+        n = await_next_wakeup(scheduler, previous, interval * 20)
+        {{n, System.monotonic_time(:millisecond)}, n}
+      end)
+
+    numbers = Enum.map(wakeups, &elem(&1, 0))
+    outcomes = Enum.map(numbers, &await_system_outcome(scheduler, id, &1))
 
     stop_supervised_scheduler(scheduler)
-    numbers = Enum.map(arrivals, &elem(&1, 0))
+    :telemetry.detach(telemetry)
 
-    assert numbers == Enum.to_list(hd(numbers)..(hd(numbers) + @ticks)),
-           "tick numbers were not contiguous: #{inspect(numbers)}"
+    assert numbers == Enum.to_list((first + 1)..(first + 1 + @ticks)),
+           "scheduler tick numbers were not contiguous: #{inspect(numbers)}"
 
-    {_, first} = hd(arrivals)
-    {_, last} = List.last(arrivals)
-    mean = (last - first) / @ticks
+    assert Enum.all?(outcomes, &(&1 in [:delivered, :busy]))
+
+    {_, first_at} = hd(wakeups)
+    {_, last_at} = List.last(wakeups)
+    mean = (last_at - first_at) / @ticks
 
     assert mean >= interval * (1 - @tolerance) and mean <= interval * (1 + @tolerance),
            "mean interval #{mean} ms is outside ±30% of #{interval} ms"
+  end
+
+  # The next scheduler wakeup after `previous`, from its wakeup lag event.
+  defp await_next_wakeup(scheduler, previous, timeout) do
+    receive do
+      {:tick_telemetry, ^scheduler, [:alchemy, :tick_scheduler, :tick, :lag], _measurements,
+       %{tick_number: n} = metadata}
+      when n > previous and not is_map_key(metadata, :system_id) ->
+        n
+    after
+      timeout -> flunk("no scheduler wakeup after tick #{previous}")
+    end
+  end
+
+  # Tick `n` either reached the system or was skipped because it was busy.
+  defp await_system_outcome(scheduler, id, n) do
+    receive do
+      {:tick, ^id, ^n, _event} ->
+        :delivered
+
+      {:tick_telemetry, ^scheduler, [:alchemy, :tick_scheduler, :tick, :skipped], %{count: 1},
+       %{system_id: ^id, tick_number: ^n, reason: :busy}} ->
+        :busy
+    after
+      5_000 -> flunk("tick #{n} neither reached #{inspect(id)} nor was skipped as :busy")
+    end
   end
 
   defp stop_supervised_scheduler(pid) do

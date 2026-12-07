@@ -15,6 +15,41 @@ defmodule AlchemyCore.TickScheduler do
   flight and no pending tick queue. An eligible tick it cannot take is
   withheld and reported as one skipped event tagged with a reason.
 
+  ## Delivery
+
+  Each eligible tick of an idle system is dispatched through
+  `AlchemyCore.EventBus.dispatch/2` (with `timeout: dispatch_timeout_ms`) in
+  a task under `AlchemyCore.TickScheduler.DispatchSupervisor`; handlers never
+  run in the scheduler. The event has `type: :system_tick`,
+  `schema_version: 1`, `source: {:tick_scheduler, :default}`,
+  `target: {:scheduled_system, id}` and payload `%{number, game_time_ms,
+  scheduled_at_ms}`. The system stays busy until the scheduler has consumed
+  the task's result and `:DOWN`. A timed-out dispatch, or a dispatch task
+  that died without a result, has its route stopped by a supervised task
+  before the system is idle again, so a stale tick is never handled behind a
+  newer one; a failed teardown is retried every interval.
+
+  ## Subscriptions
+
+  The scheduler process never calls the event bus subscription server.
+  `subscribe_system/2` reserves the id with the scheduler, installs the bus
+  subscription in the caller's process, then activates the system; a
+  reserved system gets no ticks, so no tick is dispatched before its
+  subscription exists. `unsubscribe_system/2` first stops the scheduler
+  dispatching to the system, then removes the bus subscription in the
+  caller. A system unsubscribed with work in flight is draining: its id is
+  refused (`{:error, {:draining, id}}`) until that dispatch or the cleanup
+  that stops its route finishes, and its tick reports no completion.
+  A reservation is identified by a token; if the id was unsubscribed (and
+  perhaps reserved again) before activation, the stale caller gets
+  `{:error, :stale_reservation}` and the bus is reconciled for the id's
+  current owner, or the caller removes its own subscription if there is none.
+  Reconciliation after a bus restart or a `:no_subscriber` dispatch runs in
+  one task at a time under the dispatch supervisor. It makes this scheduler's
+  runtime subscriptions match the membership it was given, and its result
+  only counts if membership has not changed since (a generation fence);
+  otherwise it runs again.
+
   ## Options
 
     * `:interval_ms` - positive integer; defaults to the `:interval_ms` of
@@ -33,15 +68,23 @@ defmodule AlchemyCore.TickScheduler do
       once per wakeup.
     * `[:alchemy, :tick_scheduler, :tick, :lag]` - `%{lag_ms: n}`, once per
       wakeup (`max(0, actual - intended deadline)`) and, with `system_id`,
-      once per system dispatch completion.
+      once per system dispatch completion (`max(0, completion -
+      scheduled_at_ms)`), after that system is idle again.
     * `[:alchemy, :tick_scheduler, :tick, :skipped]` - `%{count: n}`, once
-      per withheld eligible delivery (with `system_id` and `reason`) or once
-      for missed global deadline slots (without `system_id`).
+      per withheld eligible delivery (with `system_id` and `reason`:
+      `:busy`, `:cleanup_pending`, `:reconciling` or `:dispatch_unavailable`)
+      or once for missed global deadline slots (without `system_id`).
+    * `[:alchemy, :tick_scheduler, :system, :failed]` - `%{count: 1}`, with
+      `system_id` and `reason`, for a dispatch that failed, timed out or
+      reached no handler (`:no_subscriber`). The tick is not retried.
   """
 
   use GenServer, restart: :permanent
 
-  alias AlchemyCore.TickScheduler.Clock
+  require Logger
+
+  alias AlchemyCore.EventBus.Subscriptions
+  alias AlchemyCore.TickScheduler.{Clock, DispatchSupervisor, SystemSubscription}
 
   @default_clock {AlchemyCore.TickScheduler.Clock.System, nil}
   @default_dispatch_timeout_ms 5_000
@@ -50,19 +93,25 @@ defmodule AlchemyCore.TickScheduler do
   @duration_event [:alchemy, :tick_scheduler, :tick, :duration]
   @lag_event [:alchemy, :tick_scheduler, :tick, :lag]
   @skipped_event [:alchemy, :tick_scheduler, :tick, :skipped]
+  @failed_event [:alchemy, :tick_scheduler, :system, :failed]
 
   @typedoc """
-  A system's delivery phase. Only `:idle` may receive a tick; the others
-  withhold eligible ticks with the matching skip reason:
+  A system's delivery phase. Only `:idle` may receive a tick; `:installing`
+  (reserved, bus subscription not yet confirmed) is never eligible; the
+  others withhold eligible ticks with the matching skip reason:
 
-    * `{:dispatching, info}` - a dispatch task (including a timeout cleanup
+    * `{:dispatching, work}` - a dispatch task (including a timeout cleanup
       inside it) is in flight: `:busy`.
-    * `{:cleaning, info}` - a scheduler-started cleanup task is in flight:
+    * `{:cleaning, work}` - a scheduler-started cleanup task is in flight:
       `:cleanup_pending`.
-    * `{:retry, token}` - a cleanup retry timer is outstanding:
+    * `{:retry, work}` - a cleanup retry timer is outstanding:
       `:cleanup_pending`.
+
+  `work` holds the tick being delivered (`tick_number`, `scheduled_at_ms`),
+  the task `ref` and its `result` (`nil` until received), the retry `token`,
+  and the `failure` to report once cleanup completes.
   """
-  @type phase :: :idle | {:dispatching, map()} | {:cleaning, map()} | {:retry, reference()}
+  @type phase :: :installing | :idle | {:dispatching | :cleaning | :retry, map()}
 
   @type system_id :: term()
 
@@ -72,7 +121,9 @@ defmodule AlchemyCore.TickScheduler do
           divisor: pos_integer(),
           config: term(),
           origin: :runtime | :plugin,
-          phase: phase()
+          phase: phase(),
+          draining: boolean(),
+          reservation: reference() | nil
         }
 
   ## Public API
@@ -87,15 +138,74 @@ defmodule AlchemyCore.TickScheduler do
   Subscribes a runtime system. The spec holds a unique `:id`, a handler
   `:module` implementing `Alchemy.EventHandler`, a positive `:divisor`
   (default 1) and an optional `:config`.
+
+  The bus subscription is installed in the calling process between
+  reserving the id and activating the system. Returns
+  `{:error, {:draining, id}}` while an unsubscribed system with that id still
+  has work in flight.
   """
   @spec subscribe_system(map(), GenServer.server()) :: {:ok, system_id()} | {:error, term()}
-  def subscribe_system(spec, server \\ __MODULE__),
-    do: GenServer.call(server, {:subscribe_system, spec})
+  def subscribe_system(spec, server \\ __MODULE__) do
+    with {:ok, namespace, system, token} <- GenServer.call(server, {:reserve_system, spec}) do
+      complete_reservation(
+        server,
+        namespace,
+        system,
+        token,
+        install_from_caller(namespace, system)
+      )
+    end
+  end
 
-  @doc "Removes the runtime system `id`."
+  @doc false
+  # The caller's half of subscribe_system/2 after its bus install: activate
+  # (or cancel) the reservation identified by `token`. If the reservation went
+  # stale (the id was unsubscribed, and maybe reserved again, meanwhile), the
+  # scheduler either reconciles the id for its current owner, or reports it
+  # unowned and the caller removes the subscription it installed.
+  def complete_reservation(server, namespace, system, token, bus) do
+    request =
+      case bus do
+        {:error, _reason} -> {:cancel_system, system.id, token}
+        _installed -> {:activate_system, system.id, token, bus}
+      end
+
+    case {GenServer.call(server, request), bus} do
+      {:ok, {:error, _reason} = error} ->
+        error
+
+      {:ok, _installed} ->
+        {:ok, system.id}
+
+      {{:error, :stale_reservation, :unowned}, :ok} ->
+        SystemSubscription.remove(namespace, system.id)
+        {:error, :stale_reservation}
+
+      {{:error, :stale_reservation, _owned_or_not_installed}, _bus} ->
+        {:error, :stale_reservation}
+    end
+  end
+
+  @doc """
+  Removes the runtime system `id`: the scheduler stops dispatching to it,
+  then its bus subscription is removed in the calling process. A tick still
+  in flight for it reports no completion, and the id stays draining until
+  that work finishes.
+  """
   @spec unsubscribe_system(system_id(), GenServer.server()) :: :ok | {:error, :not_found}
-  def unsubscribe_system(id, server \\ __MODULE__),
-    do: GenServer.call(server, {:unsubscribe_system, id})
+  def unsubscribe_system(id, server \\ __MODULE__) do
+    with {:ok, namespace} <- GenServer.call(server, {:unsubscribe_system, id}) do
+      SystemSubscription.remove(namespace, id)
+    end
+  end
+
+  # :ok, :unavailable when the bus cannot be reached (the scheduler then
+  # reconciles), or {:error, reason} for a rejected subscription.
+  defp install_from_caller(namespace, system) do
+    SystemSubscription.install(namespace, system)
+  catch
+    :exit, _reason -> :unavailable
+  end
 
   ## GenServer
 
@@ -111,6 +221,8 @@ defmodule AlchemyCore.TickScheduler do
              Keyword.get(opts, :dispatch_timeout_ms, @default_dispatch_timeout_ms)
            ),
          {:ok, clock} <- validate_clock(Keyword.get(opts, :clock, @default_clock)) do
+      # Exit signals become terminate/2, which removes bus subscriptions.
+      Process.flag(:trap_exit, true)
       name = Keyword.get(opts, :name)
       start_ms = Clock.monotonic_ms(clock)
 
@@ -131,29 +243,87 @@ defmodule AlchemyCore.TickScheduler do
         timer_token: nil,
         # :ready, or :reconciling while runtime bus subscriptions are restored.
         bus: :ready,
-        systems: %{}
+        bus_pid: nil,
+        bus_monitor: nil,
+        # The one reconciliation slot: nil, {:timer, token} or
+        # {:task, ref, generation}.
+        bus_retry: nil,
+        # Another reconciliation was requested while a task was running.
+        reconcile_again: false,
+        # Bumped on every membership change; a reconcile result taken from an
+        # older generation is not trusted and reconciliation runs again.
+        generation: 0,
+        systems: %{},
+        # Task monitor refs (dispatch or cleanup) => system id.
+        refs: %{},
+        # Monitors of subscribe_system callers between reserve and activate.
+        reservations: %{}
       }
 
-      {:ok, arm(state)}
+      {:ok, state |> watch_bus() |> arm()}
     else
       {:error, reason} -> {:stop, reason}
     end
   end
 
   @impl true
-  def handle_call({:subscribe_system, spec}, _from, state) do
+  def handle_call({:reserve_system, spec}, {caller, _tag}, state) do
     with {:ok, system} <- validate_spec(spec),
          :ok <- ensure_new(state, system.id) do
-      {:reply, {:ok, system.id}, put_in(state.systems[system.id], system)}
+      mref = Process.monitor(caller)
+      token = make_ref()
+
+      state =
+        %{state | reservations: Map.put(state.reservations, mref, system.id)}
+        |> put_system(%{system | phase: :installing, reservation: token})
+        |> bump()
+
+      {:reply, {:ok, state.namespace, system, token}, state}
     else
       {:error, _} = error -> {:reply, error, state}
     end
   end
 
+  def handle_call({:activate_system, id, token, bus}, _from, state) do
+    case state.systems do
+      %{^id => %{phase: :installing, reservation: ^token} = system} ->
+        state =
+          state
+          |> drop_reservation(id)
+          |> put_system(%{system | phase: :idle, reservation: nil})
+          |> bump()
+
+        state = if bus == :unavailable, do: reconcile_bus(state), else: state
+        {:reply, :ok, state}
+
+      _ ->
+        stale_reservation(state, id)
+    end
+  end
+
+  def handle_call({:cancel_system, id, token}, _from, state) do
+    case state.systems do
+      %{^id => %{phase: :installing, reservation: ^token}} ->
+        {:reply, :ok, state |> drop_reservation(id) |> delete_system(id) |> bump()}
+
+      _ ->
+        stale_reservation(state, id)
+    end
+  end
+
   def handle_call({:unsubscribe_system, id}, _from, state) do
     case state.systems do
-      %{^id => %{origin: :runtime}} ->
-        {:reply, :ok, %{state | systems: Map.delete(state.systems, id)}}
+      %{^id => %{origin: :runtime, draining: false, phase: phase}}
+      when phase in [:idle, :installing] ->
+        state = state |> drop_reservation(id) |> delete_system(id) |> bump()
+        {:reply, {:ok, state.namespace}, state}
+
+      %{^id => %{origin: :runtime, draining: false} = system} ->
+        # Work is in flight: keep a tombstone until it (or the cleanup that
+        # stops its route) finishes, so a new subscription cannot queue a
+        # tick behind a stale one.
+        state = state |> put_system(%{system | draining: true}) |> bump()
+        {:reply, {:ok, state.namespace}, state}
 
       _ ->
         {:reply, {:error, :not_found}, state}
@@ -167,7 +337,72 @@ defmodule AlchemyCore.TickScheduler do
 
   def handle_info({:tick_deadline, _stale}, state), do: {:noreply, state}
 
+  # A task's result; its :DOWN follows.
+  def handle_info({ref, result}, state) when is_reference(ref) and is_map_key(state.refs, ref) do
+    id = Map.fetch!(state.refs, ref)
+    {kind, work} = state.systems[id].phase
+    {:noreply, put_phase(state, id, {kind, %{work | result: {:ok, result}}})}
+  end
+
+  def handle_info({ref, result}, %{bus_retry: {:task, ref, generation}} = state) do
+    Process.demonitor(ref, [:flush])
+    {:noreply, reconciled(%{state | bus_retry: nil}, result, generation)}
+  end
+
+  def handle_info({:DOWN, ref, :process, _pid, reason}, state)
+      when is_map_key(state.refs, ref) do
+    {id, refs} = Map.pop(state.refs, ref)
+    state = %{state | refs: refs}
+    {:noreply, task_down(state, id, state.systems[id].phase, reason)}
+  end
+
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, %{bus_retry: {:task, ref, _gen}} = state) do
+    # The reconcile task died without a result.
+    {:noreply, arm_bus_retry(%{state | bus_retry: nil})}
+  end
+
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, %{bus_monitor: ref} = state) do
+    state = %{state | bus_pid: nil, bus_monitor: nil}
+    {:noreply, reconcile_bus(state)}
+  end
+
+  def handle_info({:DOWN, mref, :process, _pid, _reason}, state)
+      when is_map_key(state.reservations, mref) do
+    # The subscribe_system caller died before activating its system.
+    {id, reservations} = Map.pop(state.reservations, mref)
+    {:noreply, %{state | reservations: reservations} |> delete_system(id) |> bump()}
+  end
+
+  def handle_info({:cleanup_retry, id, token}, state) do
+    case state.systems do
+      %{^id => %{phase: {:retry, %{token: ^token} = work}}} ->
+        {:noreply, start_cleanup(state, id, work)}
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
+  def handle_info({:bus_retry, token}, %{bus_retry: {:timer, token}} = state) do
+    {:noreply, start_reconcile(%{state | bus_retry: nil})}
+  end
+
+  def handle_info({:EXIT, _pid, reason}, state), do: {:stop, reason, state}
+
   def handle_info(_message, state), do: {:noreply, state}
+
+  # Best effort and non-blocking: the removal runs in its own process.
+  @impl true
+  def terminate(_reason, state) do
+    namespace = state.namespace
+    ids = for {id, %{origin: :runtime}} <- state.systems, do: id
+
+    if ids != [] do
+      spawn(fn -> Enum.each(ids, &SystemSubscription.remove(namespace, &1)) end)
+    end
+
+    :ok
+  end
 
   ## Cadence
 
@@ -211,11 +446,13 @@ defmodule AlchemyCore.TickScheduler do
     %{state | timer_token: token}
   end
 
+  defp retry_deadline(state), do: Clock.monotonic_ms(state.clock) + state.interval_ms
+
   ## Delivery
 
   defp deliver(state, tick) do
     Enum.reduce(state.systems, state, fn {id, system}, state ->
-      if rem(tick.number, system.divisor) == 0 do
+      if subscribed?(system) and rem(tick.number, system.divisor) == 0 do
         case skip_reason(state, system) do
           nil -> start_dispatch(state, system, tick)
           reason -> skip(state, id, tick.number, reason)
@@ -225,6 +462,11 @@ defmodule AlchemyCore.TickScheduler do
       end
     end)
   end
+
+  # Reserved and draining systems are not subscribed and get no outcome.
+  defp subscribed?(%{draining: true}), do: false
+  defp subscribed?(%{phase: :installing}), do: false
+  defp subscribed?(_system), do: true
 
   defp skip_reason(_state, %{phase: {:dispatching, _}}), do: :busy
   defp skip_reason(_state, %{phase: {:cleaning, _}}), do: :cleanup_pending
@@ -243,12 +485,218 @@ defmodule AlchemyCore.TickScheduler do
     state
   end
 
-  # Delivery to an idle eligible system. A started dispatch must move the
-  # system to {:dispatching, %{ref:, tick_number:, scheduled_at_ms:}} so later
-  # eligible ticks skip as :busy. No dispatch path exists yet, so the
-  # delivery is withheld as :dispatch_unavailable.
-  defp start_dispatch(state, system, tick),
-    do: skip(state, system.id, tick.number, :dispatch_unavailable)
+  defp start_dispatch(state, system, tick) do
+    id = system.id
+    attrs = SystemSubscription.event(id, tick)
+    timeout = state.dispatch_timeout_ms
+
+    case start_task(fn -> SystemSubscription.dispatch(id, attrs, timeout) end) do
+      {:ok, ref} ->
+        work = %{
+          ref: ref,
+          result: nil,
+          tick_number: tick.number,
+          scheduled_at_ms: tick.scheduled_at_ms
+        }
+
+        state
+        |> put_phase(id, {:dispatching, work})
+        |> track(ref, id)
+
+      :error ->
+        skip(state, id, tick.number, :dispatch_unavailable)
+    end
+  end
+
+  defp start_cleanup(state, id, work) do
+    case start_task(fn -> SystemSubscription.teardown(id) end) do
+      {:ok, ref} ->
+        state
+        |> put_phase(id, {:cleaning, %{work | ref: ref, result: nil}})
+        |> track(ref, id)
+
+      :error ->
+        schedule_cleanup_retry(state, id, work)
+    end
+  end
+
+  # The dispatch supervisor may be absent while it restarts.
+  defp start_task(fun) do
+    %Task{ref: ref} = Task.Supervisor.async_nolink(DispatchSupervisor, fun)
+    {:ok, ref}
+  catch
+    :exit, _reason -> :error
+  end
+
+  defp schedule_cleanup_retry(state, id, work) do
+    token = make_ref()
+    Clock.send_at(state.clock, self(), {:cleanup_retry, id, token}, retry_deadline(state))
+    put_phase(state, id, {:retry, Map.merge(work, %{ref: nil, result: nil, token: token})})
+  end
+
+  # Both the task's result (if any) and its :DOWN are consumed here.
+  defp task_down(state, id, {:dispatching, work}, reason) do
+    case work.result do
+      {:ok, :ok} ->
+        complete(state, id, work, nil)
+
+      {:ok, {:error, failure}} ->
+        complete(state, id, work, failure)
+
+      {:ok, {:error, failure, {:teardown_failed, _why}}} ->
+        schedule_cleanup_retry(state, id, Map.put(work, :failure, failure))
+
+      _no_result ->
+        start_cleanup(state, id, Map.put(work, :failure, {:dispatch_down, reason}))
+    end
+  end
+
+  defp task_down(state, id, {:cleaning, work}, _reason) do
+    case work.result do
+      {:ok, :ok} -> complete(state, id, work, work.failure)
+      _failed -> schedule_cleanup_retry(state, id, work)
+    end
+  end
+
+  defp complete(state, id, work, failure) do
+    if state.systems[id].draining,
+      # A drained tombstone is dropped silently: its tick reports nothing.
+      do: delete_system(state, id),
+      else: finish(state, id, work, failure)
+  end
+
+  # The system is idle again before its completion lag is emitted.
+  defp finish(state, id, work, failure) do
+    meta = %{shard: @shard, tick_number: work.tick_number, system_id: id}
+    state = put_phase(state, id, :idle)
+
+    state =
+      if failure do
+        Logger.warning(
+          "tick scheduler: system #{inspect(id)} failed tick #{work.tick_number}: " <>
+            inspect(failure)
+        )
+
+        :telemetry.execute(@failed_event, %{count: 1}, Map.put(meta, :reason, failure))
+        recover(state, state.systems[id], failure)
+      else
+        state
+      end
+
+    lag = max(0, Clock.monotonic_ms(state.clock) - work.scheduled_at_ms)
+    :telemetry.execute(@lag_event, %{lag_ms: lag}, meta)
+    state
+  end
+
+  # A runtime system whose dispatch found no handler gets its subscription
+  # back; plugin subscriptions are restored by the bus itself.
+  defp recover(state, %{origin: :runtime}, :no_subscriber), do: reconcile_bus(state)
+  defp recover(state, _system, _failure), do: state
+
+  defp bump(state), do: %{state | generation: state.generation + 1}
+
+  # activate/cancel presented a token that no longer matches the id's
+  # reservation. If the id has a live owner, the caller's install may have
+  # overwritten the owner's subscription, so reconcile it; otherwise the
+  # caller removes what it installed.
+  defp stale_reservation(state, id) do
+    case state.systems do
+      %{^id => %{draining: false}} ->
+        {:reply, {:error, :stale_reservation, :owned}, reconcile_bus(state)}
+
+      _ ->
+        {:reply, {:error, :stale_reservation, :unowned}, state}
+    end
+  end
+
+  defp put_system(state, system), do: put_in(state.systems[system.id], system)
+
+  defp put_phase(state, id, phase), do: put_in(state.systems[id].phase, phase)
+
+  defp delete_system(state, id), do: %{state | systems: Map.delete(state.systems, id)}
+
+  defp drop_reservation(state, id) do
+    case Enum.find(state.reservations, fn {_mref, rid} -> rid == id end) do
+      {mref, _id} ->
+        Process.demonitor(mref, [:flush])
+        %{state | reservations: Map.delete(state.reservations, mref)}
+
+      nil ->
+        state
+    end
+  end
+
+  defp track(state, ref, id), do: %{state | refs: Map.put(state.refs, ref, id)}
+
+  ## Bus subscriptions
+
+  defp watch_bus(state) do
+    case Process.whereis(Subscriptions) do
+      nil -> arm_bus_retry(%{state | bus: :reconciling})
+      pid -> monitor_bus(state, pid)
+    end
+  end
+
+  defp monitor_bus(%{bus_pid: pid} = state, pid), do: state
+
+  defp monitor_bus(state, pid) do
+    if state.bus_monitor, do: Process.demonitor(state.bus_monitor, [:flush])
+    %{state | bus_pid: pid, bus_monitor: Process.monitor(pid)}
+  end
+
+  # Requests a reconciliation of this scheduler's runtime subscriptions.
+  # Runtime systems skip as :reconciling until it succeeds. A pending retry
+  # timer already holds the slot; a running task is asked to run again.
+  defp reconcile_bus(state) do
+    state = %{state | bus: :reconciling}
+
+    case state.bus_retry do
+      nil -> start_reconcile(state)
+      {:timer, _token} -> state
+      {:task, _ref, _generation} -> %{state | reconcile_again: true}
+    end
+  end
+
+  defp start_reconcile(state) do
+    namespace = state.namespace
+
+    systems =
+      for {_id, %{origin: :runtime, draining: false} = system} <- state.systems, do: system
+
+    case start_task(fn -> SystemSubscription.reconcile(namespace, systems) end) do
+      {:ok, ref} ->
+        %{
+          state
+          | bus: :reconciling,
+            bus_retry: {:task, ref, state.generation},
+            reconcile_again: false
+        }
+
+      :error ->
+        arm_bus_retry(%{state | bus: :reconciling})
+    end
+  end
+
+  # A result is only trusted if membership has not changed since the task
+  # took its snapshot; otherwise it may have installed a superseded spec (or
+  # removed a newer one), so reconcile again from the current membership.
+  defp reconciled(state, {:ok, pid}, generation) do
+    state = monitor_bus(state, pid)
+
+    if state.reconcile_again or generation != state.generation,
+      do: start_reconcile(state),
+      else: %{state | bus: :ready}
+  end
+
+  defp reconciled(state, _error, _generation), do: arm_bus_retry(state)
+
+  defp arm_bus_retry(%{bus_retry: nil} = state) do
+    token = make_ref()
+    Clock.send_at(state.clock, self(), {:bus_retry, token}, retry_deadline(state))
+    %{state | bus_retry: {:timer, token}}
+  end
+
+  defp arm_bus_retry(state), do: state
 
   ## Validation
 
@@ -282,7 +730,9 @@ defmodule AlchemyCore.TickScheduler do
            divisor: divisor,
            config: Map.get(spec, :config),
            origin: :runtime,
-           phase: :idle
+           phase: :idle,
+           draining: false,
+           reservation: nil
          }}
     end
   end
@@ -295,6 +745,10 @@ defmodule AlchemyCore.TickScheduler do
   defp handler?(_module), do: false
 
   defp ensure_new(state, id) do
-    if Map.has_key?(state.systems, id), do: {:error, {:already_subscribed, id}}, else: :ok
+    case state.systems do
+      %{^id => %{draining: true}} -> {:error, {:draining, id}}
+      %{^id => _system} -> {:error, {:already_subscribed, id}}
+      _ -> :ok
+    end
   end
 end
