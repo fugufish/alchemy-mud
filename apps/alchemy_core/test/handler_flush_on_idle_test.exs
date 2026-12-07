@@ -11,7 +11,7 @@ defmodule AlchemyCore.HookTest.Flusher do
   @impl true
   def encode(_, _), do: :pass
 
-  # No @impl: the callback is optional and may not exist in the behaviour yet.
+  @impl true
   def flush(_s), do: [{:tag, :flushed}]
 end
 
