@@ -1,5 +1,5 @@
 # QA Plan: Protocol plugin: GMCP
-**Status:** Draft
+**Status:** Approved
 **Task:** T7 Protocol plugin: GMCP (#7)
 **PRD:** GitHub issue #7@b38bb36
 
