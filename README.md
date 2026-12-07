@@ -594,6 +594,22 @@ The `repo:` option defaults to `Alchemy.Repo`. An inbound message supplies a
 nonempty `route_key`; an outbound message supplies a `session_id` and
 `session_incarnation`, from which the queue derives its route. Both supply an
 allowlisted `message_type`, JSON-compatible payload, and `schema_version: 1`.
+Apply the core database migrations before enqueueing; the application does not
+migrate at startup. For example, an inbound command can be queued with:
+
+```elixir
+AlchemyCore.Notifier.enqueue(%{
+  direction: :inbound,
+  route_key: "player:42",
+  message_type: :command,
+  payload: %{name: "look"},
+  schema_version: 1
+})
+```
+
+Inbound route keys cannot use the reserved `session:` prefix. The currently
+supported pairs are inbound `:command` and outbound `:presentation`. Payloads
+must be JSON-compatible maps.
 The default receiver dispatches inbound commands to `EventBus` and hands
 outbound presentation to `Connection.push/2`. A custom receiver uses
 `deliver(%AlchemyCore.Notifier.Delivery{}, arg)` and returns `:ok` only after

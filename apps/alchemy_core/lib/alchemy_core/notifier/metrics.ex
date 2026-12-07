@@ -1,5 +1,19 @@
 defmodule AlchemyCore.Notifier.Metrics do
-  @moduledoc "Read-only snapshot of the selected notifier queue."
+  @moduledoc """
+  Read-only snapshot of the selected notifier queue.
+
+  `collect(repo)` queries the whole queue in `repo` and returns
+  `{:ok, snapshot}` or `{:error, :database_unavailable}`. The snapshot contains
+  `queue_depth` (pending and leased rows, including delayed pending rows),
+  `oldest_message_age_ms` (age of the oldest such row, or zero when empty),
+  `attempt_count` and `failure_count` (persisted sums across retained rows),
+  and `dead_letter_count` (rows currently dead-lettered). PostgreSQL time is
+  used for age. A successful collection emits
+  `[:alchemy, :notifier, :metrics]` with the snapshot as measurements and empty
+  metadata; a failed query emits no snapshot event. Terminal rows remain
+  included in attempt/failure sums, while acked, expired and dead-letter rows
+  are excluded from depth and age.
+  """
 
   @event [:alchemy, :notifier, :metrics]
 
