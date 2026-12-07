@@ -1,5 +1,5 @@
 # QA Plan: Entity store and component behaviour
-**Status:** Draft
+**Status:** Approved
 **Task:** T42 Entity store and component behaviour (#42)
 **PRD:** GitHub issue #42@e83c82d
 
