@@ -630,7 +630,13 @@ defmodule AlchemyCore.NotifierOutboundReceiverTest do
     end
 
     assert {:push, 2} in Alchemy.Outbound.behaviour_info(:callbacks)
-    assert Alchemy.Outbound in AlchemyCore.Connection.module_info(:attributes)[:behaviour]
+
+    behaviours =
+      AlchemyCore.Connection.module_info(:attributes)
+      |> Keyword.get_values(:behaviour)
+      |> List.flatten()
+
+    assert Alchemy.Outbound in behaviours
   end
 
   test "S10 delivery no longer names Connection.push or AlchemyCore.Connection" do

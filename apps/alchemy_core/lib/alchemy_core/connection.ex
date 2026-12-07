@@ -14,9 +14,9 @@ defmodule AlchemyCore.Connection do
   `{:shutdown, _}`, so none of them reach the crash log.
   """
 
-  @behaviour Alchemy.Outbound
-
   use GenServer, restart: :temporary
+
+  @behaviour Alchemy.Outbound
 
   require Logger
 
