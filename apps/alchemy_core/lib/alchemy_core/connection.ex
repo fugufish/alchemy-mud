@@ -16,6 +16,8 @@ defmodule AlchemyCore.Connection do
 
   use GenServer, restart: :temporary
 
+  @behaviour Alchemy.Outbound
+
   require Logger
 
   alias AlchemyCore.Connection.{Negotiation, OutputQueue}
@@ -55,6 +57,7 @@ defmodule AlchemyCore.Connection do
   (the connection then stops), or `{:error, :closed}` when the connection is
   gone.
   """
+  @impl Alchemy.Outbound
   @spec push(GenServer.server(), term()) :: :ok | {:error, :slow_client | :closed}
   def push(conn, message) do
     GenServer.call(conn, {:push, message})
