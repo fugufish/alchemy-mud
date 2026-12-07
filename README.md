@@ -554,11 +554,14 @@ spec containing a unique `:id`, `:module`, positive `:divisor` (default `1`),
 and optional `:config`; the same divisor is called `:every` in a manifest.
 `unsubscribe_system/2` removes a runtime system. Both accept the registered
 scheduler or an isolated instance. Only runtime systems can be unsubscribed;
-plugin systems follow manifest activation. Until in-flight work for an
-unsubscribed id finishes, subscribing that id again returns
-`{:error, {:draining, id}}` and the drained tick reports no completion. A
-subscribe that loses a reservation race returns
-`{:error, :stale_reservation}` and leaves the current owner intact.
+plugin systems follow manifest activation. Until an unsubscribed id's
+in-flight dispatch and any route cleanup finish, subscribing that id again
+returns `{:error, {:draining, id}}`. While draining, the system gets no ticks
+and emits no skipped events, completion lag, or `:system, :failed` telemetry.
+A subscribe that loses a reservation race returns `{:error, :stale_reservation}`.
+If another system owns the id, the bus is reconciled to that owner's
+subscription; if no system owns it, the caller removes the subscription it
+just installed.
 
 ### Skip and crash policy
 
@@ -571,6 +574,8 @@ Skipped telemetry reports one of:
   outstanding;
 - `:reconciling` - the scheduler is restoring its runtime bus subscriptions;
 - `:dispatch_unavailable` - the dispatch supervisor cannot start a task.
+
+Draining systems receive no ticks and emit none of these skipped events.
 
 A non-eligible divisor tick has no outcome. Scheduler-generated pending
 messages stay bounded by `3 + 2 * active_system_count`: one cadence timer, at
@@ -602,7 +607,8 @@ wakeup lag is `max(0, actual - intended)`, completion lag is `max(0,
 completion - scheduled_at_ms)`. Skipped fires once per withheld eligible
 delivery (`count` is 1) or once without `system_id` for missed global slots
 (`count` is the number of slots). Failed covers a dispatch error, timeout, or
-`:no_subscriber`.
+`:no_subscriber`. A system draining after unsubscribe emits no completion lag
+or `:system, :failed` telemetry for its in-flight work.
 
 The per-system lag event is emitted by the scheduler after it consumes the
 task result and its `:DOWN`, finishes any route cleanup, and clears busy, so
