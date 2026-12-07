@@ -26,6 +26,7 @@ defmodule AlchemyGmcp.CoexistenceTest do
     refute_received {:sibling, :decoded, {:subnegotiation, 201, _}}
 
     send_bytes(wire, do201())
+    assert_receive {:alchemy_gmcp, :negotiated, {:do, 201}, {:yes, :empty}}, 1_000
     assert local(wire, 201) == :yes
     refute_received {:alchemy_telnet, :negotiated, {_, 201}, _}
     refute_received {:sibling, :negotiated, {_, 201}}
