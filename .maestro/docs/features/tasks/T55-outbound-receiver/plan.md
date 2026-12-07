@@ -5,51 +5,62 @@
 
 ## Global constraints
 
-Sources: issue #55 acceptance criteria AC1–AC6 as mapped in the approved `qa-plan.md` @ `63cf6b5` (S1–S10). GitHub's API was rate-limited from this worktree when the plan was written, so the AC text was taken from the QA plan's Source column and the controller's brief, not re-read from the issue.
+Sources: issue #55 AC1–AC6 as the approved `qa-plan.md` @ `63cf6b5` (S1–S10) maps them, plus plan review `20261207T200104-reviewer-e4009a`. The GitHub API was rate-limited from this worktree, so the plan takes the AC text from the QA plan's Source column and the controller's brief, not from the issue.
 
-Scope: `AlchemyCore.Notifier.Delivery` must stop calling `AlchemyCore.Connection.push/2` directly for outbound `:presentation` rows. Instead it dispatches through a core behaviour, `Alchemy.Outbound`. That way a pid bound in `SessionRoutes` that is not a `Connection` can receive the frame through a configured implementation. One PR, `alchemy_core` only. No Phoenix, no `alchemy_web`/`alchemy_runtime` dependency, and no change to `mix.exs` deps.
+Scope: outbound `:presentation` delivery stops calling `AlchemyCore.Connection.push/2` directly. It dispatches through a core behaviour, `Alchemy.Outbound`, using the implementing module recorded **per binding** in `SessionRoutes`. Telnet `Connection` pids and future non-Connection receivers (for example #25 Phoenix channel pids) can then be bound on the same node at the same time, and each one receives frames through its own module. This is one PR and touches `alchemy_core` only. It adds no Phoenix, no `alchemy_web`/`alchemy_runtime` dependency, and no `mix.exs` or `config/*.exs` change.
 
 **Verified on this worktree (base e83c82d):**
-- `Delivery.deliver/2` (`apps/alchemy_core/lib/alchemy_core/notifier/delivery.ex`) handles outbound `:presentation` like this: it builds `{:text, text}` from `payload["text"]` and calls `SessionRoutes.lookup/2`. On `{:ok, pid}` it calls `AlchemyCore.Connection.push(pid, frame)` and maps the result: `:ok → :ok`, `{:error, :closed} → {:error, :closed_session}`, other `{:error, r}` passes through. A lookup that returns `:error` gives `{:error, :closed_session}`.
-- `AlchemyCore.Connection.push/2` is `GenServer.call(conn, {:push, message})`. It catches `:exit` and returns `{:error, :closed}`. Its spec is `:ok | {:error, :slow_client | :closed}`.
-- `SessionRoutes.bind/3` already accepts any pid. It monitors the pid and knows nothing about `Connection`. This task leaves its API, state and moduledoc semantics unchanged. Only one moduledoc sentence changes: it names `Connection.push/2` as the push step, and that becomes "the outbound push".
-- `notifier_outbound_frame_test.exs` and `notifier_session_routes_test.exs` bind fake GenServers (`Connection`, `ClosedConnection`, `DyingConnection`) that implement only `handle_call({:push, frame}, …)`. They rely on the message protocol `GenServer.call(pid, {:push, frame})` and on exits being mapped to `:closed`. Both files are `async: false`.
-- `Worker` decides charging from the return value alone: an outbound `{:error, :closed_session}` is postponed and not charged, and any other error is charged. This task does not touch `Worker`.
-- Core behaviours already use the public `Alchemy.*` namespace in `apps/alchemy_core/lib/alchemy/` (`Alchemy.Session`, `Alchemy.EventHandler`, `Alchemy.Protocol.Handler`). No existing core module covers outbound push, so the default name `Alchemy.Outbound` stands.
-- `AlchemyCore.TestTransport.connect/1` + `conn_pid/1` (`test/support/test_transport.ex`) start a real `AlchemyCore.Connection` over a test transport, which is what S1 needs.
+- `Delivery.deliver/2` (`lib/alchemy_core/notifier/delivery.ex`) handles outbound `:presentation` rows today as follows: build `{:text, text}` from `payload["text"]`, call `SessionRoutes.lookup/2`, and on `{:ok, pid}` call `AlchemyCore.Connection.push(pid, frame)`. It maps `:ok → :ok`, `{:error, :closed} → {:error, :closed_session}`, and passes any other `{:error, r}` through. A lookup result of `:error` becomes `{:error, :closed_session}`. `Delivery` is the only caller of `SessionRoutes.bind`/`lookup` in `lib/`.
+- `Connection.push/2` is `GenServer.call(conn, {:push, message})`. It catches every `:exit` and returns `{:error, :closed}`.
+- `SessionRoutes` state is `%{bindings: %{key => pid}, identities: %{pid => {:current | :superseded, key}}, monitors: %{pid => ref}}`. `bind/3` accepts any pid, and `lookup/2` returns `{:ok, pid} | :error`.
+- `Worker` builds the `%Delivery{}` and runs `{Delivery, nil}` (the default receiver) in a spawned process (`worker.ex` line 81, `:erlang.spawn_opt`). It acks on `:ok`. For an outbound row it postpones `{:error, :closed_session}` without charging (`postponements + 1`, `attempts` unchanged), and it charges every other error. Charging is decided by the return value alone. This task does not touch `Worker`.
+- The regression files `notifier_outbound_frame_test.exs`, `notifier_session_routes_test.exs` and `notifier_expiry_test.exs` bind fake GenServers with `bind/3` and rely on the `{:push, frame}` call protocol and on exit → `:closed` (`DyingConnection`).
+- `AlchemyCore.NotifierCase` provides `start_notifier/1` (an isolated instance on `AlchemyCore.TestNotifierRepo`) and row cleanup. `notifier_dead_letter_test.exs` and `notifier_expiry_test.exs` read `state, attempts, postponements` from `notifier_messages` after delivery.
+- `AlchemyCore.TestTransport.connect/1`, `conn_pid/1` and `recv/2` start a real `Connection` over an in-memory transport and read what it wrote.
+- Core behaviours live in `lib/alchemy/` under `Alchemy.*` (`Alchemy.Session`, `Alchemy.EventHandler`). No existing module covers outbound push, so the name `Alchemy.Outbound` stands.
 
-**Decision: how Delivery reaches the implementation for a bound pid.** Use a behaviour module resolved from application config, with `AlchemyCore.Connection` as the default implementation:
+### Decision: per-binding dispatch through `SessionRoutes.bind/4`
 
-- `Alchemy.Outbound` (new, `apps/alchemy_core/lib/alchemy/outbound.ex`) defines `@callback push(pid(), {:text, String.t()}) :: :ok | {:error, :closed} | {:error, term()}` and `impl/0`, which returns `Application.get_env(:alchemy_core, Alchemy.Outbound, AlchemyCore.Connection)`. The value is read on every call, not at compile time, so tests can `Application.put_env/3` a double and restore it in `on_exit`. The callback contract says an implementation must return `{:error, :closed}` (never exit) when the target process is gone.
-- `AlchemyCore.Connection` declares `@behaviour Alchemy.Outbound` and marks `push/2` `@impl Alchemy.Outbound`. Its body and spec stay the same.
-- `Delivery`'s outbound clause calls `Alchemy.Outbound.impl().push(pid, frame)` and keeps the existing result mapping. The string `Connection.push` no longer appears in `delivery.ex` (S10), and `Delivery` no longer names `AlchemyCore.Connection` at all.
-- No config entry is added to `config/*.exs`. The default lives in `Alchemy.Outbound.impl/0`.
+- **`Alchemy.Outbound`** (new, `lib/alchemy/outbound.ex`) defines `@callback push(pid(), {:text, String.t()}) :: :ok | {:error, :closed} | {:error, term()}`. Implementations deliver the frame to that pid. They return `{:error, :closed}` when the pid is gone and should not exit. It has no `impl/0` and no app-env lookup.
+- **`AlchemyCore.Connection`** declares `@behaviour Alchemy.Outbound` and marks its existing `push/2` with `@impl Alchemy.Outbound`. The body and spec stay the same.
+- **`SessionRoutes.bind/4`** `(session_id, incarnation, pid, module)` is new. It records `module` for the pid in a new `modules: %{pid => module}` map that sits beside `identities` and `monitors` and is cleared on the pid's `:DOWN`. `bind/3` stays and delegates to `bind/4` with `AlchemyCore.Connection`, so its documented behaviour and return values do not change. Like its incarnation, a pid's module is fixed for its whole life. The holder may repeat a bind with the same module. Rebinding with a different module returns `{:error, :module_mismatch}` and changes nothing. All the existing superseded, already_bound and idempotency rules apply unchanged before the module check. `bind/4` guards `is_atom(module)`. It does not call `Code.ensure_loaded?`, which keeps the GenServer free of side effects.
+- **`SessionRoutes.lookup_receiver/2`** is new and returns `{:ok, {pid, module}} | :error`. `lookup/2` keeps its documented `{:ok, pid} | :error` shape.
+- **`Delivery`'s** outbound clause calls `lookup_receiver/2` and then `module.push(pid, frame)` with the mapping below. The string `Connection.push` no longer appears in `delivery.ex` (S10), and `Delivery` no longer names `AlchemyCore.Connection`.
 
-Why: it is the smallest change. `SessionRoutes.bind/3` and its stored state stay untouched. The default path still sends `GenServer.call(pid, {:push, frame})`, so the existing fake connections and the exit → `:closed` mapping keep working with unmodified tests (S9). S2 gets a configurable seam. The only new dependency is from `Delivery` and `Connection` onto a module inside `alchemy_core`.
+**Result mapping in Delivery (invariant).**
+
+| Outcome of lookup / `module.push(pid, frame)` | Delivery returns | Worker |
+|---|---|---|
+| `:ok` | `:ok` | ack |
+| lookup `:error` (no binding, or the binding was cleared on `:DOWN`) | `{:error, :closed_session}` | postpone, uncharged |
+| `{:error, :closed}` or `{:error, :closed_session}` | `{:error, :closed_session}` | postpone, uncharged |
+| the callback exits (`catch :exit, reason`) **and** `Process.alive?(pid)` is false afterwards (`:noproc`, `:normal`/`:killed` from a call into a pid that died during the push) | `{:error, :closed_session}` | postpone, uncharged |
+| the callback exits while the pid is still alive (for example a call timeout) | `{:error, {:receiver_exit, reason}}` | charged |
+| any other `{:error, reason}` | `{:error, reason}` unchanged | charged |
+| the callback raises, or returns a non-conforming value | not caught; the existing Worker path | charged |
+
+Reason: `bind/4` lets third-party modules in, and they may not catch exits the way `Connection.push/2` does. A receiver that died is a closed session whichever module was bound to it. A live receiver that exits is a real failure and must be charged.
+
+**Process-message contract considered.** One shared message (for example `send(pid, {:alchemy_outbound, frame})`) would not need a module. It is not strictly better. It cannot give back a synchronous `:ok`/`{:error, :slow_client}`, which the existing ack and charging semantics depend on. A shared call message would also re-encode `Connection`'s private `{:push, _}` protocol as the public API, which is exactly what this task removes. Per-binding modules keep the `push/2` result contract and never route a non-Connection pid through `Connection.push/2`.
 
 Rejected:
-- *Carry the implementing module in the binding* (`bind/4`, or storing `{pid, module}`). This changes `SessionRoutes`' state shape and lookup return (`{:ok, pid}`). It also forces every caller and both regression files to change, which breaks S9 and goes against "bind/3 stays as documented".
-- *Message protocol only* (`Delivery` does `GenServer.call(pid, {:push, frame})` itself). There would be no behaviour to configure, so S2's "configure the double" has nothing to configure. `Delivery` would also take over `Connection`'s exit handling.
-- *Pass the module through the receiver arg* (`receiver: {Delivery, outbound_module}`). Every existing `deliver(_, nil)` clause and the root notifier child spec would change, and the regression tests call `Delivery.deliver(delivery, nil)` directly.
-- *Compile-time `Application.compile_env`*. Tests could not swap the double at runtime.
+- *An app-wide implementation from `Application.get_env` (the previous draft).* Only one module can serve the whole node, so Telnet `Connection` pids and #25 channel pids could not be bound at the same time.
+- *Changing `lookup/2` to return `{pid, module}`, or changing the shape of `bindings`.* That breaks the documented `lookup/2` contract and the existing callers and tests (S9). The new `lookup_receiver/2` plus a separate `modules` map avoids it.
+- *The receiver arg* (`receiver: {Delivery, module}`). This is still one module per notifier instance, so it has the same single-population flaw.
+- *A shared process-message contract.* See above.
 
-**Invariants.**
-- Dead pid: `{:error, :closed}` → `{:error, :closed_session}`. Missing binding (`:error` lookup) → `{:error, :closed_session}`. Both are non-chargeable because `Worker` postpones them.
-- Any other `{:error, reason}` from the implementation passes through unchanged and is charged. `{:error, :closed_session}` returned by an implementation passes through as itself.
-- Inbound `:command` rows never touch `Alchemy.Outbound` (S6).
-- Unsupported payloads still return `{:error, :unsupported_presentation}` before any lookup.
-- Update the `Delivery` moduledoc to say outbound push goes through `Alchemy.Outbound` (default `AlchemyCore.Connection`). Keep the incarnation, replacement and charging paragraphs. Neither `Alchemy.Outbound` nor `Connection` may contain the substring `Phoenix` (S8).
+**Other invariants.** Inbound `:command` rows never consult `SessionRoutes` or any `Alchemy.Outbound` module (S6). Unsupported payloads still return `{:error, :unsupported_presentation}` before any lookup. `Alchemy.Outbound` and `connection.ex` contain no `Phoenix`, `AlchemyWeb` or `AlchemyRuntime` substring (S8). Moduledoc updates: `Delivery` describes per-binding dispatch and the mapping table. `SessionRoutes` documents `bind/4`, `lookup_receiver/2`, the fixed module per pid, `:module_mismatch`, and the `bind/3` default. Its existing paragraphs stay, with "lookup followed by `Connection.push/2`" changed to "lookup followed by the bound module's `push/2`".
 
-**Test discipline.** The new test file `apps/alchemy_core/test/notifier_outbound_receiver_test.exs` is `async: false` because it mutates the `:alchemy_core` app env and installs call tracing. Restore the env in `on_exit`: `Application.delete_env/2` when it was unset before. `notifier_outbound_frame_test.exs`, `notifier_session_routes_test.exs` and `dependency_graph_test.exs` are not edited. Any edit to them counts as a regression (S7, S9). Bind with unique session ids and unbind in `on_exit`, following the pattern of the existing files.
+**Test discipline.** `apps/alchemy_core/test/notifier_outbound_receiver_test.exs` uses `AlchemyCore.NotifierCase, async: false`, because it starts isolated notifier instances and installs global call tracing. These files are not edited, and any edit to them counts as a regression (S7, S9): `notifier_outbound_frame_test.exs`, `notifier_session_routes_test.exs`, `notifier_expiry_test.exs`, `notifier_dead_letter_test.exs` and `dependency_graph_test.exs`. Use unique session ids, and unbind or stop processes in `on_exit`.
 
-**Seed data / accounts.** None. No scenario is user-facing, so this task needs no seed data, test accounts, flags or stub services. Everything runs inside `mix test` on the worktree's test database. Source `.env.worktree` for `DB_PORT` and never hard-code a port.
+**Seed data / accounts.** None are needed. No scenario is user-facing, so there are no test accounts, flags or stub services. Everything runs in `mix test` against the worktree's test database. Read `DB_PORT` from `.env.worktree` and never hard-code a port.
 
-**Verification.** From the worktree root: `mix test apps/alchemy_core/test/notifier_outbound_receiver_test.exs apps/alchemy_core/test/notifier_outbound_frame_test.exs apps/alchemy_core/test/notifier_session_routes_test.exs apps/alchemy_core/test/dependency_graph_test.exs`, then `mix test`, `mix compile --warnings-as-errors`, and `mix format --check-formatted`. Take a Maestro lease before the full suite. The controller's later `qa` dispatch owns the mandated pre-PR full run. This plan changes no code or tests.
+**Verification.** From the worktree root, run `mix test` on these files: `apps/alchemy_core/test/notifier_outbound_receiver_test.exs`, `notifier_outbound_frame_test.exs`, `notifier_session_routes_test.exs`, `notifier_expiry_test.exs`, `notifier_dead_letter_test.exs` and `dependency_graph_test.exs`. Then run `mix test`, `mix compile --warnings-as-errors` and `mix format --check-formatted`. Take a Maestro lease before running the full suite. The pre-PR full run belongs to the controller's later `qa` dispatch. This plan changes no code or tests.
 
 ## Waves
 
-- Wave 1: Task 1. Tests for S1–S10 are written first. S2, S5, S8 and S10 must fail on the base. S1, S3, S4 and S6 are characterization guards that may already pass. S7 and S9 are existing files that run unmodified.
-- Wave 2: Task 2. Add the behaviour, adopt it in `Connection`, and route `Delivery` through it.
+- Wave 1: Task 1 alone. It writes failing tests for every automated scenario S1–S10, plus the mixed-population and death-during-push cases. S7 and S9 are existing files that run unmodified.
+- Wave 2: Task 2. It adds `Alchemy.Outbound`, `bind/4` with `lookup_receiver/2`, and per-binding dispatch in `Delivery`.
 
 ### Task 1. Write failing tests for outbound receiver scenarios S1–S10
 **Role:** qa
@@ -59,33 +70,50 @@ Rejected:
 **Files:** apps/alchemy_core/test/notifier_outbound_receiver_test.exs
 **Covers:** S1, S2, S3, S4, S5, S6, S7, S8, S9, S10
 
-Create `AlchemyCore.NotifierOutboundReceiverTest` (`use ExUnit.Case, async: false`). Build `%Delivery{}` values directly and call `Delivery.deliver(delivery, nil)`, in the same shape as `notifier_outbound_frame_test.exs`.
+Create `AlchemyCore.NotifierOutboundReceiverTest` (`use AlchemyCore.NotifierCase, async: false`). Queue-level cases enqueue an outbound `:presentation` row with `AlchemyCore.Notifier.enqueue(%{direction: :outbound, session_id:, session_incarnation:, message_type: :presentation, payload: %{text: ...}, schema_version: 1}, repo: AlchemyCore.TestNotifierRepo)`. They then `start_notifier/1` with the default receiver (no `:receiver` option, so `{Delivery, nil}` runs), and poll `SELECT state, attempts, postponements FROM notifier_messages WHERE id = $1` until the expected row appears, the way `notifier_expiry_test.exs` does. Use a short `poll_interval_ms` and `retry_base_ms`. Keep the TTL long enough that the row does not expire during the assertion.
 
-- **Call-trace helper.** For S1, S2 and S6, trace the calling process with `:erlang.trace(self(), true, [:call])` and `:erlang.trace_pattern({AlchemyCore.Connection, :push, 2}, true, [:local])`. Also trace the double's `push/2` the same way. Turn both off in `on_exit`. `Delivery` runs in the test process, so a `Connection.push/2` call shows up as a `{:trace, _, :call, {AlchemyCore.Connection, :push, _}}` message. S1 is the positive control, and S2/S6 assert that message never arrives.
-- **S1.** `client = AlchemyCore.TestTransport.connect(opts)`, then `conn = TestTransport.conn_pid(client)`. Bind `conn`, deliver `%{"text" => "hello"}`, and assert `:ok`, the `Connection.push` trace with `{:text, "hello"}`, and the frame observed at the transport (use the TestTransport's existing received-data helper). The ack is the `:ok` return: `Worker` acks on `:ok`, and the existing worker suites already cover that.
-- **S2.** Define `OutboundDouble` with `@behaviour Alchemy.Outbound`, whose `push(pid, frame)` sends `{:outbound_double, pid, frame}` to a test pid kept in the app env or a registered name. `Application.put_env(:alchemy_core, Alchemy.Outbound, OutboundDouble)`. Bind a plain `spawn`ed process that forwards anything it receives to the test as `{:unexpected, msg}`. Deliver, then assert `:ok`, `{:outbound_double, ^pid, {:text, "hello"}}`, no `Connection.push` trace, and no `{:unexpected, _}`.
-- **S3.** Bind a spawned pid, kill it with `Process.exit(pid, :kill)` and wait for its `:DOWN`, then deliver. Assert `{:error, :closed_session}`. Two paths are acceptable: the binding was already cleared, or the push hit a dead pid. Use the default implementation.
-- **S4.** Deliver to an unbound unique session and assert `{:error, :closed_session}`.
-- **S5.** Configure a double whose `push/2` returns `{:error, :slow_client}`. Bind a live pid, deliver, and assert exactly `{:error, :slow_client}`, not `:closed_session`.
-- **S6.** Configure the tracing double, subscribe to the EventBus `:command` topic the same way the inbound case in `notifier_session_routes_test.exs` does, and deliver an inbound `:command` row (`session_id`/`incarnation` nil). Assert the event was dispatched with `payload["queue_message_id"]`, and that neither a double message nor any `push` trace arrived.
-- **S8.** `File.read!` `lib/alchemy/outbound.ex` and `lib/alchemy_core/connection.ex`, resolved from `__DIR__`, and refute that either contains `"Phoenix"`, `"AlchemyWeb"` or `"AlchemyRuntime"`. Also assert `Alchemy.Outbound.behaviour_info(:callbacks)` contains `{:push, 2}`, and that `AlchemyCore.Connection.module_info(:attributes)[:behaviour]` includes `Alchemy.Outbound`.
-- **S10.** `File.read!` `lib/alchemy_core/notifier/delivery.ex` and refute that it contains `"Connection.push"`.
-- **S7, S9.** Do not edit `dependency_graph_test.exs`, `notifier_outbound_frame_test.exs` or `notifier_session_routes_test.exs`. Name them in the file's header comment as the coverage for S7 and S9.
+Doubles defined in the test file:
+- `PidOutbound` (`@behaviour Alchemy.Outbound`): `push(pid, frame)` does `send(pid, frame)` and returns `:ok`.
+- `SlowOutbound`: returns `{:error, :slow_client}` without contacting the pid.
+- `DyingOutbound`: `push(pid, _frame)` tells the pid to exit, then does `GenServer.call(pid, :ping)` or an equivalent call that fails because the pid exits during the push. The exit propagates out of the callback.
+- A `receiver/1` helper spawns a plain process that forwards every message to the test as `{:received, self(), msg}`. A stray `Connection.push/2` call would therefore show up as `{:received, _, {:"$gen_call", _, {:push, _}}}`.
 
-Run the new file and confirm it fails for the expected reasons, not because of compile errors in unrelated code. `OutboundDouble` references `Alchemy.Outbound`, which does not exist yet, so a compile warning or failure there is expected. Commit the test file only.
+Global trace helper: `:erlang.trace_pattern({AlchemyCore.Connection, :push, 2}, true, [:global])` and `:erlang.trace(:all, true, [:call, {:tracer, self()}])`, both reverted in `on_exit`. Delivery runs in a Worker-spawned process, so tracing must cover every process.
 
-### Task 2. Add Alchemy.Outbound and route Delivery through it
+- **S1 (AC1).** Use a real `Connection` via `TestTransport.connect/1` and `conn_pid/1`, bound with `bind/3`. Enqueue `"hello"` and start the notifier. Assert a `Connection.push` trace with `{:text, "hello"}`, then `TestTransport.recv/2` returns bytes containing `hello`, then the row reaches the acked state. Also assert `SessionRoutes.lookup_receiver/2` returns `{:ok, {conn, AlchemyCore.Connection}}` and that `lookup/2` still returns `{:ok, conn}`.
+- **S2 (AC2).** Bind a `receiver/1` pid with `SessionRoutes.bind(session_id, inc, pid, PidOutbound)`. Enqueue and run the notifier. Assert `{:received, ^pid, {:text, "hello"}}` arrives, the row acks, no `Connection.push` trace occurs, and no `{:"$gen_call", _, _}` reaches the pid.
+- **Mixed population (AC2, review item 2).** In one notifier run, bind a real `Connection` session A with `bind/3` and a `PidOutbound` session B with `bind/4`. Enqueue one row for each. Assert A's transport receives A's text and B's pid receives `{:text, b_text}`. Assert exactly one `Connection.push` trace, whose first argument is A's conn pid. Assert neither receiver gets the other's text, and both rows ack.
+- **`bind/4` contract.** Repeat `bind/4` with the same module and get `:ok`. Rebind the same pid and pair with a different module and get `{:error, :module_mismatch}`; the binding is unchanged. `bind/3` on a pid first bound with `bind/4` and a non-default module also returns `{:error, :module_mismatch}`. After the pid exits, `lookup_receiver/2` returns `:error`.
+- **S3 (AC3).** Death during push runs twice. (a) A `DyingOutbound` binding exits inside the callback, so the callback exits and the pid is dead. (b) The default module is bound to a GenServer that `exit`s inside `handle_call({:push, _})`, as `DyingConnection` does. For each case, call `Delivery.deliver/2` directly and assert `{:error, :closed_session}`. Then repeat through the queue and assert the row is `pending` with `attempts == 0` and `postponements >= 1`. Also cover kill-before-delivery: bind, kill, await `:DOWN`, deliver, and get `{:error, :closed_session}`.
+- **S4 (AC3).** No binding: `Delivery.deliver/2` returns `{:error, :closed_session}`. Through the queue, the row stays `pending`, `attempts == 0`, `postponements >= 1`.
+- **S5 (AC3).** Bind a live pid with `SlowOutbound`. `Delivery.deliver/2` returns exactly `{:error, :slow_client}`. Through the queue, `attempts` increments (charged) and `postponements` does not. Add a live-pid exit case: a module whose callback exits with `:timeout` while the pid stays alive returns `{:error, {:receiver_exit, :timeout}}`, which is charged.
+- **S6 (AC4).** With a `PidOutbound` binding present for some session, deliver an inbound `:command` row through `Delivery.deliver/2` while subscribed to the EventBus `:command` topic, as the inbound case in `notifier_session_routes_test.exs` does. Assert the event was dispatched with `payload["queue_message_id"]`, no `{:received, _, _}` arrived, and no `Connection.push` trace occurred.
+- **S8 (AC6).** `File.read!` `lib/alchemy/outbound.ex` and `lib/alchemy_core/connection.ex` (resolved from `__DIR__`) and refute `"Phoenix"`, `"AlchemyWeb"` and `"AlchemyRuntime"`. Assert `{:push, 2} in Alchemy.Outbound.behaviour_info(:callbacks)` and that `Alchemy.Outbound` is in `AlchemyCore.Connection.module_info(:attributes)[:behaviour]`.
+- **S10.** `File.read!` `lib/alchemy_core/notifier/delivery.ex` and refute that it contains `"Connection.push"` or `"AlchemyCore.Connection"`.
+- **S7, S9.** Do not edit the regression files listed in Global constraints. Name them in this file's header comment as the coverage for S7 and S9.
+
+Expected red on the base: compilation fails, or every case fails, because `Alchemy.Outbound`, `bind/4` and `lookup_receiver/2` do not exist. Confirm that the failures come from those missing names and not from unrelated code. Commit the test file only.
+
+### Task 2. Add Alchemy.Outbound and per-binding dispatch
 **Role:** dev
 **Tier:** pool
 **Wave:** 2
 **Depends on:** Task 1
-**Files:** apps/alchemy_core/lib/alchemy/outbound.ex, apps/alchemy_core/lib/alchemy_core/connection.ex, apps/alchemy_core/lib/alchemy_core/notifier/delivery.ex, apps/alchemy_core/lib/alchemy_core/notifier/session_routes.ex
+**Files:** apps/alchemy_core/lib/alchemy/outbound.ex, apps/alchemy_core/lib/alchemy_core/connection.ex, apps/alchemy_core/lib/alchemy_core/notifier/session_routes.ex, apps/alchemy_core/lib/alchemy_core/notifier/delivery.ex
 **Covers:** S1, S2, S3, S4, S5, S6, S7, S8, S9, S10
 
-1. Create `Alchemy.Outbound` with a moduledoc covering the contract (`push/2`, `{:error, :closed}` for a gone process, no exits), the config key `config :alchemy_core, Alchemy.Outbound, Module`, the default `AlchemyCore.Connection`, and the fact that the default's wire protocol is `GenServer.call(pid, {:push, frame})`. Add the `@callback push/2` and `impl/0` (runtime `Application.get_env/3`).
-2. In `AlchemyCore.Connection`, add `@behaviour Alchemy.Outbound` and `@impl Alchemy.Outbound` on `push/2`. Leave the body, spec and doc as they are.
-3. In `Delivery`'s outbound clause, replace `AlchemyCore.Connection.push(pid, frame)` with `Alchemy.Outbound.impl().push(pid, frame)` and keep the same three-way result mapping. Update the moduledoc sentence about `Connection.push/2` so it describes the outbound implementation, with `Connection` as the default. Make sure the literal `Connection.push` does not remain anywhere in the file, comments included.
-4. In `SessionRoutes`, edit only the moduledoc: "lookup followed by `Connection.push/2`" becomes "lookup followed by the `Alchemy.Outbound` push". Make no code change.
-5. Do not edit `Worker`, `mix.exs`, `config/*.exs` or any existing test. Run the verification commands from Global constraints, and fix the production code, not the tests, until all of S1–S10 pass.
+1. Create `Alchemy.Outbound` with the `push/2` callback. Its moduledoc states the contract: deliver to that pid, return `{:error, :closed}` when the pid is gone, and do not exit. It also explains how a module is chosen per binding through `SessionRoutes.bind/4`, how exits are mapped (dead pid means closed session, live pid means charged `{:receiver_exit, reason}`), and that `AlchemyCore.Connection` is the default.
+2. `AlchemyCore.Connection`: add `@behaviour Alchemy.Outbound` and `@impl Alchemy.Outbound` on `push/2`. Leave the body unchanged.
+3. `SessionRoutes`:
+   - add `modules: %{}` to the init state;
+   - add `bind/4` as a guarded `GenServer.call` of `{:bind, key, pid, module}`;
+   - make `bind/3` delegate to it with `AlchemyCore.Connection`;
+   - in the bind handler, keep the existing identity checks in order, then apply the module check: an unknown pid tracks the module, the same module is idempotent, and a different module returns `{:error, :module_mismatch}` without changing state;
+   - add `lookup_receiver/2`;
+   - drop the pid's module in `forget_pid/2`;
+   - leave `lookup/2`, `unbind/2,3` and every existing return value unchanged;
+   - update the moduledoc as stated in Global constraints.
+4. In `Delivery`'s outbound clause, implement the mapping table from Global constraints using `lookup_receiver/2` and `module.push(pid, frame)`, with `try … catch :exit, reason` around the callback only. Update the moduledoc. The literal strings `Connection.push` and `AlchemyCore.Connection` must not appear anywhere in the file, comments included.
+5. Do not edit `Worker`, `mix.exs`, `config/*.exs` or any test. Run the verification commands from Global constraints. Fix production code, not tests, until S1–S10 and the extra cases all pass.
 
-The risk list in `qa-plan.md` (S8/S10 hardcode file paths) applies. If a reviewer asks for a file move or rename, update the paths in Task 1's file in the same change.
+The QA plan's risk list applies: S8 and S10 hardcode file paths. If review asks for a move or a rename, update Task 1's file in the same change.
