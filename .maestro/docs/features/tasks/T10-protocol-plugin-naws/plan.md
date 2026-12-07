@@ -1,5 +1,5 @@
 # Plan: Protocol plugin: NAWS
-**Status:** Draft
+**Status:** Approved
 **Task:** T10 Protocol plugin: NAWS (#10)
 **PRD:** GitHub issue #10@b44981a
 
