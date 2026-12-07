@@ -18,12 +18,11 @@ Core starts one `:one_for_one` supervisor in this order:
 4. `AlchemyCore.Notifier`
 5. `AlchemyCore.EventBus`
 6. `AlchemyCore.TickScheduler`
-7. `AlchemyCore.EntitySupervisor`
-8. `AlchemyCore.PluginSupervisor`
-9. `AlchemyCore.ConnectionSupervisor`
-10. `AlchemyCore.TcpListener`
-
-Several entries remain placeholders: TickScheduler (#31).
+7. `AlchemyCore.TickScheduler.DispatchSupervisor`
+8. `AlchemyCore.EntitySupervisor`
+9. `AlchemyCore.PluginSupervisor`
+10. `AlchemyCore.ConnectionSupervisor`
+11. `AlchemyCore.TcpListener`
 
 ## Entities
 
@@ -483,6 +482,151 @@ The bus emits these events:
 `subscriber.dropped` metadata `reason` is `:full` or `:unavailable`.
 `subscriber.disabled` metadata `crashes` is the crash count in the current
 window.
+
+## Tick scheduler and game loop
+
+`AlchemyCore.TickScheduler` is the in-process game loop. It wakes on a fixed
+monotonic interval and delivers one `:system_tick` event per eligible
+scheduled system through the event bus. It runs one simulation shard
+(`:default`) per VM; multi-node leadership and durable tick recovery are out
+of scope.
+
+### Cadence and options
+
+The interval comes from `config :alchemy_core, AlchemyCore.TickScheduler,
+interval_ms: 100`. `start_link/1` accepts these options:
+
+| Option | Default | Behavior |
+| --- | --- | --- |
+| `:interval_ms` | the configured value, `100` | Positive integer tick interval. |
+| `:clock` | `{AlchemyCore.TickScheduler.Clock.System, nil}` | `{module, state}` clock seam. |
+| `:name` | `AlchemyCore.TickScheduler` | Registered name; `nil` starts an unnamed isolated instance. |
+| `:dispatch_timeout_ms` | `5_000` | Positive timeout for one bus dispatch. |
+
+A clock module implements `monotonic_ms/1` and `send_at/4` and receives the
+same state for both. The production clock uses
+`System.monotonic_time(:millisecond)` and
+`Process.send_after(..., abs: true)`, so deadlines and payload times are
+monotonic, never wall-clock. Each wakeup handles only its current timer token,
+increments the tick number once, and anchors the next deadline to the previous
+intended deadline. A late wakeup skips every missed global slot, reports them
+once in skipped telemetry, and arms the first future slot; `game_time_ms`
+advances over those slots so it can exceed `number * interval_ms` while tick
+numbers stay contiguous.
+
+Tests measure a real-timer mean over 100 ticks within ±30%. That is a CI
+tolerance, not a per-tick service-level guarantee; virtual-clock deadlines
+are exact.
+
+### Events and scheduled systems
+
+A tick event is an `Alchemy.Event` with `type: :system_tick`,
+`schema_version: 1`, `source: {:tick_scheduler, :default}`, target
+`{:scheduled_system, id}`, and payload:
+
+| Key | Meaning |
+| --- | --- |
+| `number` | Tick number, starting at 1. |
+| `game_time_ms` | Intended elapsed shard time in milliseconds. |
+| `scheduled_at_ms` | Intended deadline in the clock's monotonic domain. |
+
+A system with divisor `d` is eligible on tick `n` when `rem(n, d) == 0`.
+Plugin manifests declare a system with a `:scheduled_systems` registration.
+The metadata keys are `:every` (positive integer divisor, default `1`) and
+`:config` (passed to `handle_event/2`, default `nil`); `module` must implement
+`Alchemy.EventHandler`. For example:
+
+```elixir
+%Alchemy.Plugin.Registration{
+  type: :scheduled_systems,
+  key: :decay,
+  owner: :my_plugin,
+  module: MyPlugin.Decay,
+  contract_version: Alchemy.Plugin.contract_version(),
+  metadata: %{every: 10, config: %{rate: 1}}
+}
+```
+
+Runtime systems use `AlchemyCore.TickScheduler.subscribe_system/2` with a
+spec containing a unique `:id`, `:module`, positive `:divisor` (default `1`),
+and optional `:config`; the same divisor is called `:every` in a manifest.
+`unsubscribe_system/2` removes a runtime system. Both accept the registered
+scheduler or an isolated instance. Only runtime systems can be unsubscribed;
+plugin systems follow manifest activation. Until an unsubscribed id's bus
+subscription has been removed, and its in-flight dispatch and any route
+cleanup have finished, subscribing that id again returns
+`{:error, {:draining, id}}`. While draining, the system gets no ticks
+and emits no skipped events, completion lag, or `:system, :failed` telemetry.
+A subscribe that loses a reservation race returns `{:error, :stale_reservation}`.
+If another system owns the id, the bus is reconciled to that owner's
+subscription; if no system owns it, the caller removes the subscription it
+just installed, again holding the id until that removal is done.
+
+### Skip and crash policy
+
+Each system has at most one delivery in flight and no pending tick queue. An
+eligible tick that cannot be delivered is withheld, never queued or replayed.
+Skipped telemetry reports one of:
+
+- `:busy` - the previous dispatch is still in flight;
+- `:cleanup_pending` - its route is being cleaned up or a cleanup retry is
+  outstanding;
+- `:reconciling` - the scheduler is restoring its runtime bus subscriptions;
+- `:dispatch_unavailable` - the dispatch supervisor cannot start a task.
+
+Draining systems receive no ticks and emit none of these skipped events.
+
+A non-eligible divisor tick has no outcome. Scheduler-generated pending
+messages stay bounded by `3 + 2 * active_system_count`: one cadence timer, at
+most one bus monitor notification and one bus-reconciliation retry, plus one
+task result and one monitor slot per system. The bound excludes external API
+calls.
+
+Each dispatch and cleanup runs in a temporary task under
+`AlchemyCore.TickScheduler.DispatchSupervisor`; a handler never runs in the
+scheduler. A dispatch past `dispatch_timeout_ms`, or a dispatch task that dies
+without a result, has its route stopped by a supervised cleanup task before
+the system is idle again, so stale work cannot run behind a newer tick. A
+failed teardown is retried every interval. A failed tick is not retried; the
+failure is reported and other systems keep ticking while the scheduler stays
+alive and keeps its numbering.
+
+### Telemetry
+
+| Event | Measurements | Metadata |
+| --- | --- | --- |
+| `[:alchemy, :tick_scheduler, :tick, :duration]` | `%{duration_ms: n}` | `%{shard: :default, tick_number: n}` |
+| `[:alchemy, :tick_scheduler, :tick, :lag]` | `%{lag_ms: n}` | `%{shard: :default, tick_number: n}`, plus `system_id` for a dispatch completion |
+| `[:alchemy, :tick_scheduler, :tick, :skipped]` | `%{count: n}` | `%{shard: :default, tick_number: n}`, plus `system_id` and `reason` for a withheld delivery |
+| `[:alchemy, :tick_scheduler, :system, :failed]` | `%{count: 1}` | `%{shard: :default, tick_number: n, system_id: id, reason: reason}` |
+
+Duration fires once per wakeup. Lag fires once per wakeup, including
+`lag_ms: 0` when on time, and once per dispatch completion with `system_id`;
+wakeup lag is `max(0, actual - intended)`, completion lag is `max(0,
+completion - scheduled_at_ms)`. Skipped fires once per withheld eligible
+delivery (`count` is 1) or once without `system_id` for missed global slots
+(`count` is the number of slots). Failed covers a dispatch error, timeout, or
+`:no_subscriber`. A system draining after unsubscribe emits no completion lag
+or `:system, :failed` telemetry for its in-flight work.
+
+The per-system lag event is emitted by the scheduler after it consumes the
+task result and its `:DOWN`, finishes any route cleanup, and clears busy, so
+it is also the "system is idle" signal.
+
+### Bus restart and scheduler restart
+
+If `AlchemyCore.EventBus.Subscriptions` restarts, the scheduler reconciles its
+runtime subscriptions in one task at a time; runtime ticks are withheld as
+`:reconciling` until they are restored. A runtime dispatch that finds no
+handler reports `:no_subscriber` and triggers reconciliation. Plugin systems
+are restored by `Subscriptions.init/1` from the plugin registry using the same
+synthetic `:event_handlers` registrations; the scheduler never rewrites plugin
+subscriptions.
+
+A scheduler restart resets the tick number and game time, so the next tick is
+number 1. Plugin systems are reloaded from the registry; runtime systems are
+not restored. Tick persistence is out of scope and belongs with durable
+delivery work (issue #22).
 
 ## Plugin migrations
 

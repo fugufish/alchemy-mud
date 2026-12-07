@@ -10,8 +10,12 @@ defmodule AlchemyCore.PluginSupervisor do
   On success this process creates the named `:protected` ETS table read by
   `AlchemyCore.PluginRegistry` and inserts the complete registration
   snapshot. It then passes the `:event_handlers` registrations to
-  `AlchemyCore.EventBus.install_plugin_handlers/1`; an error there aborts
-  startup with `{:shutdown, reason}` before any worker start. Finally it
+  `AlchemyCore.EventBus.install_plugin_handlers/1`, together with the
+  synthetic handlers of its `:scheduled_systems` registrations; an error
+  there aborts startup with `{:shutdown, reason}` before any worker start.
+  It then hands the whole `:scheduled_systems` set to
+  `AlchemyCore.TickScheduler.activate_plugin_systems/2`, ignoring an exit
+  when the scheduler is down (it reloads them on restart). Finally it
   starts one `AlchemyCore.PluginWorkerSupervisor` for each plugin that
   declares children. The table is created even when no plugins are
   configured. The `:table` start option selects the table name; the default
@@ -24,6 +28,8 @@ defmodule AlchemyCore.PluginSupervisor do
   alias AlchemyCore.PluginLoader
   alias AlchemyCore.PluginRegistry
   alias AlchemyCore.PluginWorkerSupervisor
+  alias AlchemyCore.TickScheduler
+  alias AlchemyCore.TickScheduler.SystemSubscription
 
   def start_link(opts) do
     Supervisor.start_link(__MODULE__, opts, name: __MODULE__)
@@ -37,6 +43,7 @@ defmodule AlchemyCore.PluginSupervisor do
       {:ok, snapshot} ->
         install(table, snapshot.registrations)
         install_event_handlers(snapshot.registrations)
+        activate_scheduled_systems(snapshot.registrations)
 
         snapshot.children
         |> Enum.reject(&(&1.specs == []))
@@ -48,14 +55,26 @@ defmodule AlchemyCore.PluginSupervisor do
     end
   end
 
+  # Ordinary handlers and the synthetic handlers of scheduled systems go in
+  # one plugin snapshot, so neither set can replace the other.
   defp install_event_handlers(registrations) do
     registrations
     |> Enum.filter(&(&1.type == :event_handlers))
+    |> Kernel.++(SystemSubscription.plugin_handlers(registrations))
     |> EventBus.install_plugin_handlers()
     |> case do
       :ok -> :ok
       {:error, reason} -> exit({:shutdown, reason})
     end
+  end
+
+  # A scheduler that is down reloads these from the registry in its init/1.
+  defp activate_scheduled_systems(registrations) do
+    registrations
+    |> Enum.filter(&(&1.type == :scheduled_systems))
+    |> TickScheduler.activate_plugin_systems()
+  catch
+    :exit, _reason -> :ok
   end
 
   defp install(table, registrations) do
