@@ -124,8 +124,8 @@ Handlers can turn Telnet lines, subnegotiations, and commands into frames with
 `decode/2`, and encode application messages with `encode/2`. The first handler
 to claim an event or message wins. Unclaimed lines become `{:line, binary}`
 frames; unclaimed `{:text, iodata}` messages receive base NVT encoding
-(`0xFF` is doubled and line feeds become CRLF). Other unclaimed messages are
-dropped.
+(`0xFF` is doubled, bare carriage returns become `CR NUL` per RFC 854, and
+line feeds become `CRLF`). Other unclaimed messages are dropped.
 
 `Alchemy.Session` receives decoded frames and returns output messages. Its
 `init/2` context includes the connection pid, peer address, and negotiated
@@ -151,6 +151,72 @@ closed when the bounded send times out. Queue overflow emits the telemetry
 event `[:alchemy, :connection, :slow_client_disconnect]` once per connection,
 with measurements `%{queued_bytes: n, limit_bytes: limit}` and metadata
 `%{connection: pid, connection_id: ref, peer: peer, transport: adapter}`.
+
+### Baseline Telnet options
+
+The `:alchemy_telnet` plugin registers `:telnet_baseline`, which handles
+BINARY (0), SUPPRESS-GO-AHEAD (3), and TIMING-MARK (6). It is not enabled by
+default. Add the plugin app to the runtime plugin list and its registration key
+to the listener's protocol handlers:
+
+```elixir
+config :alchemy_runtime, :plugins, [:alchemy_telnet]
+
+config :alchemy_core, AlchemyCore.TcpListener,
+  connection: [protocol_handlers: [:telnet_baseline]]
+```
+
+With default handler options, the server makes no unsolicited offers. It
+answers `DO 0` with `WILL 0`, and `WILL 0` with `DO 0`; it answers `DO 3` with
+`WILL 3`. Once either side is enabled, duplicate positive requests get no
+additional reply. The server refuses a client's `WILL 3` or `WILL 6` with
+`DONT 3` or `DONT 6`: it does not ask the client to enable either option.
+
+TIMING-MARK is a point-in-time request, so each `DO 6` gets `WILL 6` followed
+immediately by `WONT 6`. Core's negotiation state ends at `:no`; the peer's
+confirming `DONT 6` is ignored, and a later independent `DO 6` gets the same
+two replies again. This avoids leaving option 6 enabled, which would cause core
+to suppress subsequent requests.
+
+Registering by key passes the registration's empty metadata, so the handler
+uses its defaults: no offers and no notifications. To set handler options,
+list the handler directly instead of using `:telnet_baseline`:
+
+```elixir
+config :alchemy_core, AlchemyCore.TcpListener,
+  connection: [handlers: [{AlchemyTelnet.Handler, offer: [{:will, 0}]}]]
+```
+
+To offer BINARY when the handler starts, use `offer: [{:will, 0}]` to request
+the local side or `offer: [{:do, 0}]` to request the remote side. Either offer
+can be crossed by the peer's matching request and settles without a duplicate
+reply. `offer` accepts a list of `{:will | :do, 0 | 3}` entries; its default is
+`[]`. Set `notify: pid` in the direct handler options to receive
+`{:alchemy_telnet, :negotiated, event, state}` after each negotiation event for
+options 0, 3, or 6. For `{:timeout, option}`, `state` reports the remote
+(`:him`) Q-method state. Option 6 has no persistent Q-method state and reports
+`nil`. Core times out unanswered offers after `negotiation_timeout_ms` (5
+seconds by default); the handler clears timed-out Q-method state and leaves
+the connection open. Do not configure the key and direct handler together:
+both claim options 0, 3, and 6, and listener validation rejects the duplicate
+owners.
+
+Sibling option plugins can use `AlchemyTelnet.QMethod` directly: keep the
+result of `new/0` in handler state, use `request/4` for local offers and
+`inbound/3` for peer verbs, and use `timeout/3` for core timeout events. The
+helper tracks each `{side, option}` independently and implements RFC 1143's
+`:no`, `:yes`, `:wantno`, and `:wantyes` states plus the `:empty`/`:opposite`
+queue. Core has no persistent `:wantno` state: after a callback produces
+`:wantno`, settle it in that same callback by feeding `DONT` for `:us` or
+`WONT` for `:him` through `inbound/3`. Do this after a disable request and when
+a crossed offer transitions to `:wantno`; a queued opposite enable is emitted
+by that transition.
+
+Outbound base NVT text encoding sends a bare carriage return as `CR NUL`,
+keeps an existing `CR LF` pair unchanged, converts a bare line feed to
+`CR LF`, and doubles each `0xFF` to `IAC IAC`. This behavior is in
+`AlchemyCore.Telnet.Encoder.escape/1`; it applies to text output independently
+of negotiation state.
 
 ## Plugins
 
@@ -754,12 +820,15 @@ AlchemyCore.Notifier.enqueue(%{
 Inbound route keys cannot use the reserved `session:` prefix. The currently
 supported pairs are inbound `:command` and outbound `:presentation`. Payloads
 must be JSON-compatible maps.
-The default receiver dispatches inbound commands to `EventBus` and hands
-outbound presentation to `Connection.push/2`. A custom receiver uses
-`deliver(%AlchemyCore.Notifier.Delivery{}, arg)` and returns `:ok` only after
-acceptance, or `{:error, reason}`. The delivery struct contains the stable
-`id`, `direction`, `route_key`, `sequence`, `message_type`, `payload`,
-`schema_version`, `session_id`, and `incarnation`.
+The default receiver dispatches inbound commands to `EventBus`. For outbound
+presentations, it looks up the session and incarnation in `SessionRoutes` and
+calls the `Alchemy.Outbound.push/2` implementation recorded for that bound
+pid. `SessionRoutes.bind/3` records `AlchemyCore.Connection` for a Telnet
+connection; `bind/4` records a receiver module for other pid types. A custom
+notifier receiver uses `deliver(%AlchemyCore.Notifier.Delivery{}, arg)` and
+returns `:ok` only after acceptance, or `{:error, reason}`. The delivery struct
+contains the stable `id`, `direction`, `route_key`, `sequence`,
+`message_type`, `payload`, `schema_version`, `session_id`, and `incarnation`.
 
 Delivery is at least once: a lease can expire after acceptance but before its
 ack is stored. Consumers needing one logical effect must deduplicate by the

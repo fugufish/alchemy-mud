@@ -17,6 +17,7 @@ defmodule Alchemy.MixProject do
         applications: [
           alchemy_runtime: :permanent,
           alchemy_core: :permanent,
+          alchemy_web: :load,
           alchemy_calendar: :load
         ]
       ],

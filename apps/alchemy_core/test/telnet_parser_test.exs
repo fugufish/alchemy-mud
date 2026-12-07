@@ -177,6 +177,28 @@ defmodule AlchemyCore.Telnet.ParserTest do
                <<"a", 255, 255, "\r\nb\r\n">>
     end
 
+    test "escape/1 encodes a bare CR inside and at the end of text" do
+      assert IO.iodata_to_binary(Encoder.escape("a\rb")) == "a\r\0b"
+      assert IO.iodata_to_binary(Encoder.escape("ab\r")) == "ab\r\0"
+    end
+
+    test "escape/1 preserves CR LF and expands each preceding bare CR" do
+      assert IO.iodata_to_binary(Encoder.escape("a\r\nb")) == "a\r\nb"
+      assert IO.iodata_to_binary(Encoder.escape("a\r\r\nb")) == "a\r\0\r\nb"
+      assert IO.iodata_to_binary(Encoder.escape("a\nb")) == "a\r\nb"
+    end
+
+    test "escape/1 handles IAC adjacent to CR in both orders" do
+      assert IO.iodata_to_binary(Encoder.escape(<<"a\r", 255, "b">>)) ==
+               <<"a\r\0", 255, 255, "b">>
+
+      assert IO.iodata_to_binary(Encoder.escape(<<"a", 255, "\rb">>)) ==
+               <<"a", 255, 255, "\r\0b">>
+
+      assert IO.iodata_to_binary(Encoder.escape(<<255, "\r\n">>)) ==
+               <<255, 255, "\r\n">>
+    end
+
     test "command/2 builds negotiation sequences" do
       assert IO.iodata_to_binary(Encoder.command(:will, 1)) == <<@t_iac, @t_will, 1>>
       assert IO.iodata_to_binary(Encoder.command(:wont, 1)) == <<@t_iac, @t_wont, 1>>
