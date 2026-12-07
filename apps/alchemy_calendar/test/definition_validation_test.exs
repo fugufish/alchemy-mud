@@ -56,6 +56,20 @@ defmodule AlchemyCalendar.DefinitionValidationTest do
     rejects(%{attrs | seasons: [{"Cold", 1, 4}, {"Warm", 4, 9}]}, :seasons)
   end
 
+  test "reports a blank season name at the submitted index, before tiling sort" do
+    attrs = CalendarFixtures.valid_attrs()
+
+    errors =
+      rejects(%{attrs | seasons: [{"Warm", 5, 9}, {"", 1, 4}]}, :seasons, index: 1, field: :name)
+
+    refute Enum.any?(errors.seasons, fn {_message, opts} -> opts[:index] == 0 end)
+
+    rejects(%{attrs | seasons: [{"Warm", 5, 9}, {"Cold", "1", 4}]}, :seasons,
+      index: 1,
+      field: :start_day
+    )
+  end
+
   test "rejects an impossible holiday date with no partial save" do
     attrs = CalendarFixtures.valid_attrs()
     rejects(%{attrs | holidays: [{"Bad", 2, 3}]}, :holidays, index: 0)
@@ -116,6 +130,53 @@ defmodule AlchemyCalendar.DefinitionValidationTest do
     assert CalendarFixtures.revision_count() == 1
   end
 
+  test "a concurrent duplicate revision is a changeset error from the unique index" do
+    world_id = "w-uniq-#{System.unique_integer([:positive])}"
+    attrs = CalendarFixtures.valid_attrs()
+    parent = self()
+
+    on_exit(fn ->
+      Ecto.Adapters.SQL.Sandbox.unboxed_run(Alchemy.Repo, fn ->
+        Alchemy.Repo.query!("DELETE FROM calendar_revisions WHERE world_id = $1", [world_id])
+      end)
+    end)
+
+    holder =
+      Task.async(fn ->
+        Ecto.Adapters.SQL.Sandbox.unboxed_run(Alchemy.Repo, fn ->
+          Alchemy.Repo.transaction(fn ->
+            assert {:ok, _} = create(world_id, attrs)
+            send(parent, :held)
+            assert_receive(:release, 15_000)
+          end)
+        end)
+      end)
+
+    try do
+      assert_receive(:held, 5_000)
+
+      racer =
+        Task.async(fn ->
+          Ecto.Adapters.SQL.Sandbox.unboxed_run(Alchemy.Repo, fn ->
+            create(world_id, attrs)
+          end)
+        end)
+
+      await_blocked_revision_insert!()
+      send(holder.pid, :release)
+
+      assert {:ok, :release} = Task.await(holder, 5_000)
+      assert {:error, %Ecto.Changeset{} = changeset} = Task.await(racer, 5_000)
+
+      assert Enum.any?(CalendarFixtures.errors_on(changeset).revision, fn {_message, opts} ->
+               opts[:constraint] == :unique and
+                 opts[:constraint_name] == "calendar_revisions_world_id_revision_index"
+             end)
+    after
+      send(holder.pid, :release)
+    end
+  end
+
   test "rejects corrupt parallel arrays during hydration" do
     module = Module.concat(["AlchemyCalendar", "Definition"])
 
@@ -133,5 +194,44 @@ defmodule AlchemyCalendar.DefinitionValidationTest do
       )
 
     assert_raise ArgumentError, fn -> apply(module, :hydrate, [definition]) end
+  end
+
+  defp await_blocked_revision_insert! do
+    deadline = System.monotonic_time(:millisecond) + 5_000
+
+    Stream.repeatedly(fn ->
+      %{rows: [[count]]} =
+        Alchemy.Repo.query!("""
+        SELECT count(*)
+        FROM pg_stat_activity
+        WHERE pid <> pg_backend_pid()
+          AND state = 'active'
+          AND wait_event_type = 'Lock'
+          AND query LIKE '%calendar_revisions%'
+          AND query LIKE '%INSERT%'
+        """)
+
+      count
+    end)
+    |> Enum.find_value(fn count ->
+      cond do
+        count > 0 ->
+          true
+
+        System.monotonic_time(:millisecond) > deadline ->
+          %{rows: rows} =
+            Alchemy.Repo.query!("""
+            SELECT pid, state, wait_event_type, wait_event, left(query, 180)
+            FROM pg_stat_activity
+            WHERE query LIKE '%calendar_revisions%'
+            """)
+
+          flunk("duplicate create did not block on the revision insert: #{inspect(rows)}")
+
+        true ->
+          Process.sleep(20)
+          nil
+      end
+    end)
   end
 end
