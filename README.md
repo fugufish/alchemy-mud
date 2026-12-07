@@ -6,10 +6,16 @@ Elixir umbrella for the Alchemy engine.
   read-only plugin registry, and configurable Telnet TCP listener.
 - `apps/alchemy_runtime` composes the release and reads an explicit plugin list
   (`config :alchemy_runtime, :plugins, []`). It owns no game rules.
+- `apps/alchemy_web` provides the `:alchemy_web` plugin manifest. It currently
+  registers no handlers, starts no listener, and is not enabled in the default
+  plugin list; its HTTP listener is planned for task #54.
 
 ## Umbrella and startup
 
-The root Mix project builds the `alchemy` release from the two apps above.
+The root Mix project builds the `alchemy` release from the three apps above.
+It starts `alchemy_core` and `alchemy_runtime` permanently and loads
+`alchemy_web` without starting it. The separate `alchemy_plugin_fixture`
+release is for the fixture plugin.
 Core starts one `:one_for_one` supervisor in this order:
 
 1. `AlchemyCore.Config`
