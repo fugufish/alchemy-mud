@@ -218,6 +218,82 @@ keeps an existing `CR LF` pair unchanged, converts a bare line feed to
 `AlchemyCore.Telnet.Encoder.escape/1`; it applies to text output independently
 of negotiation state.
 
+### MTTS
+
+The `apps/alchemy_mtts` app provides the `:mtts` plugin and protocol-handler
+key. It uses `AlchemyTelnet.QMethod` as a library; `:alchemy_telnet` does not
+need to be enabled as a plugin. MTTS is off by default. Enable the app and its
+handler key in the runtime and listener configuration:
+
+```elixir
+config :alchemy_runtime, :plugins, [:alchemy_mtts]
+
+config :alchemy_core, AlchemyCore.TcpListener,
+  connection: [protocol_handlers: [:mtts]]
+```
+
+The handler owns Telnet option 24 (TTYPE). It offers `DO 24`; after the peer
+answers `WILL 24`, the server sends `SEND` and collects `IS` values. The cycle
+ends when an `IS` repeats the last value. Four `SEND`s are allowed: a client
+can report its name, terminal type and `MTTS <bitvector>`, then repeat the
+last value to end the cycle. A client that does not repeat is stopped at the
+fourth answer.
+
+The completed cycle delivers one
+`{:mtts, %{client_name, terminal_type, flags, bitvector, raw}}` frame. The
+first two distinct `IS` values become `client_name` and `terminal_type`; the
+third is parsed for the MTTS bitvector. `raw` contains each payload that did
+not repeat the one before it, in order. Missing values are `nil`; if the third
+value is missing or invalid, `flags` is `%{}` and `bitvector` is `nil`. The
+twelve recognized flag bits are:
+
+| Bit | Flag |
+|----:|:-----|
+| 1 | `:ansi` |
+| 2 | `:vt100` |
+| 4 | `:utf8` |
+| 8 | `:colors_256` |
+| 16 | `:mouse_tracking` |
+| 32 | `:osc_color_palette` |
+| 64 | `:screen_reader` |
+| 128 | `:proxy` |
+| 256 | `:truecolor` |
+| 512 | `:mnes` |
+| 1024 | `:mslp` |
+| 2048 | `:ssl` |
+
+Registering by key passes the registration's empty metadata, so the handler
+uses its defaults. To set handler options, list `AlchemyMtts.Handler` directly
+instead of using `:mtts`:
+
+```elixir
+config :alchemy_core, AlchemyCore.TcpListener,
+  connection: [handlers: [{AlchemyMtts.Handler, quiet_ms: 3_000}]]
+```
+
+The handler accepts `quiet_ms` (positive milliseconds, default `5_000`) and
+`notify` (a pid, default `nil`). `notify` only applies when handler specs are
+built at runtime, such as in tests. Do not configure the `:mtts` key and the
+direct handler together: both own option 24, so listener validation rejects
+the duplicate owner.
+
+With `notify` set, it sends `{:alchemy_mtts, :negotiated, event, q_state}`
+after negotiation, `{:alchemy_mtts, :captured, raw}` after each distinct
+value, and `{:alchemy_mtts, :closed, reason, result}` when the cycle closes.
+The core handler hooks let MTTS emit a frame without claiming an event via
+`decode/2` (`{:pass, frames, outs, state}`), return frames with negotiation
+output via `negotiate/2` (`{:ok, state, outs, frames}`), and report an
+unfinished cycle from optional `flush/1` on idle timeout. The shared callback
+contract is documented in `Alchemy.Protocol.Handler`.
+
+The frame arrives on a repeat or the fourth answer, immediately when the
+peer refuses with `WONT 24` or does not answer the offer before its
+negotiation timeout, or on the next line, subnegotiation or command the handler
+sees after `quiet_ms` expires. Negotiation verbs do not close the quiet window,
+and an event claimed by an earlier handler does not reach MTTS. An idle timeout
+reports the frame through `flush/1`; a client disconnect before then does not
+report it.
+
 ## Plugins
 
 Configure plugins as an explicit list of OTP application atoms. Each
