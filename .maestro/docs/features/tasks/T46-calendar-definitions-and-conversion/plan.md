@@ -1,5 +1,5 @@
 # Plan: Calendar definitions and conversion
-**Status:** Draft
+**Status:** Approved
 **Task:** T46 Calendar definitions and conversion (#46)
 **PRD:** none — source of truth is issue #46@e83c82d; QA plan `qa-plan.md`@2b25584
 
