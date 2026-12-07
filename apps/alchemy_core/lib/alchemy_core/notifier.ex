@@ -9,7 +9,7 @@ defmodule AlchemyCore.Notifier do
   """
   use Supervisor
 
-  alias AlchemyCore.Notifier.{Listener, Poller, SessionRoutes, Store, Worker}
+  alias AlchemyCore.Notifier.{Listener, Metrics, Poller, SessionRoutes, Store, Worker}
 
   @defaults [
     poll_interval_ms: 1_000,
@@ -29,6 +29,8 @@ defmodule AlchemyCore.Notifier do
 
   def enqueue(attrs, opts \\ []),
     do: Store.enqueue(Keyword.get(opts, :repo, Alchemy.Repo), attrs, opts)
+
+  def metrics(opts \\ []), do: Metrics.collect(Keyword.get(opts, :repo, Alchemy.Repo))
 
   def pause(server \\ __MODULE__) do
     Poller.pause(child(server, :poller))

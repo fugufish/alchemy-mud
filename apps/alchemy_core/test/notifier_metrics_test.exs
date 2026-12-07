@@ -1,6 +1,43 @@
 defmodule AlchemyCore.NotifierMetricsTest do
   use AlchemyCore.NotifierCase, async: false
 
+  defmodule UnavailableRepo do
+    def query!(_sql, _params, _opts),
+      do: raise(DBConnection.ConnectionError, message: "unavailable")
+  end
+
+  test "empty queue reports zeroes and emits one snapshot" do
+    handler_id = "metrics-#{System.unique_integer([:positive])}"
+
+    :ok =
+      :telemetry.attach(
+        handler_id,
+        [:alchemy, :notifier, :metrics],
+        fn event, measurements, metadata, parent ->
+          send(parent, {event, measurements, metadata})
+        end,
+        self()
+      )
+
+    on_exit(fn -> :telemetry.detach(handler_id) end)
+
+    expected = %{
+      queue_depth: 0,
+      oldest_message_age_ms: 0,
+      attempt_count: 0,
+      failure_count: 0,
+      dead_letter_count: 0
+    }
+
+    assert {:ok, ^expected} = AlchemyCore.Notifier.metrics(repo: Repo)
+    assert_receive {[:alchemy, :notifier, :metrics], ^expected, %{}}
+
+    assert {:error, :database_unavailable} =
+             AlchemyCore.Notifier.metrics(repo: UnavailableRepo)
+
+    refute_receive {[:alchemy, :notifier, :metrics], _, _}
+  end
+
   test "metrics count pending and leased depth and retained failure states" do
     pending = enqueue_inbound(unique_route())
     leased = enqueue_inbound(unique_route())
