@@ -1,0 +1,95 @@
+defmodule AlchemyWeb.DependencyGraphTest do
+  # S1: alchemy_web's compiled .app and Mix deps reach only alchemy_core
+  # inside the umbrella, and never alchemy_runtime or phoenix.
+  use ExUnit.Case, async: true
+
+  @forbidden [:alchemy_runtime, :phoenix]
+  @root Path.expand("../../..", __DIR__)
+
+  defp manifest_module, do: Module.concat(["AlchemyWeb", "Manifest"])
+
+  defp forbidden?(app), do: app in @forbidden
+
+  defp app_file_deps(app) do
+    path = Application.app_dir(app, "ebin/#{app}.app")
+
+    case :file.consult(String.to_charlist(path)) do
+      {:ok, [{:application, ^app, props}]} ->
+        Keyword.get(props, :applications, []) ++
+          Keyword.get(props, :included_applications, []) ++
+          Keyword.get(props, :optional_applications, [])
+
+      _ ->
+        []
+    end
+  rescue
+    ArgumentError -> []
+  end
+
+  defp app_graph(app, seen \\ MapSet.new()) do
+    if MapSet.member?(seen, app) do
+      seen
+    else
+      app
+      |> app_file_deps()
+      |> Enum.reduce(MapSet.put(seen, app), &app_graph/2)
+    end
+  end
+
+  defp umbrella_apps do
+    apps_dir = Path.join(@root, "apps")
+
+    apps_dir
+    |> File.ls!()
+    |> Enum.filter(&File.regular?(Path.join([apps_dir, &1, "mix.exs"])))
+    |> MapSet.new(&String.to_atom/1)
+  end
+
+  defp other_umbrella(apps) do
+    apps
+    |> MapSet.new()
+    |> MapSet.intersection(umbrella_apps())
+    |> MapSet.delete(:alchemy_web)
+  end
+
+  test "compiled alchemy_web.app has no mod and sets the plugin manifest" do
+    assert Mix.Project.config()[:app] == :alchemy_web
+
+    path = Application.app_dir(:alchemy_web, "ebin/alchemy_web.app")
+
+    assert {:ok, [{:application, :alchemy_web, props}]} =
+             :file.consult(String.to_charlist(path))
+
+    refute Keyword.has_key?(props, :mod)
+
+    got = Keyword.get(props, :env, [])[:plugin_manifest]
+
+    assert got == manifest_module(),
+           "plugin_manifest is #{inspect(got)}, expected #{inspect(manifest_module())}"
+  end
+
+  test "alchemy_web depends only on alchemy_core inside the umbrella" do
+    assert Mix.Project.config()[:app] == :alchemy_web
+
+    top_level =
+      Mix.Dep.cached()
+      |> Enum.filter(& &1.top_level)
+      |> Enum.map(& &1.app)
+      |> Enum.sort()
+
+    assert top_level == [:alchemy_core],
+           "expected the only top-level dependency to be :alchemy_core, got #{inspect(top_level)}"
+
+    app_closure = :alchemy_web |> app_graph() |> MapSet.delete(:alchemy_web)
+
+    deps =
+      Mix.Project.deps_tree()
+      |> Enum.flat_map(fn {app, children} -> [app | children] end)
+      |> Enum.uniq()
+
+    assert Enum.filter(app_closure, &forbidden?/1) == []
+    assert Enum.filter(deps, &forbidden?/1) == []
+    assert other_umbrella(app_closure) == MapSet.new([:alchemy_core])
+    assert other_umbrella(deps) == MapSet.new([:alchemy_core])
+  end
+end
