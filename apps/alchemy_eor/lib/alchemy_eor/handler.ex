@@ -4,7 +4,8 @@ defmodule AlchemyEor.Handler do
 
   `encode/2` claims a `{:prompt, iodata}` only while the `:us` side is
   `{:yes, _}`. It NVT-encodes that text once, then appends raw `IAC EOR`.
-  Every other message, including ordinary text, is left for the core fallback.
+  Every other message, including ordinary text, returns `:pass` so core can
+  try another handler or its fallback encoding.
   """
 
   @behaviour Alchemy.Protocol.Handler
@@ -55,7 +56,8 @@ defmodule AlchemyEor.Handler do
   Offers `WILL 25` again after a refusal or disable.
 
   From `:no` the helper returns `{:will, 25}`. From `:yes` or `:wantyes` it
-  sends nothing.
+  returns no negotiation output. The caller must emit the returned output;
+  the running connection does not expose a renegotiation entry point.
   """
   @spec request_offer(map()) :: {:ok, map(), [Alchemy.Protocol.Handler.negotiation_out()]}
   def request_offer(%{q: q} = state) do

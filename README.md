@@ -253,10 +253,12 @@ client accepts, or after it disables the option, gets no marker. `{:text, _}`
 output never gets one. The first handler to claim a message wins, so a handler
 listed before `:eor` that claims `{:prompt, _}` prevents the marker.
 
-`AlchemyEor.Handler.request_offer/1` sends `WILL 25` again after a refusal or
-disable. It sends nothing while the option is on or an offer is pending. An
-inbound `IAC EOR` from the client stays a core `{:command, 239}` event and does
-not change the state of option 25.
+`AlchemyEor.Handler.request_offer/1` returns `{:will, 25}` as negotiation
+output after a refusal or disable; it returns no output while the option is on
+or an offer is pending. A caller with the negotiation state can emit that
+output with `AlchemyCore.Connection.Negotiation.emit/2`. The running connection
+has no renegotiation entry point. An inbound `IAC EOR` from the client stays a
+core `{:command, 239}` event and does not change the state of option 25.
 
 ## Plugins
 
