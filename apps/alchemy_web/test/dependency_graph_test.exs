@@ -1,9 +1,13 @@
 defmodule AlchemyWeb.DependencyGraphTest do
-  # S1: alchemy_web's compiled .app and Mix deps reach only alchemy_core
-  # inside the umbrella, and never alchemy_runtime or phoenix.
+  # S10 (T54 contract): alchemy_web's compiled .app and Mix deps tree reach
+  # only alchemy_core inside the umbrella, with Phoenix/Bandit/Jason allowed
+  # in web's own dependency closure, but still never alchemy_runtime, cowboy,
+  # or plug_cowboy. Supersedes T52's "web depends on nothing but
+  # alchemy_core, including no phoenix" contract.
   use ExUnit.Case, async: true
 
-  @forbidden [:alchemy_runtime, :phoenix]
+  @forbidden [:alchemy_runtime, :cowboy, :plug_cowboy]
+  @top_level [:alchemy_core, :phoenix, :bandit, :jason]
   @root Path.expand("../../..", __DIR__)
 
   defp manifest_module, do: Module.concat(["AlchemyWeb", "Manifest"])
@@ -68,7 +72,7 @@ defmodule AlchemyWeb.DependencyGraphTest do
            "plugin_manifest is #{inspect(got)}, expected #{inspect(manifest_module())}"
   end
 
-  test "alchemy_web depends only on alchemy_core inside the umbrella" do
+  test "alchemy_web depends on alchemy_core, phoenix, bandit, and jason, never cowboy or alchemy_runtime" do
     assert Mix.Project.config()[:app] == :alchemy_web
 
     top_level =
@@ -77,8 +81,8 @@ defmodule AlchemyWeb.DependencyGraphTest do
       |> Enum.map(& &1.app)
       |> Enum.sort()
 
-    assert top_level == [:alchemy_core],
-           "expected the only top-level dependency to be :alchemy_core, got #{inspect(top_level)}"
+    assert top_level == Enum.sort(@top_level),
+           "expected the top-level dependencies to be #{inspect(Enum.sort(@top_level))}, got #{inspect(top_level)}"
 
     app_closure = :alchemy_web |> app_graph() |> MapSet.delete(:alchemy_web)
 
