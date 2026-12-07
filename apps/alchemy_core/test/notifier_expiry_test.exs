@@ -50,13 +50,17 @@ defmodule AlchemyCore.NotifierExpiryTest do
     {:ok, result} = AlchemyCore.Notifier.enqueue(attrs, repo: Repo)
     assert result.route_key == old_route_key
 
-    {:ok, old_connection} = start_supervised({Connection, self()})
+    {:ok, old_connection} =
+      start_supervised(Supervisor.child_spec({Connection, self()}, id: :old_connection))
+
     old_ref = Process.monitor(old_connection)
     AlchemyCore.Notifier.SessionRoutes.bind(session_id, old_incarnation, old_connection)
     Process.exit(old_connection, :kill)
     assert_receive {:DOWN, ^old_ref, :process, ^old_connection, :killed}, 5_000
 
-    {:ok, replacement} = start_supervised({Connection, self()})
+    {:ok, replacement} =
+      start_supervised(Supervisor.child_spec({Connection, self()}, id: :replacement_connection))
+
     AlchemyCore.Notifier.SessionRoutes.bind(session_id, new_incarnation, replacement)
 
     assert %{rows: [["pending", 0, true]]} =

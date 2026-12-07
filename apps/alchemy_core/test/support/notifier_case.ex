@@ -33,22 +33,19 @@ defmodule AlchemyCore.NotifierCase do
 
     Process.unlink(repo)
 
-    if :ets.whereis(:notifier_test_instances) != :undefined,
-      do: :ets.delete(:notifier_test_instances)
-
-    :ets.new(:notifier_test_instances, [:named_table, :public, :bag])
+    {:ok, instances} = Agent.start(fn -> [] end)
+    Process.put(:notifier_test_instances, instances)
     clean(AlchemyCore.TestNotifierRepo)
 
     on_exit(fn ->
-      Enum.each(:ets.tab2list(:notifier_test_instances), fn {_key, pid} ->
+      Enum.each(Agent.get(instances, & &1), fn pid ->
         if Process.alive?(pid), do: GenServer.stop(pid, :normal, 5_000)
       end)
 
       clean(AlchemyCore.TestNotifierRepo)
       if Process.alive?(repo), do: GenServer.stop(repo, :normal, 5_000)
 
-      if :ets.whereis(:notifier_test_instances) != :undefined,
-        do: :ets.delete(:notifier_test_instances)
+      Agent.stop(instances)
 
       if previous_repo_config do
         Application.put_env(:alchemy_core, AlchemyCore.TestNotifierRepo, previous_repo_config)
@@ -66,7 +63,7 @@ defmodule AlchemyCore.NotifierCase do
 
     Process.unlink(pid)
 
-    :ets.insert(:notifier_test_instances, {:instance, pid})
+    Agent.update(Process.get(:notifier_test_instances), &[pid | &1])
     pid
   end
 

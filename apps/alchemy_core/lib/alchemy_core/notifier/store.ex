@@ -5,6 +5,10 @@ defmodule AlchemyCore.Notifier.Store do
 
   @channel "alchemy_notifier"
   @query_timeout 2_000
+  @inbound_cap_ms 300_000
+
+  def inbound_cap_ms, do: @inbound_cap_ms
+
   @columns ~w(id direction route_key sequence message_type payload schema_version session_id session_incarnation state attempts postponements failure_count lease_owner)
   @column_atoms Enum.zip(@columns, [
                   :id,
@@ -89,7 +93,13 @@ defmodule AlchemyCore.Notifier.Store do
   end
 
   @doc "Claim one eligible route head. The returned owner token guards every later transition."
-  def claim(repo, lease_ms \\ 30_000, outbound_ttl_ms \\ 300_000) do
+  def claim(
+        repo,
+        lease_ms \\ 30_000,
+        outbound_ttl_ms \\ 300_000,
+        bus_ready? \\ true,
+        inbound_cap_ms \\ @inbound_cap_ms
+      ) do
     owner = Ecto.UUID.generate()
 
     query(
@@ -103,6 +113,8 @@ defmodule AlchemyCore.Notifier.Store do
           AND (m.expires_at IS NULL OR m.expires_at > clock_timestamp())
           AND (m.direction <> 'outbound' OR
                m.inserted_at + $3::bigint * interval '1 millisecond' > clock_timestamp())
+          AND ($4::boolean OR m.direction <> 'inbound' OR
+               m.inserted_at <= clock_timestamp() - $5::bigint * interval '1 millisecond')
           AND NOT EXISTS (
             SELECT 1 FROM notifier_messages AS earlier
             WHERE earlier.route_key = m.route_key
@@ -120,7 +132,7 @@ defmodule AlchemyCore.Notifier.Store do
       FROM candidate WHERE m.id = candidate.id
       RETURNING #{returning("m", age: true)}
       """,
-      [owner, lease_ms, outbound_ttl_ms]
+      [owner, lease_ms, outbound_ttl_ms, bus_ready?, inbound_cap_ms]
     )
     |> one()
   end

@@ -18,7 +18,13 @@ defmodule AlchemyCore.NotifierUnavailableTest do
     {:ok, repo} = AlchemyCore.UnavailableNotifierRepo.start_link()
 
     on_exit(fn ->
-      if Process.alive?(repo), do: GenServer.stop(repo)
+      if Process.alive?(repo) do
+        try do
+          GenServer.stop(repo)
+        catch
+          :exit, _ -> :ok
+        end
+      end
 
       if previous_repo_config do
         Application.put_env(
