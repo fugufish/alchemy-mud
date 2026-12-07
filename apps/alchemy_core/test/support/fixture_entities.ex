@@ -140,3 +140,29 @@ defmodule AlchemyCore.FixtureEntities.RespecEntity do
   def handle_event(_event, state), do: {:ok, :ok, state}
   def terminate(_reason, _state), do: :ok
 end
+
+defmodule AlchemyCore.FixtureEntities.ContainerEntity do
+  alias AlchemyCore.FixtureEntities.FixtureChild
+
+  def container?, do: true
+  def child_specs(%{test_pid: test_pid}), do: [{FixtureChild, test_pid}]
+  def init(data), do: {:ok, data}
+
+  def handle_event(%{type: :child_failed} = event, %{test_pid: test_pid} = state) do
+    send(test_pid, {:child_failed, event})
+    {:ok, :recorded, state}
+  end
+
+  def handle_event(%{payload: %{crash: reason}}, _state),
+    do: raise("fixture crash: #{inspect(reason)}")
+
+  def handle_event(_event, state), do: {:ok, :ok, state}
+  def terminate(_reason, _state), do: :ok
+end
+
+defmodule AlchemyCore.FixtureEntities.InvalidContainerEntity do
+  def container?, do: :invalid
+  def init(data), do: {:ok, data}
+  def handle_event(_event, state), do: {:ok, :ok, state}
+  def terminate(_reason, _state), do: :ok
+end
