@@ -1,5 +1,5 @@
 # QA Plan: Web plugin shell
-**Status:** Draft
+**Status:** Approved
 **Task:** T52 Web plugin shell (#52)
 **PRD:** GitHub issue #52@e83c82d
 
