@@ -105,6 +105,14 @@ defmodule AlchemyCore.PluginLoader.Error do
     "#{named(plugins)} has an invalid event handler #{inspect(key)}: #{inspect(detail)}"
   end
 
+  def message(%__MODULE__{
+        reason: {:invalid_scheduled_system, detail},
+        plugins: plugins,
+        key: key
+      }) do
+    "#{named(plugins)} has an invalid scheduled system #{inspect(key)}: #{inspect(detail)}"
+  end
+
   def message(%__MODULE__{reason: {:invalid_child_spec, {:duplicate_id, id}}, plugins: plugins}) do
     "#{named(plugins)} declares duplicate child id #{inspect(id)}"
   end
@@ -149,6 +157,11 @@ defmodule AlchemyCore.PluginLoader do
   duplicate `{registry type, key}`, an `:event_handlers` registration that
   `AlchemyCore.EventBus.Subscription.validate_registration/1` rejects, two
   `:event_handlers` registrations that share a non-nil `exclusive` term, a
+  `:scheduled_systems` registration whose metadata or module
+  `AlchemyCore.TickScheduler.SystemSubscription.validate_registration/1`
+  rejects or whose synthetic bus id `{:plugin, owner, {:scheduled_system,
+  key}}` equals an `:event_handlers` id (`{:invalid_scheduled_system,
+  detail}`), a
   child spec that `Supervisor.child_spec/2` rejects, a child id repeated inside one plugin,
   and a normalized spec list that `:supervisor.check_childspecs/1` rejects.
   Dependency order is Kahn's algorithm.
@@ -164,6 +177,7 @@ defmodule AlchemyCore.PluginLoader do
   alias Alchemy.Plugin.Registration
   alias AlchemyCore.EventBus.Subscription
   alias AlchemyCore.PluginLoader.Error
+  alias AlchemyCore.TickScheduler.SystemSubscription
 
   @type child_plan :: %{id: atom(), specs: [Supervisor.child_spec()]}
 
@@ -188,6 +202,7 @@ defmodule AlchemyCore.PluginLoader do
          :ok <- reject_missing_requirements(manifests),
          {:ok, ordered} <- order_manifests(manifests),
          :ok <- reject_duplicate_keys(ordered),
+         :ok <- reject_scheduled_id_collisions(ordered),
          :ok <- reject_duplicate_exclusive_keys(ordered),
          {:ok, children} <- normalize_children(ordered) do
       {:ok, snapshot(ordered, children)}
@@ -354,6 +369,9 @@ defmodule AlchemyCore.PluginLoader do
       registration.type == :event_handlers ->
         validate_event_handler(manifest, registration)
 
+      registration.type == :scheduled_systems ->
+        validate_scheduled_system(manifest, registration)
+
       true ->
         :ok
     end
@@ -370,6 +388,16 @@ defmodule AlchemyCore.PluginLoader do
 
       {:error, detail} ->
         {:error, error({:invalid_event_handler, detail}, [manifest.id], registration.key)}
+    end
+  end
+
+  defp validate_scheduled_system(manifest, registration) do
+    case SystemSubscription.validate_registration(registration) do
+      :ok ->
+        :ok
+
+      {:error, detail} ->
+        {:error, error({:invalid_scheduled_system, detail}, [manifest.id], registration.key)}
     end
   end
 
@@ -555,6 +583,28 @@ defmodule AlchemyCore.PluginLoader do
       {type, key, owners} -> {type, key, owners}
       _seen -> nil
     end
+  end
+
+  # A scheduled system's synthetic bus subscription must not take an
+  # ordinary event handler's id.
+  defp reject_scheduled_id_collisions(ordered) do
+    registrations = Enum.flat_map(ordered, fn {_app, manifest} -> manifest.registrations end)
+
+    handler_ids =
+      for %Registration{type: :event_handlers, owner: owner, key: key} <- registrations,
+          into: MapSet.new(),
+          do: {:plugin, owner, key}
+
+    Enum.find_value(registrations, :ok, fn
+      %Registration{type: :scheduled_systems, owner: owner, key: key} ->
+        bus_id = SystemSubscription.plugin_bus_id(owner, key)
+
+        if MapSet.member?(handler_ids, bus_id),
+          do: {:error, error({:invalid_scheduled_system, {:id_collision, bus_id}}, [owner], key)}
+
+      _other ->
+        nil
+    end)
   end
 
   # Validation has already accepted every :event_handlers metadata map.

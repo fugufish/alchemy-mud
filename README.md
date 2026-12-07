@@ -18,12 +18,11 @@ Core starts one `:one_for_one` supervisor in this order:
 4. `AlchemyCore.Notifier`
 5. `AlchemyCore.EventBus`
 6. `AlchemyCore.TickScheduler`
-7. `AlchemyCore.EntitySupervisor`
-8. `AlchemyCore.PluginSupervisor`
-9. `AlchemyCore.ConnectionSupervisor`
-10. `AlchemyCore.TcpListener`
-
-Several entries remain placeholders: Notifier (#4) and TickScheduler (#31).
+7. `AlchemyCore.TickScheduler.DispatchSupervisor`
+8. `AlchemyCore.EntitySupervisor`
+9. `AlchemyCore.PluginSupervisor`
+10. `AlchemyCore.ConnectionSupervisor`
+11. `AlchemyCore.TcpListener`
 
 ## Entities
 
@@ -539,6 +538,151 @@ The bus emits these events:
 `subscriber.disabled` metadata `crashes` is the crash count in the current
 window.
 
+## Tick scheduler and game loop
+
+`AlchemyCore.TickScheduler` is the in-process game loop. It wakes on a fixed
+monotonic interval and delivers one `:system_tick` event per eligible
+scheduled system through the event bus. It runs one simulation shard
+(`:default`) per VM; multi-node leadership and durable tick recovery are out
+of scope.
+
+### Cadence and options
+
+The interval comes from `config :alchemy_core, AlchemyCore.TickScheduler,
+interval_ms: 100`. `start_link/1` accepts these options:
+
+| Option | Default | Behavior |
+| --- | --- | --- |
+| `:interval_ms` | the configured value, `100` | Positive integer tick interval. |
+| `:clock` | `{AlchemyCore.TickScheduler.Clock.System, nil}` | `{module, state}` clock seam. |
+| `:name` | `AlchemyCore.TickScheduler` | Registered name; `nil` starts an unnamed isolated instance. |
+| `:dispatch_timeout_ms` | `5_000` | Positive timeout for one bus dispatch. |
+
+A clock module implements `monotonic_ms/1` and `send_at/4` and receives the
+same state for both. The production clock uses
+`System.monotonic_time(:millisecond)` and
+`Process.send_after(..., abs: true)`, so deadlines and payload times are
+monotonic, never wall-clock. Each wakeup handles only its current timer token,
+increments the tick number once, and anchors the next deadline to the previous
+intended deadline. A late wakeup skips every missed global slot, reports them
+once in skipped telemetry, and arms the first future slot; `game_time_ms`
+advances over those slots so it can exceed `number * interval_ms` while tick
+numbers stay contiguous.
+
+Tests measure a real-timer mean over 100 ticks within ±30%. That is a CI
+tolerance, not a per-tick service-level guarantee; virtual-clock deadlines
+are exact.
+
+### Events and scheduled systems
+
+A tick event is an `Alchemy.Event` with `type: :system_tick`,
+`schema_version: 1`, `source: {:tick_scheduler, :default}`, target
+`{:scheduled_system, id}`, and payload:
+
+| Key | Meaning |
+| --- | --- |
+| `number` | Tick number, starting at 1. |
+| `game_time_ms` | Intended elapsed shard time in milliseconds. |
+| `scheduled_at_ms` | Intended deadline in the clock's monotonic domain. |
+
+A system with divisor `d` is eligible on tick `n` when `rem(n, d) == 0`.
+Plugin manifests declare a system with a `:scheduled_systems` registration.
+The metadata keys are `:every` (positive integer divisor, default `1`) and
+`:config` (passed to `handle_event/2`, default `nil`); `module` must implement
+`Alchemy.EventHandler`. For example:
+
+```elixir
+%Alchemy.Plugin.Registration{
+  type: :scheduled_systems,
+  key: :decay,
+  owner: :my_plugin,
+  module: MyPlugin.Decay,
+  contract_version: Alchemy.Plugin.contract_version(),
+  metadata: %{every: 10, config: %{rate: 1}}
+}
+```
+
+Runtime systems use `AlchemyCore.TickScheduler.subscribe_system/2` with a
+spec containing a unique `:id`, `:module`, positive `:divisor` (default `1`),
+and optional `:config`; the same divisor is called `:every` in a manifest.
+`unsubscribe_system/2` removes a runtime system. Both accept the registered
+scheduler or an isolated instance. Only runtime systems can be unsubscribed;
+plugin systems follow manifest activation. Until an unsubscribed id's bus
+subscription has been removed, and its in-flight dispatch and any route
+cleanup have finished, subscribing that id again returns
+`{:error, {:draining, id}}`. While draining, the system gets no ticks
+and emits no skipped events, completion lag, or `:system, :failed` telemetry.
+A subscribe that loses a reservation race returns `{:error, :stale_reservation}`.
+If another system owns the id, the bus is reconciled to that owner's
+subscription; if no system owns it, the caller removes the subscription it
+just installed, again holding the id until that removal is done.
+
+### Skip and crash policy
+
+Each system has at most one delivery in flight and no pending tick queue. An
+eligible tick that cannot be delivered is withheld, never queued or replayed.
+Skipped telemetry reports one of:
+
+- `:busy` - the previous dispatch is still in flight;
+- `:cleanup_pending` - its route is being cleaned up or a cleanup retry is
+  outstanding;
+- `:reconciling` - the scheduler is restoring its runtime bus subscriptions;
+- `:dispatch_unavailable` - the dispatch supervisor cannot start a task.
+
+Draining systems receive no ticks and emit none of these skipped events.
+
+A non-eligible divisor tick has no outcome. Scheduler-generated pending
+messages stay bounded by `3 + 2 * active_system_count`: one cadence timer, at
+most one bus monitor notification and one bus-reconciliation retry, plus one
+task result and one monitor slot per system. The bound excludes external API
+calls.
+
+Each dispatch and cleanup runs in a temporary task under
+`AlchemyCore.TickScheduler.DispatchSupervisor`; a handler never runs in the
+scheduler. A dispatch past `dispatch_timeout_ms`, or a dispatch task that dies
+without a result, has its route stopped by a supervised cleanup task before
+the system is idle again, so stale work cannot run behind a newer tick. A
+failed teardown is retried every interval. A failed tick is not retried; the
+failure is reported and other systems keep ticking while the scheduler stays
+alive and keeps its numbering.
+
+### Telemetry
+
+| Event | Measurements | Metadata |
+| --- | --- | --- |
+| `[:alchemy, :tick_scheduler, :tick, :duration]` | `%{duration_ms: n}` | `%{shard: :default, tick_number: n}` |
+| `[:alchemy, :tick_scheduler, :tick, :lag]` | `%{lag_ms: n}` | `%{shard: :default, tick_number: n}`, plus `system_id` for a dispatch completion |
+| `[:alchemy, :tick_scheduler, :tick, :skipped]` | `%{count: n}` | `%{shard: :default, tick_number: n}`, plus `system_id` and `reason` for a withheld delivery |
+| `[:alchemy, :tick_scheduler, :system, :failed]` | `%{count: 1}` | `%{shard: :default, tick_number: n, system_id: id, reason: reason}` |
+
+Duration fires once per wakeup. Lag fires once per wakeup, including
+`lag_ms: 0` when on time, and once per dispatch completion with `system_id`;
+wakeup lag is `max(0, actual - intended)`, completion lag is `max(0,
+completion - scheduled_at_ms)`. Skipped fires once per withheld eligible
+delivery (`count` is 1) or once without `system_id` for missed global slots
+(`count` is the number of slots). Failed covers a dispatch error, timeout, or
+`:no_subscriber`. A system draining after unsubscribe emits no completion lag
+or `:system, :failed` telemetry for its in-flight work.
+
+The per-system lag event is emitted by the scheduler after it consumes the
+task result and its `:DOWN`, finishes any route cleanup, and clears busy, so
+it is also the "system is idle" signal.
+
+### Bus restart and scheduler restart
+
+If `AlchemyCore.EventBus.Subscriptions` restarts, the scheduler reconciles its
+runtime subscriptions in one task at a time; runtime ticks are withheld as
+`:reconciling` until they are restored. A runtime dispatch that finds no
+handler reports `:no_subscriber` and triggers reconciliation. Plugin systems
+are restored by `Subscriptions.init/1` from the plugin registry using the same
+synthetic `:event_handlers` registrations; the scheduler never rewrites plugin
+subscriptions.
+
+A scheduler restart resets the tick number and game time, so the next tick is
+number 1. Plugin systems are reloaded from the registry; runtime systems are
+not restored. Tick persistence is out of scope and belongs with durable
+delivery work (issue #22).
+
 ## Plugin migrations
 
 Plugins share `Alchemy.Repo` with core and define no repositories of their
@@ -639,3 +783,67 @@ _build/prod/rel/alchemy/bin/alchemy start
 The release needs `DB_PORT` in its environment and connects to `alchemy_dev`
 unless `POSTGRES_DB` is set. It also accepts `DB_HOST`, `POSTGRES_USER`, and
 `POSTGRES_PASSWORD` as described above.
+
+## Notifier queue
+
+`AlchemyCore.Notifier.enqueue(attrs, repo: repo)` commits a typed inbound
+command or outbound presentation message and returns
+`{:ok, %{id: id, route_key: route, sequence: sequence}}`, or `{:error, reason}`.
+The `repo:` option defaults to `Alchemy.Repo`. An inbound message supplies a
+nonempty `route_key`; an outbound message supplies a `session_id` and
+`session_incarnation`, from which the queue derives its route. Both supply an
+allowlisted `message_type`, JSON-compatible payload, and `schema_version: 1`.
+Apply the core database migrations before enqueueing; the application does not
+migrate at startup. For example, an inbound command can be queued with:
+
+```elixir
+AlchemyCore.Notifier.enqueue(%{
+  direction: :inbound,
+  route_key: "player:42",
+  message_type: :command,
+  payload: %{name: "look"},
+  schema_version: 1
+})
+```
+
+Inbound route keys cannot use the reserved `session:` prefix. The currently
+supported pairs are inbound `:command` and outbound `:presentation`. Payloads
+must be JSON-compatible maps.
+The default receiver dispatches inbound commands to `EventBus` and hands
+outbound presentation to `Connection.push/2`. A custom receiver uses
+`deliver(%AlchemyCore.Notifier.Delivery{}, arg)` and returns `:ok` only after
+acceptance, or `{:error, reason}`. The delivery struct contains the stable
+`id`, `direction`, `route_key`, `sequence`, `message_type`, `payload`,
+`schema_version`, `session_id`, and `incarnation`.
+
+Delivery is at least once: a lease can expire after acceptance but before its
+ack is stored. Consumers needing one logical effect must deduplicate by the
+stable message ID; inbound EventBus payloads include it as `queue_message_id`.
+Only the earliest nonterminal message on each route can be claimed. Other
+routes progress independently. A failed delivery retries with bounded
+exponential delay (up to 30 seconds) and reaches `dead_letter` after three
+chargeable attempts by default; terminal rows release the route. A closed
+outbound session postpones delivery without charging an attempt until its
+enqueue-time TTL expires (five minutes by default). A worker TTL can shorten
+that stamped TTL, but cannot extend it. An inbound route or bus restart also
+postpones without charging while the row is younger than five minutes; after
+that cap, failures consume attempts and can dead-letter. A replacement session
+incarnation has a separate route and never receives the old incarnation's
+queued message. `SessionRoutes` holds local monitored bindings, so v1 outbound
+workers must run on the node with those bindings.
+
+The Postgres table is authoritative. `LISTEN/NOTIFY` wakes workers promptly;
+regular polling recovers missed notifications, expired leases, and messages
+after listener reconnect. If Postgres is unavailable, enqueue returns a
+tagged database error and workers remain alive and keep polling. Message
+transition telemetry uses `[:alchemy, :notifier, :message, event]`, where
+`event` is `:claimed`, `:acked`, `:failed`, `:dead_lettered`, or `:expired`;
+each carries `%{count: 1}` and message ID, route, and sequence metadata.
+Calling `AlchemyCore.Notifier.metrics(repo: repo)` returns a snapshot and emits
+`[:alchemy, :notifier, :metrics]` on success. `queue_depth` counts pending
+(including delayed) and leased rows; `oldest_message_age_ms` measures the
+oldest of those rows using Postgres time, or zero when empty. `attempt_count`
+and `failure_count` sum persisted values over all retained rows;
+`dead_letter_count` counts rows currently in `dead_letter`. A failed scrape
+returns `{:error, :database_unavailable}` without a snapshot event. Retention
+of acknowledged rows is outside this queue's current scope.

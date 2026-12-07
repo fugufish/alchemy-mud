@@ -8,6 +8,8 @@ config :alchemy_core, ecto_repos: [Alchemy.Repo]
 
 config :alchemy_runtime, :plugins, []
 
+config :alchemy_core, AlchemyCore.TickScheduler, interval_ms: 100
+
 config :alchemy_core, AlchemyCore.TcpListener,
   transport: AlchemyCore.Transport.ThousandIsland,
   # Bound stalled writes to 5 s while normal final output can still drain.
