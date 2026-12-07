@@ -21,11 +21,17 @@ Sources: issue #46 (scope, exclusions, AC1–AC4), the approved `qa-plan.md`@`2b
 
 **Scope.** Build a new library plugin app, `apps/alchemy_calendar`, containing a manifest, one plugin-owned migration, an Ecto schema, a validation/revision context and a pure conversion module. Out of scope: live world clock, rebase, moons, leap rules, area mapping, and any runtime process. The schema must have no column or required field for these. The app has no `mod:`, no children, no registrations, no Repo of its own and no scheduler. It uses `Alchemy.Repo`.
 
-**Release enablement — TBD (pending controller decision).** Two things are settled:
-- Task 2 adds exactly one line to root `mix.exs`: `alchemy_calendar: :load` in the `alchemy` release's `applications`, after `alchemy_core`. That ships the app and its `priv/repo/migrations`. Keep it to that single line so a conflict with sibling worktrees (T42/T43/T52/T55/T6) is a trivial line-union.
-- The committed `config :alchemy_runtime, :plugins, []` stays unchanged, so `plugin_list_test.exs` stays valid.
+**Release registration and enablement (user decision).**
+- **Ship it.** Task 2 adds exactly one line to root `mix.exs`: `alchemy_calendar: :load` in the `alchemy` release's `applications`, after `alchemy_core`. That ships the app and its `priv/repo/migrations` without starting anything. Keep it to that single line so a conflict with sibling worktrees (T42/T43/T52/T55/T6) is a trivial line-union.
+- **Off by default.** The committed `config :alchemy_runtime, :plugins, []` stays unchanged, so `plugin_list_test.exs` stays valid.
+- **Enable at runtime.** AC1's "configured plugin" means `:alchemy_runtime, :plugins` contains `:alchemy_calendar` at runtime. In tests, that is `Application.put_env(:alchemy_runtime, :plugins, [:alchemy_calendar])`, exactly as `release_migrate_test.exs` does for the fixture plugin.
+- **No `ALCHEMY_PLUGINS` here.** Do not add `ALCHEMY_PLUGINS` and do not touch `config/runtime.exs`: issue #53 ("Prod composition and smoke") owns both. The only shared-config edit in this task is the release line above. Array storage needs no `config/config.exs` edit.
+- **Deploy step.** Migrations never run at boot. With the plugin enabled, run `bin/alchemy eval "Alchemy.Release.migrate()"` before `bin/alchemy start`. Document this in a new plugin-local `apps/alchemy_calendar/README.md`, not the shared root README:
+  - what the plugin provides, and that it starts no processes
+  - how to enable it through `:alchemy_runtime, :plugins` (`ALCHEMY_PLUGINS` will arrive with #53)
+  - the migrate-before-start step
 
-Still open: how the release enables the plugin at deploy time. The user chose an `ALCHEMY_PLUGINS` environment variable read in `config/runtime.exs`, but issue #53 ("Prod composition and smoke") already owns `ALCHEMY_PLUGINS` with its own semantics. The controller is confirming how T46 should handle that. Until then, this plan does not specify any `config/runtime.exs` edit, `ALCHEMY_PLUGINS` parsing test, release-level S1/S2 test, or README deploy note. These get added when the decision arrives. The tasks below mark where they go.
+Rejected: adding `ALCHEMY_PLUGINS` parsing in this task. It would collide with #53's semantics in the same shared file.
 
 **Storage shape (decision).** Use one table, `calendar_revisions`, with one row per `(world_id, revision)`. Store list-valued fields as **Postgres arrays, not JSONB**:
 
@@ -128,7 +134,7 @@ Three waves. Wave 1 (Task 1) writes every failing test, the app's `mix.exs` and 
 **Tier:** pool
 **Wave:** 1
 **Depends on:** none
-**Files:** apps/alchemy_calendar/mix.exs, apps/alchemy_calendar/test/test_helper.exs, apps/alchemy_calendar/test/support/calendar_fixtures.ex, apps/alchemy_calendar/test/manifest_test.exs, apps/alchemy_calendar/test/migration_test.exs, apps/alchemy_calendar/test/conversion_test.exs, apps/alchemy_calendar/test/definition_validation_test.exs, apps/alchemy_calendar/test/revision_lock_test.exs
+**Files:** apps/alchemy_calendar/mix.exs, apps/alchemy_calendar/test/test_helper.exs, apps/alchemy_calendar/test/support/calendar_fixtures.ex, apps/alchemy_calendar/test/manifest_test.exs, apps/alchemy_calendar/test/migration_test.exs, apps/alchemy_calendar/test/release_test.exs, apps/alchemy_calendar/test/conversion_test.exs, apps/alchemy_calendar/test/definition_validation_test.exs, apps/alchemy_calendar/test/revision_lock_test.exs
 **Covers:** S1, S2, S3, S4, S5, S6, S7, S8, S9, S10, S11, S12, S13
 
 **App skeleton.** `mix.exs` copies the fixture plugin's, with these differences:
@@ -159,12 +165,32 @@ Create no `lib/` modules. `test_helper.exs` follows the rescue pattern in Test d
   - No registered process name starting with `AlchemyCalendar` exists, and the `:ecto_repos` of `:alchemy_calendar` is unset.
   - Release registration: parse root `mix.exs` with `Code.string_to_quoted!`, find the `defp releases` body, `Code.eval_quoted` it, and assert `releases[:alchemy][:applications][:alchemy_calendar] == :load`.
   - `Application.get_env(:alchemy_runtime, :plugins) == []`.
-  - *Release-level test: TBD with the enablement decision.*
+  - Release-level coverage is in `release_test.exs` (S1/S2 release check below).
 - **S2** `migration_test.exs` (fixture sandbox pattern):
   - `Alchemy.Repo.config()[:port]` equals `DB_PORT`.
   - `schema_migrations` contains core baseline `20261204000000` and the calendar version `20261207004600`.
   - `calendar_revisions` exists, and its unique index on `(world_id, revision)` exists (query `pg_indexes`).
-  - *Release-level migrate check: TBD with the enablement decision.*
+- **S1/S2 release check** `release_test.exs`: a copy of `apps/alchemy_runtime/test/release_migrate_test.exs`'s structure (`async: false`, `@moduletag timeout: 300_000`, `refuse_remote!`, `recreate_database!`, `quote_ident`), with these values:
+  - release `alchemy`, binary `_build/prod/rel/alchemy/bin/alchemy`
+  - database `alchemy_calendar_release`
+  - `RELEASE_NODE` `alchemy_calendar_release_<DB_PORT>`
+  - the same `MIX_ENV=prod` and DB env list. `MUD_PORT` is inherited from the parent env because `runtime.exs` requires it, and `DB_PORT` is never hard-coded.
+
+  Run `mix release alchemy --overwrite` from the umbrella root. Then `bin/alchemy eval` an expression that does the following, never boots the application and never binds `MUD_PORT`:
+  1. `Application.load(:alchemy_runtime)`
+  2. `Application.put_env(:alchemy_runtime, :plugins, [:alchemy_calendar])`
+  3. `Alchemy.Release.migrate()`
+  4. Collect `AlchemyCore.PluginLoader.load(AlchemyCore.Migrator.configured_plugins())`, `AlchemyCore.Migrator.sources(...)`, `Alchemy.Release.migrations()`, `Application.spec(:alchemy_calendar, :mod)`, `Process.whereis(Alchemy.Repo)`, and the registered names that start with `AlchemyCalendar`.
+  5. Print the collected values as `CALENDAR:` + Base64 of `term_to_binary`.
+
+  Then assert:
+  - The loader snapshot has `:calendar` in `ids` with `%{id: :calendar, specs: []}` in `children`, and no `:calendar`-owned registrations.
+  - The `:calendar` migration source path matches `~r{_build/prod/rel/alchemy/lib/alchemy_calendar-[^/]+/priv/repo/migrations\z}`.
+  - `20261207004600` is `:up` with owner `:calendar`, and the core baseline is `:up`.
+  - `mod == []`, `Process.whereis(Alchemy.Repo) == nil` after migrate (`with_repo` stopped its temporary repo), and no `AlchemyCalendar*` registered names. Together these mean no new Repo or scheduler.
+  - From the test process, a short-lived `Postgrex` connection to `alchemy_calendar_release` finds `to_regclass('calendar_revisions')` non-null.
+
+  This test is red until Task 2 adds the release line, the manifest and the migration.
 - **S3**: convert minute 0 with `definition()`: year 1, month 1 `"Frost"`, day 1, `day_of_year` 1, weekday `"One"`/0, season `"Cold"`, holiday `nil`, phase `:night`, hour 0, minute 0. Convert minute 98: day index 2 (`Frost` 3), minute-of-day 18, hour 1, minute 8, phase `:day`, weekday `"Three"`. With `definition(seasons: [])`, minute 0 has `season: nil`.
 - **S4**:
   - Month edge: day index 2 → `Frost` 3, and day index 3 → `Thaw` 1.
@@ -206,7 +232,8 @@ Verify that each test fails for its own reason (missing module, missing table, w
 **Covers:** S1, S2
 
 - **Manifest.** Implement it exactly as in Interfaces, with `@behaviour Alchemy.Plugin`.
-- **Release line.** Add `alchemy_calendar: :load` to the `alchemy` release in root `mix.exs`. That is the only root edit. Do not edit `config/config.exs`: array storage needs no JSON-library config. The enablement edits (`config/runtime.exs`, README, release-level test) are TBD and are not part of this task yet.
+- **Release line.** Add `alchemy_calendar: :load` to the `alchemy` release in root `mix.exs`. That is the only shared-file edit. Do not edit `config/config.exs`, `config/runtime.exs` or the root `README.md`.
+- **Plugin README.** Write `apps/alchemy_calendar/README.md` as described in Release registration and enablement. Keep it short.
 - **Migration.** `AlchemyCalendar.Repo.Migrations.CreateCalendarRevisions` creates the table per Storage shape, with array defaults `'{}'`, `CHECK` constraints `hours_per_day > 0`, `minutes_per_hour > 0` and `revision > 0`, and a unique index on `[:world_id, :revision]`. It is reversible with `change/0`.
 - **Schema.** Stored fields, virtual `months`/`seasons`/`holidays`, and `timestamps(type: :utc_datetime_usec)`. Implement the pure `hydrate/1` and `to_storage/1` round trip, with no validation logic.
 
