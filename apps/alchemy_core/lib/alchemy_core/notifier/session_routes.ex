@@ -2,18 +2,19 @@ defmodule AlchemyCore.Notifier.SessionRoutes do
   @moduledoc """
   Local bindings from an exact `{session_id, incarnation}` to a connection pid.
 
-  `bind/3` replaces any previous connection for that same pair. Binding a new
-  incarnation of a session drops every other binding of that session and marks
-  every retained identity for that session superseded, including a connection
-  that already unbound: the newest bind wins. A connection pid's incarnation
-  is fixed for the pid's whole life. The identity and its monitor stay after
-  `unbind` and after a newer incarnation drops the binding. Binding that pid
-  to a different pair returns `{:error, :already_bound}` and changes nothing.
-  A pid that unbound itself may bind its original pair again until a newer
-  incarnation of that session is bound. A superseded pid may not: any later
-  bind, including its original pair, returns `{:error, :superseded}` and does
-  not evict the newer incarnation. The identity is cleared only when the pid
-  exits.
+  `bind/3` replaces any previous connection for that same pair and marks that
+  previous holder superseded. A repeat bind by the current holder stays
+  idempotent. Binding a new incarnation of a session drops every other
+  binding of that session and marks every retained identity for that session
+  superseded, including a connection that already unbound: the newest bind
+  wins. A connection pid's incarnation is fixed for the pid's whole life. The
+  identity and its monitor stay after `unbind` and after another connection
+  takes the session. Binding that pid to a different pair returns
+  `{:error, :already_bound}` and changes nothing. A pid that unbound itself
+  may bind its original pair again until another connection binds that
+  session. A superseded pid may not: any later bind, including its original
+  pair, returns `{:error, :superseded}` and does not evict the holder. The
+  identity is cleared only when the pid exits.
 
   `unbind/2` removes the active pair only when the caller is the bound
   connection, so a delayed unbind from a replaced connection leaves the
@@ -27,8 +28,9 @@ defmodule AlchemyCore.Notifier.SessionRoutes do
   still-live connection may receive a message of its own incarnation that was
   already in flight. It can never receive another incarnation's message.
   Connections must close promptly when superseded. A dead pid returns
-  `{:error, :closed}`, which delivery treats as a non-chargeable
-  `:closed_session`.
+  `{:error, :closed}`, which outbound delivery postpones as a non-chargeable
+  `:closed_session`. The same error on an inbound delivery is a charged
+  failure.
 
   The registry lives on one node. In v1 the outbound worker pool runs on this
   same node, where these bindings exist. A second delivery node is unsupported.
@@ -53,17 +55,17 @@ defmodule AlchemyCore.Notifier.SessionRoutes do
   def init(_), do: {:ok, %{bindings: %{}, identities: %{}, monitors: %{}}}
 
   @impl true
-  def handle_call({:bind, {session_id, incarnation} = key, pid}, _from, state)
+  def handle_call({:bind, {session_id, _incarnation} = key, pid}, _from, state)
       when is_pid(pid) do
     case Map.get(state.identities, pid) do
       {:superseded, _key} ->
         {:reply, {:error, :superseded}, state}
 
       {:current, ^key} ->
-        {:reply, :ok, state |> drop_session(session_id, incarnation) |> put_binding(key, pid)}
+        {:reply, :ok, state |> drop_session(session_id, pid) |> put_binding(key, pid)}
 
       nil ->
-        {:reply, :ok, state |> drop_session(session_id, incarnation) |> track(key, pid)}
+        {:reply, :ok, state |> drop_session(session_id, pid) |> track(key, pid)}
 
       {:current, _other} ->
         {:reply, {:error, :already_bound}, state}
@@ -95,10 +97,10 @@ defmodule AlchemyCore.Notifier.SessionRoutes do
     end
   end
 
-  defp drop_session(state, session_id, new_incarnation) do
+  defp drop_session(state, session_id, holder) do
     state
     |> drop_session_bindings(session_id)
-    |> supersede_other_identities(session_id, new_incarnation)
+    |> supersede_other_identities(session_id, holder)
   end
 
   defp drop_session_bindings(state, session_id) do
@@ -108,11 +110,15 @@ defmodule AlchemyCore.Notifier.SessionRoutes do
     end)
   end
 
-  # Includes pids that unbound earlier and so have no active binding to drop.
-  defp supersede_other_identities(state, session_id, new_incarnation) do
+  # Skip the pid taking the binding. Every other retained identity for this
+  # session is superseded, including the previous holder of the same pair and
+  # pids that unbound earlier.
+  defp supersede_other_identities(state, session_id, holder) do
     Enum.reduce(state.identities, state, fn
-      {pid, {:current, {^session_id, incarnation}}}, state
-      when incarnation != new_incarnation ->
+      {^holder, _identity}, state ->
+        state
+
+      {pid, {:current, {^session_id, _incarnation}}}, state ->
         mark_superseded(state, pid)
 
       {_pid, _identity}, state ->

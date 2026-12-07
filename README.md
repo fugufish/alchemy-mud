@@ -23,7 +23,7 @@ Core starts one `:one_for_one` supervisor in this order:
 9. `AlchemyCore.ConnectionSupervisor`
 10. `AlchemyCore.TcpListener`
 
-Several entries remain placeholders: Notifier (#4) and TickScheduler (#31).
+Several entries remain placeholders: TickScheduler (#31).
 
 ## Entities
 

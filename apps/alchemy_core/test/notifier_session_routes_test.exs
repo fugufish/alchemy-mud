@@ -138,6 +138,18 @@ defmodule AlchemyCore.NotifierSessionRoutesTest do
     assert :error = SessionRoutes.lookup(session_id, "b")
   end
 
+  test "a replaced holder of the same pair cannot steal the route back", %{
+    session_id: session_id
+  } do
+    pid1 = start_conn()
+    pid2 = start_conn()
+
+    assert :ok = SessionRoutes.bind(session_id, "i", pid1)
+    assert :ok = SessionRoutes.bind(session_id, "i", pid2)
+    assert {:error, :superseded} = SessionRoutes.bind(session_id, "i", pid1)
+    assert {:ok, ^pid2} = SessionRoutes.lookup(session_id, "i")
+  end
+
   test "a superseded connection cannot reclaim its original pair", %{session_id: session_id} do
     pid1 = start_conn()
     pid2 = start_conn()

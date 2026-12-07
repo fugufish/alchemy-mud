@@ -23,9 +23,11 @@ defmodule AlchemyCore.Notifier.Delivery do
   superseded but still-live connection may receive a message of its own
   incarnation that was already in flight. It can never receive another
   incarnation's message. Connections must close promptly when superseded.
-  `Connection.push/2` returns `{:error, :closed}` for a dead pid, and that
-  result is a non-chargeable `{:error, :closed_session}`. A missing binding
-  is the same error.
+  `Connection.push/2` returns `{:error, :closed}` for a dead pid. That outbound
+  result is a non-chargeable `{:error, :closed_session}`, as is a missing
+  binding. An inbound delivery that returns `{:error, :closed_session}` is a
+  charged failure: inbound rows have no TTL, so postponing that error would
+  retry forever.
   """
   alias AlchemyCore.Notifier.SessionRoutes
 

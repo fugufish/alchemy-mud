@@ -59,8 +59,9 @@ defmodule AlchemyCore.Notifier.Poller do
 
   @impl true
   def handle_info(:tick, state) do
+    state = drain(state, true)
     Process.send_after(self(), :tick, state.opts[:poll_interval_ms])
-    {:noreply, drain(state, true)}
+    {:noreply, state}
   end
 
   def handle_info(:drain, state), do: {:noreply, drain(state, false)}

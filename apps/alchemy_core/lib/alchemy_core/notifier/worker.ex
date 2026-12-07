@@ -93,8 +93,11 @@ defmodule AlchemyCore.Notifier.Worker do
           updated -> Poller.emit(:acked, updated)
         end
 
-      {:returned, {:error, :closed_session}} ->
+      {:returned, {:error, :closed_session}} when row.direction == "outbound" ->
         Store.postpone(repo, row.id, row.lease_owner, opts[:retry_base_ms])
+
+      {:returned, {:error, :closed_session}} ->
+        fail(repo, row, :closed_session, opts)
 
       {:returned, {:error, reason}} ->
         if postpone?(row, reason) do

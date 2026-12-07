@@ -5,6 +5,13 @@ defmodule AlchemyCore.NotifierDeadLetterTest.Receiver do
   end
 end
 
+defmodule AlchemyCore.NotifierDeadLetterTest.ClosedSessionReceiver do
+  def deliver(delivery, parent) do
+    send(parent, {:closed_session, delivery.id})
+    {:error, :closed_session}
+  end
+end
+
 defmodule AlchemyCore.NotifierDeadLetterTest.RouteDownReceiver do
   def deliver(delivery, parent) do
     send(parent, {:route_down_attempt, delivery.id})
@@ -48,6 +55,34 @@ defmodule AlchemyCore.NotifierDeadLetterTest do
 
     assert_receive {:delivery_failed, later_id}, 5_000
     assert later_id == later.id
+  end
+
+  test "an inbound closed session charges a failure instead of postponing" do
+    result = enqueue_inbound(unique_route())
+
+    notifier =
+      start_notifier(
+        name: {:via, Registry, {AlchemyCore.Registry, {__MODULE__, make_ref()}}},
+        poll_interval_ms: 75,
+        lease_ms: 10_000,
+        receiver_timeout_ms: 5_000,
+        retry_base_ms: 30_000,
+        receiver: {__MODULE__.ClosedSessionReceiver, self()}
+      )
+
+    assert_receive {:closed_session, id}, 5_000
+    assert id == result.id
+    AlchemyCore.Notifier.pause(notifier)
+
+    assert_eventually(fn ->
+      case Repo.query!(
+             "SELECT state, attempts, failure_count, postponements FROM notifier_messages WHERE id = $1",
+             [result.id]
+           ) do
+        %{rows: [["pending", 1, 1, 0]]} -> true
+        _ -> false
+      end
+    end)
   end
 
   test "a young route-down delivery is postponed without charging an attempt" do
