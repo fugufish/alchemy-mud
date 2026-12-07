@@ -38,11 +38,11 @@ Rejected: adding `ALCHEMY_PLUGINS` parsing in this task. It would collide with #
 | Column | Type | Notes |
 |---|---|---|
 | `id` | bigserial PK | |
-| `world_id` | `text` not null | Opaque. Valid UTF-8 (`String.valid?/1`), nonblank after trim, ≤ 255 bytes. Never parsed. |
+| `world_id` | `text` not null | Opaque. Must be valid UTF-8 (`String.valid?/1`), not blank (empty or only whitespace), and ≤ 255 bytes. Stored **verbatim, not trimmed**, and never parsed. |
 | `revision` | `integer` not null | ≥ 1, assigned by the context. Unique index `(world_id, revision)`. |
 | `hours_per_day`, `minutes_per_hour` | `integer` not null | DB `CHECK (> 0)` as a backstop. |
-| `month_names` `text[]`, `month_days` `integer[]` | not null | Parallel arrays in month order. |
-| `weekdays` | `text[]` not null | Ordered cycle. |
+| `month_names` `text[]`, `month_days` `integer[]` | not null, no default | Parallel arrays in month order. |
+| `weekdays` | `text[]` not null, no default | Ordered cycle. |
 | `season_names` `text[]`, `season_start_days` `integer[]`, `season_end_days` `integer[]` | not null default `'{}'` | Parallel, sorted by start day. |
 | `holiday_names` `text[]`, `holiday_months` `integer[]`, `holiday_days` `integer[]` | not null default `'{}'` | Parallel. |
 | `dawn_start`, `day_start`, `dusk_start`, `night_start` | `integer` not null | Minute-of-day. |
@@ -51,7 +51,7 @@ Rejected: adding `ALCHEMY_PLUGINS` parsing in this task. It would collide with #
 
 Rejected: JSONB with `embeds_many`. Postgrex and `ecto_sql` pick their JSON library through `Application.compile_env(:postgrex, :json_library, Jason)`, and `jason` is not a dependency. Using JSONB would mean adding `config :postgrex, :json_library, JSON` to the shared `config/config.exs` and force-recompiling `postgrex` and `ecto_sql` in every checkout, in CI and in release builds. I could not verify that this recompile happens automatically. Arrays need no JSON library and no shared-config edit. Also rejected: separate child tables, which add multi-row writes and orphan risk without any query need.
 
-**In-memory shape.** `AlchemyCalendar.Definition` has the stored array fields above plus three **virtual** fields: `months` (`[%Month{name, days}]`), `seasons` (`[%Season{name, start_day, end_day}]`) and `holidays` (`[%Holiday{name, month, day}]`). `Month`, `Season` and `Holiday` are plain structs, not Ecto schemas. `Definition.hydrate/1` builds the virtual lists from the arrays. `Definition.to_storage/1` turns the virtual lists back into array-field values. Both are pure. Conversion reads only the virtual lists plus `weekdays`, `hours_per_day`, `minutes_per_hour`, the phase fields, `world_id` and `revision`. Every context read returns a hydrated struct.
+**In-memory shape.** `AlchemyCalendar.Definition` has the stored array fields above plus three **virtual** fields: `months` (`[%Month{name, days}]`), `seasons` (`[%Season{name, start_day, end_day}]`) and `holidays` (`[%Holiday{name, month, day}]`). `Month`, `Season` and `Holiday` are plain structs, not Ecto schemas. `Definition.hydrate/1` builds the virtual lists from the arrays. `Definition.to_storage/1` turns the virtual lists back into array-field values. Both are pure. `hydrate/1` raises `ArgumentError` if a group of parallel arrays has unequal lengths. Such a row is corrupt, so failing loudly is correct. Conversion reads only the virtual lists plus `weekdays`, `hours_per_day`, `minutes_per_hour`, the phase fields, `world_id` and `revision`. Every context read returns a hydrated struct.
 
 **Accepted input shapes (decision).** The `attrs` passed to `create_revision/2` and `update_revision/2` is a map with atom or string keys (not mixed in one map). Its lists accept:
 - `months`: `{name, days}` tuples, or maps with atom or string keys `name` and `days`
@@ -59,7 +59,7 @@ Rejected: JSONB with `embeds_many`. Postgrex and `ecto_sql` pick their JSON libr
 - `holidays`: `{name, month, day}` tuples, or maps with keys `name`, `month` and `day`
 - `weekdays`: a list of strings
 
-Task 3 normalizes each entry into its struct before validation. An entry with any other shape is a field error on that list (`:months`, `:seasons` or `:holidays`) with `index:` metadata. Integers must be integers; strings are not coerced to numbers.
+Task 3 normalizes each entry into its struct before validation. An entry with any other shape is a field error on that list (`:months`, `:seasons` or `:holidays`) with `index:` metadata. Integers must be integers; strings are not coerced to numbers. List fields are therefore never passed through `cast/3` or `Ecto.Type.cast`, because `{:array, :integer}` casting would turn `"1"` into `1`. Task 3 normalizes entries into structs, checks `is_integer/1` and `is_binary/1` itself, and writes the array fields with `put_change/3` from `Definition.to_storage/1`. Only the scalar fields go through `cast/3`. Even there, a string such as `"4"` for `hours_per_day` is rejected: check the raw param with `is_integer/1` before casting.
 
 **Edge conventions (decision).**
 - **Calendar origin.** Game minute 0 is year 1, month 1, day 1, 00:00, and its weekday is `weekdays[0]`. Years, months and days are 1-based. `hour`, `minute` and the weekday index are 0-based.
@@ -91,7 +91,7 @@ Task 3 normalizes each entry into its struct before validation. An entry with an
 
 Cross-field checks (seasons, holidays, phase range) run only when the fields they depend on are valid. That avoids cascades of misleading errors.
 
-**"Used" marking (decision).** `used_at` is nil until `AlchemyCalendar.mark_used/1` sets it. That call is a single `Repo.update_all` of `used_at = now()` `WHERE id = ? AND used_at IS NULL`. It does not touch `updated_at`, and it is idempotent: marking an already-used revision returns it unchanged. It works standalone or inside a caller's `Repo.transaction`. It is the hook the later live-clock feature will call. Tests use it to simulate use (S12/S13). Rejected: deriving "used" from a clock or world table, which do not exist yet.
+**"Used" marking (decision).** `used_at` is nil until `AlchemyCalendar.mark_used/1` sets it. That call is a single `Repo.update_all` of `used_at = now()` `WHERE id = ? AND used_at IS NULL`, using `select:` to return the updated row. It does not touch `updated_at`. If the update returns `{1, [row]}`, return the hydrated row. If it returns `{0, _}`, re-read by `id`. An existing row means it was already used: return it hydrated and unchanged, with the same `used_at` and `updated_at`. A missing row returns `{:error, :not_found}`. Marking an already-used revision is therefore idempotent. It works standalone or inside a caller's `Repo.transaction`. It is the hook the later live-clock feature will call. Tests use it to simulate use (S12/S13). Rejected: deriving "used" from a clock or world table, which do not exist yet.
 
 **Note for the next feature (live clock).** The live clock must call `mark_used/1` inside the same transaction that first commits clock state referencing a revision. Otherwise a concurrent `update_revision/2` can edit a revision that a committed clock already uses.
 
@@ -100,7 +100,7 @@ Cross-field checks (seasons, holidays, phase range) run only when the fields the
 - A missing row calls `Repo.rollback(:not_found)`.
 - A changeset error calls `Repo.rollback(changeset)`.
 
-An unused revision can be edited in place, through the same validation. `world_id`, `revision` and `used_at` are never cast. `create_revision/2` runs in one transaction and creates the next revision number for the world (`max + 1`, or 1), whether or not earlier revisions are used. A concurrent create that races on the unique index returns `{:error, changeset}` with an error on `:revision`. Existing rows are never touched by create.
+An unused revision can be edited in place, through the same validation. `world_id`, `revision` and `used_at` are never cast. `create_revision/2` runs in one transaction and creates the next revision number for the world (`max + 1`, or 1), whether or not earlier revisions are used. A concurrent create that races on the unique index returns `{:error, changeset}` with an error on `:revision`. The index name is `:calendar_revisions_world_id_revision_index`, written explicitly in both the migration (`unique_index(..., name:)`) and `unique_constraint(:revision, name:)`. Existing rows are never touched by create.
 
 **Interfaces (pin before Task 1).**
 
@@ -111,15 +111,21 @@ An unused revision can be edited in place, through the same validation. `world_i
 | `AlchemyCalendar.changeset(definition, attrs)` | Normalizes the input shapes, validates the non-identity fields, and puts the storage arrays (create and in-place update). |
 | `AlchemyCalendar.create_revision(world_id, attrs)` | `{:ok, %Definition{revision: n}}` (hydrated) or `{:error, %Ecto.Changeset{}}`. Transactional: one row or none. |
 | `AlchemyCalendar.update_revision(%Definition{}, attrs)` | `{:ok, %Definition{}}`, `{:error, %Ecto.Changeset{}}`, `{:error, :revision_in_use}`, or `{:error, :not_found}`. |
-| `AlchemyCalendar.mark_used(%Definition{})` | `{:ok, %Definition{used_at: %DateTime{}}}` or `{:error, :not_found}`. `updated_at` is unchanged. |
+| `AlchemyCalendar.mark_used(%Definition{})` | `{:ok, %Definition{used_at: %DateTime{}}}` (hydrated) or `{:error, :not_found}`. `updated_at` is unchanged. A repeat call returns the same `used_at`. |
 | `AlchemyCalendar.get_revision(world_id, revision)` | A hydrated `%Definition{}` or `nil`. |
 | `AlchemyCalendar.Conversion.convert(%Definition{}, instant)` | Pure. It does not read the Repo, the clock or process state. Returns `{:ok, %AlchemyCalendar.Moment{}}`, `{:error, :negative_instant}` for a negative integer, or `{:error, :invalid_instant}` for a non-integer (float, string, nil). Assumes a hydrated definition that passed `changeset/2`. |
 | `%AlchemyCalendar.Moment{}` | Exactly these fields: `instant`, `world_id`, `revision`, `year`, `month` (1-based index), `month_name`, `day` (1-based), `day_of_year` (1-based), `weekday` (name), `weekday_index` (0-based), `season` (name or `nil`), `holiday` (name or `nil`), `phase` (`:dawn` / `:day` / `:dusk` / `:night`), `hour` (0-based), `minute` (0-based), and `minute_of_day`. |
 
 **Test discipline.**
-- All DB tests are `async: false` and check out `Alchemy.Repo` from the sandbox in `setup`. Conversion-only tests may be `async: true`.
+- All DB tests are `async: false` and check out `Alchemy.Repo` from the sandbox in `setup`. Conversion-only tests may be `async: true`. The exception is `release_test.exs`, which does **not** check out the sandbox: it uses its own short-lived `Postgrex` connections to a separate database.
+- `release_test.exs` and `apps/alchemy_runtime/test/release_smoke_test.exs` both write `_build/prod/rel/alchemy`, so they must never run at the same time. Both are `async: false`, and the umbrella `mix test` runs app suites one after another. Do not run the `alchemy_runtime` and `alchemy_calendar` suites in parallel OS processes, for example two concurrent `mix test` invocations or a parallel QA split.
 - Tests and support must reach not-yet-written modules through `Module.concat`, `struct/2` and `apply/3`, so that `mix compile --warnings-as-errors` stays clean in `:test` and `:prod`.
-- The app's `test_helper.exs` must still reach `ExUnit.start()` when the manifest module or migration does not exist yet, so each test fails individually for its own reason. Wrap `setup_database!` in `try/rescue`. On rescue, print the exception with `IO.warn` and set `Ecto.Adapters.SQL.Sandbox.mode(Alchemy.Repo, :manual)` explicitly.
+- The app's `test_helper.exs` must still reach `ExUnit.start()` when the manifest module or migration does not exist yet, so each test fails individually for its own reason. Wrap `setup_database!` in `try/rescue`, and match on the exception:
+- Re-raise environment-safety failures and stop the suite. These are a `RuntimeError` whose message is `"refusing non-local database host"` or `"Alchemy.Repo pool must be Ecto.Adapters.SQL.Sandbox"`.
+- Warn and continue only for the expected "not built yet" failures: an `AlchemyCore.Migrator.Error` whose reason is `{:plugin_load, _}` (missing or undefined manifest module). Print it with `IO.warn` and set `Ecto.Adapters.SQL.Sandbox.mode(Alchemy.Repo, :manual)` explicitly.
+- Re-raise anything else.
+
+A missing migration directory needs no rescue, because the default source is skipped.
 - Run from the worktree with `.env.worktree` sourced: `mix test` in `apps/alchemy_calendar`, the umbrella `mix test`, `mix compile --warnings-as-errors`, and `mix format --check-formatted`. Never hard-code `DB_PORT`.
 - The pre-PR QA run of `mix test` is the controller's later `qa` dispatch.
 
@@ -171,6 +177,7 @@ Create no `lib/` modules. `test_helper.exs` follows the rescue pattern in Test d
   - `schema_migrations` contains core baseline `20261204000000` and the calendar version `20261207004600`.
   - `calendar_revisions` exists, and its unique index on `(world_id, revision)` exists (query `pg_indexes`).
 - **S1/S2 release check** `release_test.exs`: a copy of `apps/alchemy_runtime/test/release_migrate_test.exs`'s structure (`async: false`, `@moduletag timeout: 300_000`, `refuse_remote!`, `recreate_database!`, `quote_ident`), with these values:
+  - no sandbox checkout, and never run concurrently with `release_smoke_test` (see Test discipline)
   - release `alchemy`, binary `_build/prod/rel/alchemy/bin/alchemy`
   - database `alchemy_calendar_release`
   - `RELEASE_NODE` `alchemy_calendar_release_<DB_PORT>`
@@ -202,16 +209,22 @@ Create no `lib/` modules. `test_helper.exs` follows the rescue pattern in Test d
 - **S5**: for each boundary `b` in dawn/day/dusk/night, the phase at `b - 1` and at `b` (night→dawn→day→dusk→night). Minutes 39 (last minute of day 1) and 40 (day 2, minute 0) are `:night`; minute 44 is `:night` and 45 is `:dawn`.
 - **S6**: two converts of the same instant on the same struct are `==`; convert a large instant (e.g. 10_000_007) twice.
 - **S7–S11** `definition_validation_test.exs`: each invalid variant of `valid_attrs` passed to `create_revision("w-val", attrs)` returns `{:error, %Ecto.Changeset{}}` with the error location pinned in Global constraints, and `revision_count() == 0` afterwards. The variants:
-  - zero `hours_per_day`; `minutes_per_hour: -1`; a month with 0 days and one with -2 days (`:months`, `index: 1, field: :days`); `months: []`
+  - zero `hours_per_day`; `minutes_per_hour: -1`; two separate cases, each with exactly one invalid month in the middle: `Thaw` with 0 days, then `Thaw` with -2 days. Each has exactly one `:months` error, with `index: 1, field: :days`; `months: []`; integer-as-string inputs `hours_per_day: "4"` (on `:hours_per_day`) and a month `{"Thaw", "2"}` (on `:months`, `index: 1`), which prove there is no coercion
   - `weekdays: []`
   - a seasons gap (`{1,3},{5,9}`); an overlap (`{1,4},{4,9}`)
   - holiday `{2, 3}` (`Thaw` has 2 days); holiday month 4 (no such month); two holidays on `{3, 2}` (rejected, `index: 1`)
   - `dusk_start: 8` (before `day_start` 10, error on `:dusk_start`); `night_start: 40`; `dawn_start: -1`
 
   Controls: a valid `create_revision` with tuple input returns revision 1; the same with map/string-key input succeeds for another world; `seasons: []` is accepted.
+
+  World ID cases:
+  - `" w-pad "` is stored verbatim. `get_revision(" w-pad ", 1)` finds it, and `get_revision("w-pad", 1)` returns `nil`.
+  - `"   "`, a 256-byte ID and the invalid UTF-8 `<<0xFF>>` are each rejected on `:world_id` with no row.
+
+  `hydrate/1` on a struct with `month_names` and `month_days` of unequal length raises `ArgumentError`. Build that struct with `struct/2`; no DB is needed.
 - **S12** `revision_lock_test.exs`:
   1. Create a revision and record its `updated_at`.
-  2. `mark_used`. Assert `used_at` is set and `updated_at` is unchanged.
+  2. `mark_used`. Assert `used_at` is set and `updated_at` is unchanged. Call `mark_used` again, on both the returned struct and the original unused struct. Each returns `{:ok, d}` with the **same** `used_at` and `updated_at`. `mark_used` on a struct whose row was deleted returns `{:error, :not_found}`.
   3. `update_revision(rev, %{hours_per_day: 5})` returns `{:error, :revision_in_use}`. The same call with a stale struct whose `used_at` is nil also returns it.
   4. `get_revision/2` shows `hours_per_day == 4` and the original `updated_at`.
 
@@ -234,8 +247,8 @@ Verify that each test fails for its own reason (missing module, missing table, w
 - **Manifest.** Implement it exactly as in Interfaces, with `@behaviour Alchemy.Plugin`.
 - **Release line.** Add `alchemy_calendar: :load` to the `alchemy` release in root `mix.exs`. That is the only shared-file edit. Do not edit `config/config.exs`, `config/runtime.exs` or the root `README.md`.
 - **Plugin README.** Write `apps/alchemy_calendar/README.md` as described in Release registration and enablement. Keep it short.
-- **Migration.** `AlchemyCalendar.Repo.Migrations.CreateCalendarRevisions` creates the table per Storage shape, with array defaults `'{}'`, `CHECK` constraints `hours_per_day > 0`, `minutes_per_hour > 0` and `revision > 0`, and a unique index on `[:world_id, :revision]`. It is reversible with `change/0`.
-- **Schema.** Stored fields, virtual `months`/`seasons`/`holidays`, and `timestamps(type: :utc_datetime_usec)`. Implement the pure `hydrate/1` and `to_storage/1` round trip, with no validation logic.
+- **Migration.** `AlchemyCalendar.Repo.Migrations.CreateCalendarRevisions` creates the table per Storage shape, with migration types `{:array, :text}` and `{:array, :integer}`. Only the season and holiday arrays get `default: fragment("'{}'")`; month and weekday arrays have no default. Add `CHECK` constraints `hours_per_day > 0`, `minutes_per_hour > 0` and `revision > 0`, and a unique index on `[:world_id, :revision]` named `:calendar_revisions_world_id_revision_index`. It is reversible with `change/0`.
+- **Schema.** Stored array fields as `{:array, :string}` and `{:array, :integer}`, virtual `months`/`seasons`/`holidays`, and `timestamps(type: :utc_datetime_usec)`. Implement the pure `hydrate/1` and `to_storage/1` round trip, with no validation logic. `hydrate/1` raises `ArgumentError` on parallel arrays of unequal length.
 
 S1 and S2 must be green, including `release_test.exs`, which builds the `alchemy` release and migrates with the plugin enabled at runtime. `release_smoke_test` in `alchemy_runtime` must stay green with the extra `:load` app.
 
@@ -252,8 +265,10 @@ Implement `AlchemyCalendar.changeset/2`, `create_revision/2`, `update_revision/2
 - use the pinned error locations and opts, with guarded cross-field checks
 - one transaction per write, with `Repo.rollback/1` for `:revision_in_use`, `:not_found` and changeset errors
 - a `FOR UPDATE` re-read on update
-- `mark_used/1` through `update_all`, leaving `updated_at` alone
-- `unique_constraint(:revision, name: ...)`
+- `mark_used/1` through `update_all` with `select:`, leaving `updated_at` alone, with the `{0, _}` re-read for idempotence and `:not_found`
+- `unique_constraint(:revision, name: :calendar_revisions_world_id_revision_index)`
+- list fields normalized and checked with `is_integer/1` and `is_binary/1`, then written with `put_change/3`; never `cast` them
+- `world_id` stored verbatim (no trimming)
 - hydrate every returned struct
 
 Task 3 is done when S7–S12 pass. S13 passes only once Task 4 has also merged.
