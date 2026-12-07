@@ -1,5 +1,5 @@
 # QA Plan: Health endpoint
-**Status:** Draft
+**Status:** Approved
 **Task:** T54 Health endpoint (#54)
 **PRD:** GitHub issue #54@2b97cc4
 
