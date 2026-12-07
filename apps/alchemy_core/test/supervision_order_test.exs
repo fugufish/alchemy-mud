@@ -9,13 +9,14 @@ defmodule AlchemyCore.SupervisionOrderTest do
     AlchemyCore.Notifier,
     AlchemyCore.EventBus,
     AlchemyCore.TickScheduler,
+    AlchemyCore.TickScheduler.DispatchSupervisor,
     AlchemyCore.EntitySupervisor,
     AlchemyCore.PluginSupervisor,
     AlchemyCore.ConnectionSupervisor,
     AlchemyCore.TcpListener
   ]
 
-  test "AlchemyCore.Supervisor starts the ten infrastructure children in order" do
+  test "AlchemyCore.Supervisor starts the eleven infrastructure children in order" do
     assert is_pid(Process.whereis(AlchemyCore.Supervisor))
 
     # which_children/1 lists the newest child first.

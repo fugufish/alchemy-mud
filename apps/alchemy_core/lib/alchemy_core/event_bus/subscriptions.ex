@@ -427,7 +427,14 @@ defmodule AlchemyCore.EventBus.Subscriptions do
     end
   end
 
-  defp plugin_registrations, do: AlchemyCore.PluginRegistry.all(:event_handlers)
+  # Ordinary plugin handlers plus the synthetic handlers of plugin scheduled
+  # systems, built by the same converter plugin startup uses.
+  defp plugin_registrations do
+    AlchemyCore.PluginRegistry.all(:event_handlers) ++
+      AlchemyCore.TickScheduler.SystemSubscription.plugin_handlers(
+        AlchemyCore.PluginRegistry.all(:scheduled_systems)
+      )
+  end
 
   defp empty_snapshot, do: %{version: 0, sync: [], async: []}
 end

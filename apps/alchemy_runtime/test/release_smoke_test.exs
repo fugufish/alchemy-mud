@@ -17,6 +17,7 @@ defmodule AlchemyRuntime.ReleaseSmokeTest do
     AlchemyCore.Notifier,
     AlchemyCore.EventBus,
     AlchemyCore.TickScheduler,
+    AlchemyCore.TickScheduler.DispatchSupervisor,
     AlchemyCore.EntitySupervisor,
     AlchemyCore.PluginSupervisor,
     AlchemyCore.ConnectionSupervisor,
