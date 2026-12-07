@@ -13,11 +13,77 @@ defmodule AlchemyCore.TickScheduler.SystemSubscription do
   tasks, so a slow bus never stalls the tick cadence.
   """
 
+  alias Alchemy.Plugin.Registration
   alias AlchemyCore.EventBus
   alias AlchemyCore.EventBus.{Subscription, Subscriptions}
 
   @tick_type :system_tick
   @source {:tick_scheduler, :default}
+
+  @doc """
+  Validates a `:scheduled_systems` registration: `metadata` is a map whose
+  optional `:every` is a positive integer, and `module` exports
+  `handle_event/2`. Returns `:ok` or `{:error, detail}`.
+  """
+  @spec validate_registration(Registration.t()) :: :ok | {:error, term()}
+  def validate_registration(%Registration{metadata: metadata}) when not is_map(metadata),
+    do: {:error, {:metadata, metadata}}
+
+  def validate_registration(%Registration{module: module, metadata: metadata}) do
+    every = Map.get(metadata, :every, 1)
+
+    cond do
+      not (is_integer(every) and every > 0) -> {:error, {:every, every}}
+      not handler?(module) -> {:error, {:module, module}}
+      true -> :ok
+    end
+  end
+
+  @doc """
+  The scheduled system a validated `:scheduled_systems` registration
+  declares: id `{owner, key}`, its module, divisor (`:every`, default 1) and
+  `:config` (default `nil`).
+  """
+  def plugin_system(%Registration{owner: owner, key: key, module: module, metadata: metadata}) do
+    %{
+      id: {owner, key},
+      module: module,
+      divisor: Map.get(metadata, :every, 1),
+      config: Map.get(metadata, :config)
+    }
+  end
+
+  @doc """
+  The bus subscription id a plugin scheduled system `key` of `owner` uses.
+  It cannot equal an ordinary plugin handler id unless that handler's key is
+  `{:scheduled_system, key}`, which plugin loading rejects.
+  """
+  def plugin_bus_id(owner, key), do: {:plugin, owner, {:scheduled_system, key}}
+
+  @doc """
+  Converts validated `:scheduled_systems` registrations into the synthetic
+  `:event_handlers` registrations that deliver their ticks: one sync handler
+  per system, filtered on `type: :system_tick` and its target, with the
+  original module and config. Pure; both plugin startup and the bus's
+  restart recovery use it, so the two install the same subscriptions.
+  """
+  @spec plugin_handlers([Registration.t()]) :: [Registration.t()]
+  def plugin_handlers(registrations) do
+    for %Registration{type: :scheduled_systems} = registration <- registrations do
+      system = plugin_system(registration)
+
+      %Registration{
+        registration
+        | type: :event_handlers,
+          key: {:scheduled_system, registration.key},
+          metadata: %{
+            filter: %{type: @tick_type, target: target(system.id)},
+            mode: :sync,
+            config: system.config
+          }
+      }
+    end
+  end
 
   @doc "The runtime bus subscription id of system `id` in `namespace`."
   def bus_id(namespace, id), do: {:tick_scheduler, namespace, id}
@@ -164,4 +230,9 @@ defmodule AlchemyCore.TickScheduler.SystemSubscription do
   end
 
   defp target(id), do: {:scheduled_system, id}
+
+  defp handler?(module) when is_atom(module) and not is_nil(module),
+    do: Code.ensure_loaded?(module) and function_exported?(module, :handle_event, 2)
+
+  defp handler?(_module), do: false
 end

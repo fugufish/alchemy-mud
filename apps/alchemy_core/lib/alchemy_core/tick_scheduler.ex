@@ -84,6 +84,7 @@ defmodule AlchemyCore.TickScheduler do
   require Logger
 
   alias AlchemyCore.EventBus.Subscriptions
+  alias AlchemyCore.PluginRegistry
   alias AlchemyCore.TickScheduler.{Clock, DispatchSupervisor, SystemSubscription}
 
   @default_clock {AlchemyCore.TickScheduler.Clock.System, nil}
@@ -207,6 +208,18 @@ defmodule AlchemyCore.TickScheduler do
     :exit, _reason -> :unavailable
   end
 
+  @doc """
+  Replaces this scheduler's plugin systems with the systems declared by
+  `registrations` (validated `:scheduled_systems` registrations). Repeating
+  it is idempotent, and runtime systems are untouched. A system with work in
+  flight keeps it; a removed one drains first. The scheduler makes no bus
+  call: plugin subscriptions are installed by plugin startup and restored by
+  `AlchemyCore.EventBus.Subscriptions` itself.
+  """
+  @spec activate_plugin_systems([Alchemy.Plugin.Registration.t()], GenServer.server()) :: :ok
+  def activate_plugin_systems(registrations, server \\ __MODULE__),
+    do: GenServer.call(server, {:activate_plugin_systems, registrations})
+
   ## GenServer
 
   @impl true
@@ -260,6 +273,9 @@ defmodule AlchemyCore.TickScheduler do
         reservations: %{}
       }
 
+      # After a restart, plugin systems come back from the registry (empty
+      # before plugin startup, which then activates them).
+      state = replace_plugin_systems(state, PluginRegistry.all(:scheduled_systems))
       {:ok, state |> watch_bus() |> arm()}
     else
       {:error, reason} -> {:stop, reason}
@@ -309,6 +325,10 @@ defmodule AlchemyCore.TickScheduler do
       _ ->
         stale_reservation(state, id)
     end
+  end
+
+  def handle_call({:activate_plugin_systems, registrations}, _from, state) do
+    {:reply, :ok, replace_plugin_systems(state, registrations)}
   end
 
   def handle_call({:unsubscribe_system, id}, _from, state) do
@@ -610,6 +630,49 @@ defmodule AlchemyCore.TickScheduler do
   end
 
   defp put_system(state, system), do: put_in(state.systems[system.id], system)
+
+  defp replace_plugin_systems(state, registrations) do
+    wanted =
+      Map.new(registrations, fn registration ->
+        system = SystemSubscription.plugin_system(registration)
+        {system.id, system}
+      end)
+
+    # Plugin systems no longer declared go away, after any work in flight.
+    systems =
+      Enum.reduce(state.systems, state.systems, fn
+        {id, %{origin: :plugin} = system}, acc when not is_map_key(wanted, id) ->
+          if system.phase == :idle,
+            do: Map.delete(acc, id),
+            else: Map.put(acc, id, %{system | draining: true})
+
+        _other, acc ->
+          acc
+      end)
+
+    systems = Enum.reduce(wanted, systems, &put_plugin_system/2)
+    %{state | systems: systems}
+  end
+
+  defp put_plugin_system({id, declared}, systems) do
+    case systems do
+      %{^id => %{origin: :plugin} = system} ->
+        Map.put(systems, id, %{Map.merge(system, declared) | draining: false})
+
+      %{^id => _runtime} ->
+        Logger.warning(
+          "tick scheduler: plugin system #{inspect(id)} skipped, a runtime system has that id"
+        )
+
+        systems
+
+      _ ->
+        system =
+          Map.merge(declared, %{origin: :plugin, phase: :idle, draining: false, reservation: nil})
+
+        Map.put(systems, id, system)
+    end
+  end
 
   defp put_phase(state, id, phase), do: put_in(state.systems[id].phase, phase)
 
