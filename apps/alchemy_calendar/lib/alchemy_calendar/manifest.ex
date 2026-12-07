@@ -8,6 +8,7 @@ defmodule AlchemyCalendar.Manifest do
 
   @behaviour Alchemy.Plugin
 
+  @doc "Returns the calendar plugin manifest."
   @impl true
   def manifest do
     %Alchemy.Plugin.Manifest{

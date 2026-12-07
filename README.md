@@ -6,6 +6,8 @@ Elixir umbrella for the Alchemy engine.
   read-only plugin registry, and configurable Telnet TCP listener.
 - `apps/alchemy_runtime` composes the release and reads an explicit plugin list
   (`config :alchemy_runtime, :plugins, []`). It owns no game rules.
+- `apps/alchemy_calendar` provides versioned calendar definitions and pure
+  game-minute conversion; it is disabled unless configured as a plugin.
 
 ## Umbrella and startup
 
