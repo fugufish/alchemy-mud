@@ -235,7 +235,8 @@ defmodule AlchemyCore.TickSchedulerHelpers do
   idle again for later ticks.
   """
   def await_completion(%{scheduler: scheduler}, system_id, n, timeout \\ 5_000) do
-    # Contract: the scheduler emits this from its own process only after it has consumed the task result and :DOWN (and any cleanup) and cleared busy.
+    # Plan §2/§3: the scheduler emits this from its own process only after it
+    # has consumed the task result and :DOWN, finished cleanup and cleared busy.
     assert_receive {:tick_telemetry, ^scheduler, [:alchemy, :tick_scheduler, :tick, :lag],
                     %{lag_ms: lag}, %{system_id: ^system_id, tick_number: ^n}},
                    timeout
@@ -244,33 +245,40 @@ defmodule AlchemyCore.TickSchedulerHelpers do
   end
 
   @doc """
-  Fires the next tick and reports what happened to `system_id` on it:
-  `:delivered` when the handler received tick `n`, `:skipped` when the
-  scheduler reported a skipped delivery, `:failed` when the dispatch
-  completed without reaching the handler, or `:withheld` when the wakeup
-  finished without dispatching it (for example while bus subscriptions
-  reconcile). Waits for the wakeup's duration event first.
+  Fires the next tick and classifies what happened to `system_id` on it,
+  from events only (plan §2: each eligible tick has exactly one outcome,
+  its completion lag or one skipped event):
+
+    * `:delivered`: the handler received tick `n` and it completed.
+    * `{:skipped, reason}`: the scheduler withheld the delivery.
+    * `:failed`: the dispatch completed without reaching the handler, for
+      example with `:no_subscriber`.
+
+  Do not use it for a tick whose handler blocks; it waits for completion.
   """
   def tick_outcome(%{scheduler: scheduler} = ctx, system_id, n, timeout \\ 5_000) do
     tick(ctx)
-    await_wakeup(scheduler, [:alchemy, :tick_scheduler, :tick, :duration], n, timeout)
 
     receive do
       {:tick, ^system_id, ^n, _event} ->
         await_completion(ctx, system_id, n, timeout)
         :delivered
 
-      {:tick_telemetry, ^scheduler, [:alchemy, :tick_scheduler, :tick, :skipped], _,
-       %{system_id: ^system_id, tick_number: ^n}} ->
-        :skipped
+      {:tick_telemetry, ^scheduler, [:alchemy, :tick_scheduler, :tick, :skipped], %{count: 1},
+       %{system_id: ^system_id, tick_number: ^n} = metadata} ->
+        {:skipped, Map.fetch!(metadata, :reason)}
 
       {:tick_telemetry, ^scheduler, [:alchemy, :tick_scheduler, :tick, :lag], _,
        %{system_id: ^system_id, tick_number: ^n}} ->
-        :failed
+        # The handler's own message is sent before its dispatch completes, so
+        # a delivery is already in the mailbox if there was one.
+        receive do
+          {:tick, ^system_id, ^n, _event} -> :delivered
+        after
+          0 -> :failed
+        end
     after
-      # The duration event closes the wakeup, so a dispatch that started has
-      # already reached its handler or will shortly; allow a short grace.
-      200 -> :withheld
+      timeout -> flunk("tick #{n} had no outcome for #{inspect(system_id)}")
     end
   end
 

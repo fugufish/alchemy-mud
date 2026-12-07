@@ -61,7 +61,7 @@ defmodule AlchemyCore.TickSchedulerTelemetryTest do
     skipped =
       for n <- 2..5 do
         assert_receive {:tick_telemetry, ^scheduler, @skipped, %{count: count},
-                        %{shard: :default, system_id: ^id, tick_number: ^n}},
+                        %{shard: :default, system_id: ^id, tick_number: ^n, reason: :busy}},
                        5_000
 
         count

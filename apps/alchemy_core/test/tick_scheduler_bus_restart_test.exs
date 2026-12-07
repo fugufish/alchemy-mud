@@ -116,13 +116,21 @@ defmodule AlchemyCore.TickSchedulerBusRestartTest do
     assert Enum.count(sync_ids(), &(&1 == bus_id)) == 1
   end
 
-  # While bus subscriptions reconcile the scheduler may skip, withhold, or
-  # fail a tick for the system; loop (bounded) until one is delivered.
+  # While bus subscriptions reconcile, the scheduler withholds the system's
+  # ticks with reason :reconciling, or a dispatch that finds no handler
+  # completes as a failure; loop (bounded) until one is delivered.
   defp tick_until_delivered(ctx, id, range) do
     Enum.find_value(range, fn n ->
       case Sched.tick_outcome(ctx, id, n) do
-        :delivered -> n
-        outcome when outcome in [:skipped, :withheld, :failed] -> nil
+        :delivered ->
+          n
+
+        {:skipped, reason} ->
+          assert reason == :reconciling
+          nil
+
+        :failed ->
+          nil
       end
     end) || flunk("system #{inspect(id)} never received a tick after the bus outage")
   end

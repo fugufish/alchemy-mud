@@ -42,7 +42,7 @@ defmodule AlchemyCore.TickSchedulerOverrunTest do
       Sched.tick(ctx)
 
       assert_receive {:tick_telemetry, ^scheduler, @skipped, %{count: 1},
-                      %{system_id: ^slow, tick_number: ^n, shard: :default}},
+                      %{system_id: ^slow, tick_number: ^n, shard: :default, reason: :busy}},
                      5_000
 
       assert_receive {:tick, ^healthy, ^n, _}, 5_000
@@ -96,7 +96,7 @@ defmodule AlchemyCore.TickSchedulerOverrunTest do
     skipped =
       for n <- [4, 6, 8] do
         assert_receive {:tick_telemetry, ^scheduler, @skipped, %{count: count},
-                        %{system_id: ^id, tick_number: ^n}},
+                        %{system_id: ^id, tick_number: ^n, reason: :busy}},
                        5_000
 
         count
@@ -136,8 +136,9 @@ defmodule AlchemyCore.TickSchedulerOverrunTest do
     for n <- 2..4 do
       Sched.tick(ctx)
 
+      # Still inside dispatch_timeout_ms, so the dispatch task is running.
       assert_receive {:tick_telemetry, ^scheduler, @skipped, %{count: 1},
-                      %{system_id: ^id, tick_number: ^n}},
+                      %{system_id: ^id, tick_number: ^n, reason: :busy}},
                      5_000
 
       assert Sched.mailbox_len(scheduler) <= 3 + 2
@@ -190,25 +191,12 @@ defmodule AlchemyCore.TickSchedulerOverrunTest do
     assert_receive {:DOWN, ^route_ref, :process, ^route_worker, _reason}, 5_000
     assert length(Sched.dispatch_tasks(scheduler)) <= 1
 
-    # Each eligible tick either skips (still cleaning up) or delivers. The
-    # first delivery must be a fresh tick, never a replay of tick 1.
-    delivered =
-      Enum.find_value(2..20, fn n ->
-        Sched.tick(ctx)
+    # Cleanup has started (the route is gone), so each eligible tick either
+    # skips as :cleanup_pending or delivers. The first delivery must be a
+    # fresh tick, never a replay of tick 1.
+    delivered = tick_until_resumed(ctx, id, 2..20)
 
-        receive do
-          {:tick, ^id, ^n, _event} ->
-            n
-
-          {:tick_telemetry, ^scheduler, @skipped, %{count: 1}, %{system_id: ^id, tick_number: ^n}} ->
-            assert length(Sched.dispatch_tasks(scheduler)) <= 1
-            nil
-        after
-          5_000 -> flunk("tick #{n} was neither delivered nor reported skipped")
-        end
-      end)
-
-    assert is_integer(delivered) and delivered >= 2
+    assert delivered >= 2
     assert Process.alive?(scheduler)
     Helpers.release(barrier)
     Sched.await_completion(ctx, id, delivered)
@@ -254,8 +242,10 @@ defmodule AlchemyCore.TickSchedulerOverrunTest do
     assert Process.alive?(route_worker)
     assert Process.alive?(scheduler)
 
+    # Each tick also fires the virtual cleanup retry timer (plan §2:
+    # monotonic_ms + interval_ms), whose cleanup fails again while hidden.
     for n <- 2..4 do
-      assert Sched.tick_outcome(ctx, id, n) == :skipped
+      assert Sched.tick_outcome(ctx, id, n) == {:skipped, :cleanup_pending}
       assert Process.alive?(route_worker)
       assert length(Sched.dispatch_tasks(scheduler)) <= 1
       assert length(TestTickClock.pending(ctx.clock, scheduler)) <= 2
@@ -264,35 +254,51 @@ defmodule AlchemyCore.TickSchedulerOverrunTest do
 
     restore_route_supervisor(route_supervisor)
 
-    # A retried cleanup now tears the route down. Keep ticking (bounded) so a
-    # retry timer can fire, whether it runs on the virtual or the real clock;
-    # each tick is skipped until the system resumes with a fresh tick.
-    resumed =
-      Enum.find_value(5..200, fn n ->
-        Sched.tick(ctx)
-
-        receive do
-          {:tick, ^id, ^n, _event} ->
-            n
-
-          {:tick_telemetry, ^scheduler, @skipped, %{count: 1}, %{system_id: ^id, tick_number: ^n}} ->
-            assert length(Sched.dispatch_tasks(scheduler)) <= 1
-            assert length(TestTickClock.pending(ctx.clock, scheduler)) <= 2
-            Process.sleep(25)
-            nil
-        after
-          5_000 -> flunk("tick #{n} was neither delivered nor reported skipped")
-        end
-      end) || flunk("the system never resumed after the route supervisor returned")
+    # Virtual advances fire the pending retry; its cleanup task now tears the
+    # stale route down. Until busy clears, ticks skip as :cleanup_pending;
+    # then a fresh tick is delivered.
+    resumed = tick_until_resumed(ctx, id, 5..25)
+    assert resumed >= 5
 
     # Busy cleared only after the retried cleanup tore the stale route down.
     assert_received {:DOWN, ^route_ref, :process, ^route_worker, _reason}
-    assert resumed >= 5
 
     Helpers.release(barrier)
     Sched.await_completion(ctx, id, resumed)
     assert Sched.drain_ticks(id) == []
     assert Process.alive?(scheduler)
+  end
+
+  # Ticks (bounded) until `id` receives a fresh tick, which may still block
+  # on its barrier; every withheld tick must be :cleanup_pending. Returns the
+  # delivered tick number.
+  defp tick_until_resumed(%{scheduler: scheduler} = ctx, id, range) do
+    Enum.find_value(range, fn n ->
+      Sched.tick(ctx)
+
+      receive do
+        {:tick, ^id, ^n, _event} ->
+          n
+
+        {:tick_telemetry, ^scheduler, @skipped, %{count: 1},
+         %{system_id: ^id, tick_number: ^n, reason: reason}} ->
+          assert reason == :cleanup_pending
+          tasks = Sched.dispatch_tasks(scheduler)
+          assert length(tasks) <= 1
+          assert length(TestTickClock.pending(ctx.clock, scheduler)) <= 2
+
+          # Let a running cleanup task finish before the next advance; its
+          # report reaches the scheduler before the next timer message.
+          for task <- tasks do
+            ref = Process.monitor(task)
+            assert_receive {:DOWN, ^ref, :process, ^task, _reason}, 5_000
+          end
+
+          nil
+      after
+        5_000 -> flunk("tick #{n} was neither delivered nor reported skipped")
+      end
+    end) || flunk("#{inspect(id)} never resumed after cleanup")
   end
 
   defp hide_route_supervisor do
