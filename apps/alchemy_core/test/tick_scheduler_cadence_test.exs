@@ -257,9 +257,11 @@ defmodule AlchemyCore.TickSchedulerCadenceTest do
     end
   end
 
+  # The scheduler ignores exit signals from processes other than its
+  # supervisor, so it is stopped directly.
   defp stop_supervised_scheduler(pid) do
     ref = Process.monitor(pid)
-    Process.exit(pid, :shutdown)
+    :ok = GenServer.stop(pid, :shutdown)
     assert_receive {:DOWN, ^ref, :process, ^pid, _}, 5_000
   end
 end

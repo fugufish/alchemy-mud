@@ -53,15 +53,24 @@ defmodule AlchemyCore.TickScheduler do
   reserved system gets no ticks, so no tick is dispatched before its
   subscription exists. `unsubscribe_system/2` first stops the scheduler
   dispatching to the system, then removes the bus subscription in the
-  caller. Only runtime systems can be unsubscribed. A system unsubscribed
-  with work in flight is draining: its id is refused
-  (`{:error, {:draining, id}}`) until that dispatch or the cleanup that stops
-  its route finishes. While draining, it gets no ticks, skipped events,
+  caller. Only runtime systems can be unsubscribed. The id is refused
+  (`{:error, {:draining, id}}`) until that removal is done: the caller holds
+  it with a monitored lease and releases it after removing the
+  subscription; if the caller dies first, the id is released and a
+  reconcile removes any subscription left behind. A system unsubscribed with
+  work in flight is also draining until that dispatch or the cleanup that
+  stops its route finishes. While draining, it gets no ticks, skipped events,
   completion lag, or `:system, :failed` telemetry. A reservation is identified
   by a token; if the id was unsubscribed (and perhaps reserved again) before
   activation, the stale caller gets `{:error, :stale_reservation}`. If another
   system owns the id, the bus is reconciled to that owner's subscription; if
-  no system owns it, the caller removes the subscription it just installed.
+  no system owns it, the caller removes the subscription it just installed,
+  holding the id with a lease the same way.
+
+  The scheduler traps exits only so that shutdown removes its runtime bus
+  subscriptions: an exit from its supervisor stops it, while an exit from
+  any other linked process is ignored (a non-`:normal` one is logged), so
+  tick numbering is not reset.
 
   Plugin systems are declared by `:scheduled_systems` registrations, whose
   metadata uses `:every` (positive integer, default 1) and optional
@@ -236,11 +245,14 @@ defmodule AlchemyCore.TickScheduler do
       {:ok, _installed} ->
         {:ok, system.id}
 
-      {{:error, :stale_reservation, :unowned}, :ok} ->
-        SystemSubscription.remove(namespace, system.id)
+      {{:error, :stale_reservation, {:unowned, lease}}, bus} ->
+        # The id is held for this removal, so no new subscriber can have its
+        # subscription undone by it.
+        unless match?({:error, _reason}, bus), do: SystemSubscription.remove(namespace, system.id)
+        release_id(server, system.id, lease)
         {:error, :stale_reservation}
 
-      {{:error, :stale_reservation, _owned_or_not_installed}, _bus} ->
+      {{:error, :stale_reservation, :owned}, _bus} ->
         {:error, :stale_reservation}
     end
   end
@@ -249,15 +261,24 @@ defmodule AlchemyCore.TickScheduler do
   Removes the runtime system `id`: the scheduler stops dispatching to it,
   then its bus subscription is removed in the calling process. A tick still
   in flight for it reports no completion, and the id stays draining until
-  that work finishes. Only runtime systems can be removed; a plugin system
-  follows manifest activation, and an unknown id returns
-  `{:error, :not_found}`.
+  that work finishes. The id is also held while the bus subscription is
+  being removed, so a concurrent `subscribe_system/2` of it returns
+  `{:error, {:draining, id}}` rather than having its new subscription
+  removed. Only runtime systems can be removed; a plugin system follows
+  manifest activation, and an unknown id returns `{:error, :not_found}`.
   """
   @spec unsubscribe_system(system_id(), GenServer.server()) :: :ok | {:error, :not_found}
   def unsubscribe_system(id, server \\ __MODULE__) do
-    with {:ok, namespace} <- GenServer.call(server, {:unsubscribe_system, id}) do
+    with {:ok, namespace, lease} <- GenServer.call(server, {:unsubscribe_system, id}) do
       SystemSubscription.remove(namespace, id)
+      release_id(server, id, lease)
     end
+  end
+
+  # Ends a removal lease once the caller has removed the bus subscription.
+  defp release_id(server, id, lease) do
+    GenServer.call(server, {:release_id, id, lease})
+    :ok
   end
 
   # :ok, :unavailable when the bus cannot be reached (the scheduler then
@@ -330,7 +351,10 @@ defmodule AlchemyCore.TickScheduler do
         # Task monitor refs (dispatch or cleanup) => system id.
         refs: %{},
         # Monitors of subscribe_system callers between reserve and activate.
-        reservations: %{}
+        reservations: %{},
+        # Removal leases: monitor ref of the caller removing an id's bus
+        # subscription => {id, lease token}. A leased id cannot be reserved.
+        leases: %{}
       }
 
       # After a restart, plugin systems come back from the registry (empty
@@ -360,7 +384,7 @@ defmodule AlchemyCore.TickScheduler do
     end
   end
 
-  def handle_call({:activate_system, id, token, bus}, _from, state) do
+  def handle_call({:activate_system, id, token, bus}, from, state) do
     case state.systems do
       %{^id => %{phase: :installing, reservation: ^token} = system} ->
         state =
@@ -373,17 +397,17 @@ defmodule AlchemyCore.TickScheduler do
         {:reply, :ok, state}
 
       _ ->
-        stale_reservation(state, id)
+        stale_reservation(state, id, from)
     end
   end
 
-  def handle_call({:cancel_system, id, token}, _from, state) do
+  def handle_call({:cancel_system, id, token}, from, state) do
     case state.systems do
       %{^id => %{phase: :installing, reservation: ^token}} ->
         {:reply, :ok, state |> drop_reservation(id) |> delete_system(id) |> bump()}
 
       _ ->
-        stale_reservation(state, id)
+        stale_reservation(state, id, from)
     end
   end
 
@@ -391,21 +415,35 @@ defmodule AlchemyCore.TickScheduler do
     {:reply, :ok, replace_plugin_systems(state, registrations)}
   end
 
-  def handle_call({:unsubscribe_system, id}, _from, state) do
+  def handle_call({:unsubscribe_system, id}, {caller, _tag}, state) do
     case state.systems do
       %{^id => %{origin: :runtime, draining: false, phase: phase}}
       when phase in [:idle, :installing] ->
         state = state |> drop_reservation(id) |> delete_system(id) |> bump()
-        {:reply, {:ok, state.namespace}, state}
+        {lease, state} = grant_lease(state, id, caller)
+        {:reply, {:ok, state.namespace, lease}, state}
 
       %{^id => %{origin: :runtime, draining: false} = system} ->
         # Work is in flight: keep a tombstone until it (or the cleanup that
         # stops its route) finishes, so a new subscription cannot queue a
         # tick behind a stale one.
         state = state |> put_system(%{system | draining: true}) |> bump()
-        {:reply, {:ok, state.namespace}, state}
+        {lease, state} = grant_lease(state, id, caller)
+        {:reply, {:ok, state.namespace, lease}, state}
 
       _ ->
+        {:reply, {:error, :not_found}, state}
+    end
+  end
+
+  # The caller has removed the bus subscription it held the id for.
+  def handle_call({:release_id, id, lease}, _from, state) do
+    case Enum.find(state.leases, fn {_mref, held} -> held == {id, lease} end) do
+      {mref, _held} ->
+        Process.demonitor(mref, [:flush])
+        {:reply, :ok, %{state | leases: Map.delete(state.leases, mref)}}
+
+      nil ->
         {:reply, {:error, :not_found}, state}
     end
   end
@@ -453,6 +491,15 @@ defmodule AlchemyCore.TickScheduler do
     {:noreply, %{state | reservations: reservations} |> delete_system(id) |> bump()}
   end
 
+  def handle_info({:DOWN, mref, :process, _pid, _reason}, state)
+      when is_map_key(state.leases, mref) do
+    # A caller died while removing an id's bus subscription. Release the id
+    # and let a reconcile remove any subscription it left behind (this
+    # scheduler's ids that are not members).
+    state = %{state | leases: Map.delete(state.leases, mref)} |> bump()
+    {:noreply, reconcile_bus(state)}
+  end
+
   def handle_info({:cleanup_retry, id, token}, state) do
     case state.systems do
       %{^id => %{phase: {:retry, %{token: ^token} = work}}} ->
@@ -467,7 +514,19 @@ defmodule AlchemyCore.TickScheduler do
     {:noreply, start_reconcile(%{state | bus_retry: nil})}
   end
 
-  def handle_info({:EXIT, _pid, reason}, state), do: {:stop, reason, state}
+  # Trapping exits only so terminate/2 runs on shutdown: an exit from the
+  # parent stops the server (gen_server handles it before handle_info/2).
+  # The scheduler links nothing itself (tasks are async_nolink), so an exit
+  # from any other linked process must not stop it and reset tick numbers.
+  def handle_info({:EXIT, _pid, :normal}, state), do: {:noreply, state}
+
+  def handle_info({:EXIT, pid, reason}, state) do
+    Logger.warning(
+      "tick scheduler: ignoring exit #{inspect(reason)} from linked process #{inspect(pid)}"
+    )
+
+    {:noreply, state}
+  end
 
   def handle_info(_message, state), do: {:noreply, state}
 
@@ -679,14 +738,22 @@ defmodule AlchemyCore.TickScheduler do
   # reservation. If the id has a live owner, the caller's install may have
   # overwritten the owner's subscription, so reconcile it; otherwise the
   # caller removes what it installed.
-  defp stale_reservation(state, id) do
+  defp stale_reservation(state, id, {caller, _tag}) do
     case state.systems do
       %{^id => %{draining: false}} ->
         {:reply, {:error, :stale_reservation, :owned}, reconcile_bus(state)}
 
       _ ->
-        {:reply, {:error, :stale_reservation, :unowned}, state}
+        # Hold the id while the caller removes what it installed.
+        {lease, state} = grant_lease(state, id, caller)
+        {:reply, {:error, :stale_reservation, {:unowned, lease}}, state}
     end
+  end
+
+  defp grant_lease(state, id, caller) do
+    lease = make_ref()
+    mref = Process.monitor(caller)
+    {lease, %{state | leases: Map.put(state.leases, mref, {id, lease})}}
   end
 
   defp put_system(state, system), do: put_in(state.systems[system.id], system)
@@ -869,9 +936,16 @@ defmodule AlchemyCore.TickScheduler do
 
   defp ensure_new(state, id) do
     case state.systems do
-      %{^id => %{draining: true}} -> {:error, {:draining, id}}
-      %{^id => _system} -> {:error, {:already_subscribed, id}}
-      _ -> :ok
+      %{^id => %{draining: true}} ->
+        {:error, {:draining, id}}
+
+      %{^id => _system} ->
+        {:error, {:already_subscribed, id}}
+
+      _ ->
+        if Enum.any?(state.leases, &match?({_mref, {^id, _lease}}, &1)),
+          do: {:error, {:draining, id}},
+          else: :ok
     end
   end
 end

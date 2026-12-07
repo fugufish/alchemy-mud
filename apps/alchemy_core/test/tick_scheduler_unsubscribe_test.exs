@@ -110,7 +110,10 @@ defmodule AlchemyCore.TickSchedulerUnsubscribeTest do
 
     # Membership changes under the blocked reconcile: the id is unsubscribed
     # and re-subscribed with another handler config.
-    assert {:ok, ^name} = GenServer.call(scheduler, {:unsubscribe_system, id})
+    # The bus subscription is already gone (and the bus is suspended), so
+    # the removal step is just releasing the id's lease.
+    assert {:ok, ^name, lease} = GenServer.call(scheduler, {:unsubscribe_system, id})
+    assert :ok = GenServer.call(scheduler, {:release_id, id, lease})
 
     assert {:ok, ^name, _system, token} = GenServer.call(scheduler, {:reserve_system, new_spec})
     assert :ok = GenServer.call(scheduler, {:activate_system, id, token, :ok})
@@ -122,6 +125,81 @@ defmodule AlchemyCore.TickSchedulerUnsubscribeTest do
     tick_until_delivered(ctx, id, {:new, id}, {:old, id}, 3..40)
     assert bus_config(name, id) == new_spec.config
     refute_received {:tick, {:old, ^id}, _, _}
+  end
+
+  test "an id is held while its bus subscription is removed, so a new subscription survives" do
+    ctx = Sched.start_scheduler(interval_ms: 100)
+    scheduler = ctx.scheduler
+    id = Helpers.unique(:removing)
+    old_spec = Sched.system_spec(id, %{pid: self(), tag: {:old, id}})
+    new_spec = Sched.system_spec(id, %{pid: self(), tag: {:new, id}})
+
+    assert {:ok, ^id} = Sched.subscribe_system(ctx, old_spec)
+    Sched.tick(ctx)
+    assert_receive {:tick, {:old, ^id}, 1, _}, 5_000
+    Sched.await_completion(ctx, id, 1)
+
+    # unsubscribe_system/2 step by step: the scheduler drops the system and
+    # leases the id to this caller, which has not removed the bus
+    # subscription yet.
+    assert {:ok, namespace, lease} = GenServer.call(scheduler, {:unsubscribe_system, id})
+    assert bus_config(namespace, id) == old_spec.config
+
+    # A concurrent subscribe cannot take the id during the removal.
+    assert {:error, {:draining, ^id}} = Sched.subscribe_system(ctx, new_spec)
+    assert bus_config(namespace, id) == old_spec.config
+
+    # The late removal, then the release.
+    assert :ok = SystemSubscription.remove(namespace, id)
+    assert :ok = GenServer.call(scheduler, {:release_id, id, lease})
+    assert {:error, :not_found} = GenServer.call(scheduler, {:release_id, id, lease})
+
+    # The new subscription installs after the removal and stays intact.
+    assert {:ok, ^id} = Sched.subscribe_system(ctx, new_spec)
+    assert bus_config(namespace, id) == new_spec.config
+
+    for n <- 2..3 do
+      Sched.tick(ctx)
+      assert_receive {:tick, {:new, ^id}, ^n, _}, 5_000
+      Sched.await_completion(ctx, id, n)
+    end
+
+    assert bus_config(namespace, id) == new_spec.config
+    refute_received {:tick, {:old, ^id}, _, _}
+    refute_received {:tick_telemetry, ^scheduler, @failed, _, %{system_id: ^id}}
+    assert :ok = Sched.unsubscribe_system(ctx, id)
+  end
+
+  test "a caller that dies mid-removal releases the id and its leftover subscription is removed" do
+    ctx = Sched.start_scheduler(interval_ms: 100)
+    scheduler = ctx.scheduler
+    id = Helpers.unique(:removal_crash)
+    old_spec = Sched.system_spec(id, %{pid: self(), tag: {:old, id}})
+    new_spec = Sched.system_spec(id, %{pid: self(), tag: {:new, id}})
+
+    assert {:ok, ^id} = Sched.subscribe_system(ctx, old_spec)
+
+    # The removing caller takes the lease and dies before removing anything.
+    test_pid = self()
+
+    remover =
+      spawn(fn ->
+        reply = GenServer.call(scheduler, {:unsubscribe_system, id})
+        send(test_pid, {:leased, reply})
+      end)
+
+    assert_receive {:leased, {:ok, namespace, _lease}}, 5_000
+    ref = Process.monitor(remover)
+    assert_receive {:DOWN, ^ref, :process, ^remover, _}, 5_000
+    assert bus_config(namespace, id) == old_spec.config
+
+    # Once the scheduler has seen the death the id is free again.
+    assert {:ok, ^id} = await_resubscribed(ctx, new_spec)
+
+    # The cleanup reconcile never leaves the old handler installed.
+    tick_until_delivered(ctx, id, {:new, id}, {:old, id}, 1..30)
+    assert bus_config(namespace, id) == new_spec.config
+    assert :ok = Sched.unsubscribe_system(ctx, id)
   end
 
   setup do

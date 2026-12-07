@@ -554,14 +554,15 @@ spec containing a unique `:id`, `:module`, positive `:divisor` (default `1`),
 and optional `:config`; the same divisor is called `:every` in a manifest.
 `unsubscribe_system/2` removes a runtime system. Both accept the registered
 scheduler or an isolated instance. Only runtime systems can be unsubscribed;
-plugin systems follow manifest activation. Until an unsubscribed id's
-in-flight dispatch and any route cleanup finish, subscribing that id again
-returns `{:error, {:draining, id}}`. While draining, the system gets no ticks
+plugin systems follow manifest activation. Until an unsubscribed id's bus
+subscription has been removed, and its in-flight dispatch and any route
+cleanup have finished, subscribing that id again returns
+`{:error, {:draining, id}}`. While draining, the system gets no ticks
 and emits no skipped events, completion lag, or `:system, :failed` telemetry.
 A subscribe that loses a reservation race returns `{:error, :stale_reservation}`.
 If another system owns the id, the bus is reconciled to that owner's
 subscription; if no system owns it, the caller removes the subscription it
-just installed.
+just installed, again holding the id until that removal is done.
 
 ### Skip and crash policy
 
