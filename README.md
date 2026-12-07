@@ -36,6 +36,21 @@ process-local state. Use `detach/1`, `status/1`, and `whereis/1` to manage and
 inspect attachments. The entity's first initialization and child starts
 should be fast because they block other operations on the shared entity root.
 
+An entity can opt into container behavior with the optional `container?/0`
+callback or `container: true` at attach time. Attach a child with
+`parent: container_id`; it gets its own entity address and Branch under the
+container's `Contents` supervisor. `EntitySupervisor.children/1` (or
+`Entity.Server.children/1` from a ready server) lists its live child IDs.
+Containers use `:rest_for_one`: a failed helper restarts it and later
+processes, a Contents failure restarts Contents and the server, and a server
+failure restarts only the server. Child give-up sends a `:child_failed` event
+to the container; parented-child restarts and give-ups also emit
+`[:alchemy, :entity, :child, :restarted | :gave_up]` telemetry. See
+[`AlchemyCore.EntitySupervisor`](apps/alchemy_core/lib/alchemy_core/entity_supervisor.ex)
+for parent attach errors and listing results, and
+[`AlchemyCore.Entity.Branch`](apps/alchemy_core/lib/alchemy_core/entity/branch.ex)
+for restart behavior and telemetry metadata.
+
 Dispatch to an entity with an event whose target is `{:entity, id}` and whose
 topic is unset. `dispatch/1,2` waits for `handle_event/2` and returns its reply
 in the results; `emit/1` is best effort and drops events when the entity is

@@ -34,7 +34,8 @@ defmodule AlchemyCore.EntitySupervisor do
     * `{:error, {:already_attached, entity_id}}` when that ID is attached.
     * `{:error, {:invalid_child_specs, reason}}` when the first
       `child_specs/1` result is unusable: `{:duplicate_id, id}` when child IDs
-      repeat or use the reserved `AlchemyCore.Entity.Server` ID,
+      repeat or use the reserved `AlchemyCore.Entity.Server` ID, or, for a
+      container only, the reserved `AlchemyCore.Entity.Contents` ID,
       `{:bad_return, value}` when it does not return a list, or
       `{kind, reason}` when it or child spec normalization raises, throws or
       exits.
