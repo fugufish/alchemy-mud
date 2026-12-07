@@ -8,12 +8,24 @@ defmodule AlchemyCore.TickScheduler do
   the previous intended one. A late wakeup skips every missed deadline slot
   (reported once by skipped telemetry without `system_id`). Logical
   `game_time_ms` still advances by those slots, so tick numbers stay
-  contiguous while game time tracks the intended elapsed shard time.
+  contiguous while game time tracks the intended elapsed shard time and can
+  run ahead of `number * interval_ms` after missed global slots.
+
+  The interval is fixed for the scheduler; a system's divisor decides how
+  often it is eligible. Tests measure a real-timer mean over 100 ticks within
+  ±30% as a CI tolerance, not a per-tick service guarantee; virtual-clock
+  deadlines are exact. One scheduler serves one simulation shard (`:default`)
+  per VM; multi-node leadership is out of scope.
 
   Scheduled systems have a positive `divisor`; a system is eligible on
   tick `n` when `rem(n, divisor) == 0`. A system has at most one delivery in
   flight and no pending tick queue. An eligible tick it cannot take is
-  withheld and reported as one skipped event tagged with a reason.
+  withheld and reported as one skipped event tagged with a reason. A
+  non-eligible tick has no outcome. Scheduler-generated pending messages stay
+  bounded by `3 + 2 * active_system_count` (one cadence timer, at most one
+  bus monitor notification and one bus-reconciliation retry, plus one task
+  result and one monitor slot per system); cleanup retries reuse a system's
+  slot. The bound excludes external API calls.
 
   ## Delivery
 
@@ -23,11 +35,15 @@ defmodule AlchemyCore.TickScheduler do
   run in the scheduler. The event has `type: :system_tick`,
   `schema_version: 1`, `source: {:tick_scheduler, :default}`,
   `target: {:scheduled_system, id}` and payload `%{number, game_time_ms,
-  scheduled_at_ms}`. The system stays busy until the scheduler has consumed
-  the task's result and `:DOWN`. A timed-out dispatch, or a dispatch task
-  that died without a result, has its route stopped by a supervised task
-  before the system is idle again, so a stale tick is never handled behind a
-  newer one; a failed teardown is retried every interval.
+  scheduled_at_ms}`. `number` starts at 1, `scheduled_at_ms` is the intended
+  monotonic deadline, and `game_time_ms` is intended elapsed shard time.
+
+  The system stays busy until the scheduler has consumed the task's result
+  and `:DOWN`. A timed-out dispatch, or a dispatch task that died without a
+  result, has its route stopped by a supervised task before the system is
+  idle again, so a stale tick is never handled behind a newer one; a failed
+  teardown is retried every interval. A failed or timed-out tick is not
+  retried, and other systems keep ticking.
 
   ## Subscriptions
 
@@ -37,18 +53,30 @@ defmodule AlchemyCore.TickScheduler do
   reserved system gets no ticks, so no tick is dispatched before its
   subscription exists. `unsubscribe_system/2` first stops the scheduler
   dispatching to the system, then removes the bus subscription in the
-  caller. A system unsubscribed with work in flight is draining: its id is
-  refused (`{:error, {:draining, id}}`) until that dispatch or the cleanup
-  that stops its route finishes, and its tick reports no completion.
-  A reservation is identified by a token; if the id was unsubscribed (and
-  perhaps reserved again) before activation, the stale caller gets
+  caller. Only runtime systems can be unsubscribed. A system unsubscribed
+  with work in flight is draining: its id is refused
+  (`{:error, {:draining, id}}`) until that dispatch or the cleanup that stops
+  its route finishes, and its tick reports no completion. A reservation is
+  identified by a token; if the id was unsubscribed (and perhaps reserved
+  again) before activation, the stale caller gets
   `{:error, :stale_reservation}` and the bus is reconciled for the id's
   current owner, or the caller removes its own subscription if there is none.
+
+  Plugin systems are declared by `:scheduled_systems` registrations, whose
+  metadata uses `:every` (positive integer, default 1) and optional
+  `:config`; runtime specs call the same divisor `:divisor`. Plugin systems
+  are activated at plugin startup and restored after a bus restart by
+  `AlchemyCore.EventBus.Subscriptions.init/1`; their bus subscription ids use
+  `{:plugin, owner, {:scheduled_system, key}}`. Runtime bus subscription ids
+  are `{:tick_scheduler, namespace, id}` and are reconciled by this
+  scheduler after a bus restart.
+
   Reconciliation after a bus restart or a `:no_subscriber` dispatch runs in
-  one task at a time under the dispatch supervisor. It makes this scheduler's
-  runtime subscriptions match the membership it was given, and its result
-  only counts if membership has not changed since (a generation fence);
-  otherwise it runs again.
+  one task at a time under the dispatch supervisor. It makes this
+  scheduler's runtime subscriptions match the membership it was given, and
+  its result only counts if membership has not changed since (a generation
+  fence); otherwise it runs again. While it runs, runtime ticks are withheld
+  with reason `:reconciling`.
 
   ## Options
 
@@ -60,6 +88,11 @@ defmodule AlchemyCore.TickScheduler do
       `nil` starts an unnamed instance.
     * `:dispatch_timeout_ms` - positive integer, default `5_000`.
 
+  The clock module implements `monotonic_ms/1` and `send_at/4`, and receives
+  the same state for both. The production clock reads
+  `System.monotonic_time(:millisecond)` and uses
+  `Process.send_after(..., abs: true)`; it never reads wall-clock time.
+
   ## Telemetry
 
   Metadata always holds `shard: :default` and `tick_number`.
@@ -69,14 +102,25 @@ defmodule AlchemyCore.TickScheduler do
     * `[:alchemy, :tick_scheduler, :tick, :lag]` - `%{lag_ms: n}`, once per
       wakeup (`max(0, actual - intended deadline)`) and, with `system_id`,
       once per system dispatch completion (`max(0, completion -
-      scheduled_at_ms)`), after that system is idle again.
+      scheduled_at_ms)`), after that system is idle again. The per-system
+      event is emitted after the task result, its `:DOWN`, any route cleanup,
+      and clearing busy.
     * `[:alchemy, :tick_scheduler, :tick, :skipped]` - `%{count: n}`, once
       per withheld eligible delivery (with `system_id` and `reason`:
-      `:busy`, `:cleanup_pending`, `:reconciling` or `:dispatch_unavailable`)
-      or once for missed global deadline slots (without `system_id`).
+      `:busy`, `:cleanup_pending`, `:reconciling` or
+      `:dispatch_unavailable`) or once for missed global deadline slots
+      (without `system_id`; `count` is the number of slots).
     * `[:alchemy, :tick_scheduler, :system, :failed]` - `%{count: 1}`, with
       `system_id` and `reason`, for a dispatch that failed, timed out or
       reached no handler (`:no_subscriber`). The tick is not retried.
+
+  ## Restart
+
+  A scheduler restart resets `tick_number` and `game_time_ms` to zero, so
+  the next tick is number 1. Plugin systems are reloaded from
+  `AlchemyCore.PluginRegistry`; runtime systems are not restored. Tick
+  persistence is out of scope and belongs with durable delivery work
+  (issue #22).
   """
 
   use GenServer, restart: :permanent
@@ -129,6 +173,12 @@ defmodule AlchemyCore.TickScheduler do
 
   ## Public API
 
+  @doc """
+  Starts the scheduler. The options are described in the module. `:interval_ms`
+  falls back to `config :alchemy_core, AlchemyCore.TickScheduler, interval_ms:
+  ...`; without either, startup fails with `{:invalid_option, :interval_ms,
+  nil}`.
+  """
   def start_link(opts \\ []) do
     {name, opts} = Keyword.pop(opts, :name, __MODULE__)
     gen_opts = if name, do: [name: name], else: []
@@ -138,12 +188,16 @@ defmodule AlchemyCore.TickScheduler do
   @doc """
   Subscribes a runtime system. The spec holds a unique `:id`, a handler
   `:module` implementing `Alchemy.EventHandler`, a positive `:divisor`
-  (default 1) and an optional `:config`.
+  (default 1) and an optional `:config`. The same value is called `:every`
+  in a plugin's `:scheduled_systems` metadata.
 
   The bus subscription is installed in the calling process between
-  reserving the id and activating the system. Returns
-  `{:error, {:draining, id}}` while an unsubscribed system with that id still
-  has work in flight.
+  reserving the id and activating the system; the scheduler never calls the
+  bus subscription server. Returns `{:error, {:draining, id}}` while an
+  unsubscribed system with that id still has work in flight. If the id is
+  unsubscribed (and perhaps reserved again) before activation completes,
+  returns `{:error, :stale_reservation}` and leaves the id's current
+  subscription intact.
   """
   @spec subscribe_system(map(), GenServer.server()) :: {:ok, system_id()} | {:error, term()}
   def subscribe_system(spec, server \\ __MODULE__) do
@@ -191,7 +245,9 @@ defmodule AlchemyCore.TickScheduler do
   Removes the runtime system `id`: the scheduler stops dispatching to it,
   then its bus subscription is removed in the calling process. A tick still
   in flight for it reports no completion, and the id stays draining until
-  that work finishes.
+  that work finishes. Only runtime systems can be removed; a plugin system
+  follows manifest activation, and an unknown id returns
+  `{:error, :not_found}`.
   """
   @spec unsubscribe_system(system_id(), GenServer.server()) :: :ok | {:error, :not_found}
   def unsubscribe_system(id, server \\ __MODULE__) do
