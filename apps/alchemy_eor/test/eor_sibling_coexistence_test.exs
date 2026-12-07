@@ -41,7 +41,7 @@ defmodule AlchemyEor.SiblingCoexistenceTest do
     end
 
     assert :ok = TestPipeline.send_bytes(wire, <<255, 253, 25>>)
-    assert {:timeout, _} = catch_exit(TestPipeline.recv(wire, 200))
+    AlchemyEor.TestSilence.assert_no_output(wire)
     assert Connection.info(conn).options[25].local == :yes
     assert_receive {:alchemy_eor, :negotiated, {:do, 25}, {:yes, :empty}}, 1_000
     refute_received {:alchemy_eor, _, _, _}

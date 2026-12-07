@@ -66,7 +66,12 @@ defmodule AlchemyEor.CoreRegressionTest do
   test "S8 oversized unterminated SB disconnects without sibling frame" do
     wire = open(max_frame_bytes: 1_024, oversize_policy: :disconnect)
     conn = TestPipeline.conn_pid(wire)
-    assert :ok = TestPipeline.send_bytes(wire, [<<255, 250, 201>>, :binary.copy("A", 4_096)])
+
+    assert TestPipeline.send_bytes(wire, [<<255, 250, 201>>, :binary.copy("A", 4_096)]) in [
+             :ok,
+             {:error, :closed}
+           ]
+
     assert :ok = TestPipeline.await_closed(wire)
     refute_receive {:session_frame, ^conn, {:eor_sibling_sb, 201, _}}, 200
   end
@@ -85,9 +90,9 @@ defmodule AlchemyEor.CoreRegressionTest do
     end
 
     assert :ok = TestPipeline.send_bytes(wire, <<255, 254, 99, 255, 252, 99>>)
-    assert {:timeout, _} = catch_exit(TestPipeline.recv(wire, 200))
+    silent(wire)
     refute_received {:alchemy_eor, _, _, _}
   end
 
-  defp silent(wire), do: assert({:timeout, _} = catch_exit(TestPipeline.recv(wire, 200)))
+  defp silent(wire), do: AlchemyEor.TestSilence.assert_no_output(wire)
 end

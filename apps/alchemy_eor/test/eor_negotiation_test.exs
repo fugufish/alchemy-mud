@@ -9,7 +9,7 @@ defmodule AlchemyEor.NegotiationTest do
     TestPipeline.open(:test_transport, handlers: [{@handler, Keyword.put(opts, :notify, self())}])
   end
 
-  defp silent(wire), do: assert({:timeout, _} = catch_exit(TestPipeline.recv(wire, 200)))
+  defp silent(wire), do: AlchemyEor.TestSilence.assert_no_output(wire)
 
   test "S2 default offer settles on DO and duplicate DO is silent" do
     {shadow, [{:will, 25}]} = QMethod.request(QMethod.new(), :us, 25, :enable)

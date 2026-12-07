@@ -8,7 +8,7 @@ defmodule AlchemyEor.PromptTest do
     wire = TestPipeline.open(:test_transport, session: {AlchemyCore.TestSession, notify: self()})
     assert :ok = Connection.push(TestPipeline.conn_pid(wire), {:prompt, "a\nb"})
     assert {:ok, "a\r\nb"} = TestPipeline.recv(wire)
-    assert {:timeout, _} = catch_exit(TestPipeline.recv(wire, 200))
+    AlchemyEor.TestSilence.assert_no_output(wire)
   end
 
   test "S4 EOR marks only accepted prompts and escapes text once" do
@@ -22,7 +22,7 @@ defmodule AlchemyEor.PromptTest do
     end
 
     assert :ok = TestPipeline.send_bytes(wire, <<255, 253, 25>>)
-    assert {:timeout, _} = catch_exit(TestPipeline.recv(wire, 200))
+    AlchemyEor.TestSilence.assert_no_output(wire)
     assert :ok = Connection.push(conn, {:text, "a\nb"})
     assert {:ok, "a\r\nb"} = TestPipeline.recv(wire)
     assert :ok = Connection.push(conn, {:prompt, "a\nb"})
@@ -34,6 +34,6 @@ defmodule AlchemyEor.PromptTest do
     assert {:ok, <<255, 252, 25>>} = TestPipeline.recv(wire)
     assert :ok = Connection.push(conn, {:prompt, "a\nb"})
     assert {:ok, "a\r\nb"} = TestPipeline.recv(wire)
-    assert {:timeout, _} = catch_exit(TestPipeline.recv(wire, 200))
+    AlchemyEor.TestSilence.assert_no_output(wire)
   end
 end
