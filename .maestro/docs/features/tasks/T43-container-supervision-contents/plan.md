@@ -1,5 +1,5 @@
 # Plan: Container supervision and Contents
-**Status:** Draft
+**Status:** Approved
 **Task:** T43 Container supervision: Contents supervisor and parented attach (#43)
 **PRD:** GitHub issue #43@e83c82d4c95252818b717576dd833609a89fa7b3
 
