@@ -92,10 +92,10 @@ defmodule AlchemyCore.TickSchedulerCadenceTest do
     end
 
     test "two real-timer starts with different intervals each track their own" do
-      Application.put_env(:alchemy_core, @scheduler, interval_ms: 10)
-      assert_real_cadence(10, configured: true)
-      Application.put_env(:alchemy_core, @scheduler, interval_ms: 25)
-      assert_real_cadence(25, configured: true)
+      Application.put_env(:alchemy_core, @scheduler, interval_ms: 20)
+      assert_real_cadence(20, configured: true)
+      Application.put_env(:alchemy_core, @scheduler, interval_ms: 50)
+      assert_real_cadence(50, configured: true)
     end
   end
 
