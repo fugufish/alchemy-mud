@@ -41,7 +41,9 @@ defmodule AlchemyCore.Notifier.Delivery do
     * Any other exit is a charged `{:error, {:receiver_exit, reason}}`. This
       includes bare `:shutdown` or `:noproc` with no call context, `:timeout`,
       custom reasons, and calls to another process. Exits are classified by
-      reason alone, never by checking whether the pid is still alive.
+      reason alone, never by checking whether the pid is still alive, so a
+      dead bound pid is not by itself a closed session: a callback that
+      times out after the pid died is still charged.
     * Any other `{:error, reason}` is returned unchanged and charged.
     * Raises and non-conforming returns are not caught and are charged by the
       worker.

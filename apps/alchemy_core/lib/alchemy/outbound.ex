@@ -16,16 +16,17 @@ defmodule Alchemy.Outbound do
   the same node at the same time, and each receives frames through its own
   module. A pid keeps its module for its whole life.
 
-  Outbound delivery maps `:ok` to an ack and `{:error, :closed}` to a
-  non-chargeable closed session that is postponed. Any other error is a
-  charged failure. When the callback lets an exit escape, delivery classifies
+  Outbound delivery maps `:ok` to an ack, and `{:error, :closed}` or
+  `{:error, :closed_session}` to a non-chargeable closed session that is
+  postponed. Any other error is a charged failure. When the callback lets an exit escape, delivery classifies
   it by the exit reason alone. A gone-process reason (`:noproc`, `:normal`,
   `:shutdown`, `{:shutdown, _}`, `:killed` or `:noconnection`) in a
   `GenServer`, `:gen_server` or `:gen` call context that names the bound pid
   is a closed session. Every other exit is a charged
   `{:error, {:receiver_exit, reason}}`: bare `:shutdown` or `:noproc` with no
   call context, `:timeout`, custom reasons, and calls to another process.
-  Raises are not caught.
+  A dead bound pid is therefore not by itself a closed session: an exit with
+  any other reason is charged even if the pid has died. Raises are not caught.
 
   The default Telnet connection module catches every call exit in its `push/2`
   and returns `{:error, :closed}`, including timeouts and crash reasons. For

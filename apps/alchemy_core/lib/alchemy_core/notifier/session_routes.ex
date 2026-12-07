@@ -38,10 +38,13 @@ defmodule AlchemyCore.Notifier.SessionRoutes do
   Lookup and push are not serialized with replacement, so a superseded but
   still-live connection may receive a message of its own incarnation that was
   already in flight. It can never receive another incarnation's message.
-  Connections must close promptly when superseded. A dead pid returns
-  `{:error, :closed}`, which outbound delivery postpones as a non-chargeable
-  `:closed_session`. The same error on an inbound delivery is a charged
-  failure.
+  Connections must close promptly when superseded. For a dead pid the default
+  `AlchemyCore.Connection` receiver returns `{:error, :closed}`, which outbound
+  delivery postpones as a non-chargeable `:closed_session`. For other modules
+  the result depends on the callback and is classified as documented in
+  `AlchemyCore.Notifier.Delivery`; a dead pid can then also surface as a
+  charged `{:receiver_exit, reason}`. The same `:closed_session` error on an
+  inbound delivery is a charged failure.
 
   The registry lives on one node. In v1 the outbound worker pool runs on this
   same node, where these bindings exist. A second delivery node is unsupported.
