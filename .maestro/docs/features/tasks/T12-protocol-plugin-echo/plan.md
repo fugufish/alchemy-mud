@@ -2,12 +2,12 @@
 **Status:** Draft
 **Task:** T12 Protocol plugin: ECHO (#12)
 **PRD:** GitHub issue #12@b44981a
-**QA:** qa-plan.md@7d84345 (AC1–AC6, S1–S15)
+**QA:** qa-plan.md@e71bc25 (AC1–AC6, S1–S18)
 **User-visible:** no — this is protocol negotiation and a developer API; all QA scenarios are automated.
 
 ## Global constraints
 
-Source of truth is the revised QA plan at `7d84345` (currently Draft), the issue #12 reference it records, this task brief, and the existing T2/T3/T6 contracts. The GitHub issue body was unavailable from this worktree when planning; its content is represented by the QA plan. There is no UX document in this task folder. This plan changes documentation only; implementation tasks below describe later work.
+Source of truth is the revised QA plan at `e71bc25` (currently Draft), the issue #12 reference it records, this task brief, and the existing T2/T3/T6 contracts. The GitHub issue body was unavailable from this worktree when planning; its content is represented by the QA plan. There is no UX document in this task folder. This plan changes documentation only; implementation tasks below describe later work.
 
 **Verified project facts.** `AlchemyCore.Connection` currently handles only `:push` and `:info` calls. It serializes parsing, negotiation, handler state and output queue writes in one process. `AlchemyCore.Connection.Negotiation` maps each option to the first handler listing it, calls that owner for inbound negotiation, emits handler output, and applies any output transform. Its core state has `:no`, `:requested`, `:wantyes`, and `:yes`, but no `:wantno`: outbound `WONT`/`DONT` settles core immediately, and core drops a confirming negative verb from `:no`. `options/1` lists only options that have been touched. `AlchemyTelnet.QMethod` already implements RFC 1143 with `:wantno` and an opposite-request queue, and its moduledoc describes how sibling handlers settle `:wantno` under core. The existing `AlchemyTelnet.Handler` owns only `[0, 3, 6]` and has a no-op catch-all. Its TIMING-MARK response to `DO 6` is one batch `[{:will, 6}, {:wont, 6}]`; the existing test requires option 6 to end at `:no` and a repeated `DO 6` to receive the same pair. `AlchemyCore.TestPipeline`, the T6 live-peer support, and `MUD_PORT` handling exist.
 
@@ -41,7 +41,7 @@ Do not add a `:wantno` timer: a timeout that permits a new `WILL` would make a l
 
 ## Waves
 
-Four sequential waves have one task each: Wave 1 writes S1–S15 tests before implementation, including failing new behavior and baseline regressions; Wave 2 implements the core request API and `:wantno`; Wave 3 implements the ECHO plugin; Wave 4 documents usage.
+Four sequential waves have one task each: Wave 1 writes S1–S18 tests before implementation, including failing new behavior and baseline regressions; Wave 2 implements the core request API and `:wantno`; Wave 3 implements the ECHO plugin; Wave 4 documents usage.
 
 ### Task 1. Scaffold the app and write failing acceptance tests
 **Role:** dev
@@ -49,11 +49,11 @@ Four sequential waves have one task each: Wave 1 writes S1–S15 tests before im
 **Wave:** 1
 **Depends on:** none
 **Files:** apps/alchemy_echo/mix.exs, apps/alchemy_echo/.formatter.exs, apps/alchemy_echo/test/test_helper.exs, apps/alchemy_echo/test/support/test_peer.ex, apps/alchemy_echo/test/echo_registration_test.exs, apps/alchemy_echo/test/echo_sibling_coexistence_test.exs, apps/alchemy_echo/test/echo_timing_mark_regression_test.exs, apps/alchemy_echo/test/echo_q_method_agreement_test.exs, apps/alchemy_echo/test/echo_q_method_crossed_offer_test.exs, apps/alchemy_echo/test/echo_restore_resuppress_test.exs, apps/alchemy_echo/test/echo_suppress_idempotent_test.exs, apps/alchemy_echo/test/echo_restore_idempotent_test.exs, apps/alchemy_echo/test/echo_unsolicited_do_test.exs, apps/alchemy_echo/test/echo_unsolicited_will_test.exs, apps/alchemy_echo/test/echo_default_off_and_pipeline_test.exs, apps/alchemy_echo/test/echo_fragmentation_test.exs, apps/alchemy_echo/test/echo_live_boot_test.exs, apps/alchemy_echo/test/echo_docs_test.exs, apps/alchemy_core/test/connection_request_option_test.exs, apps/alchemy_core/test/connection_wantno_test.exs
-**Covers:** S1, S2, S3, S4, S5, S6, S7, S8, S9, S10, S11, S12, S13, S14, S15
+**Covers:** S1, S2, S3, S4, S5, S6, S7, S8, S9, S10, S11, S12, S13, S14, S15, S16, S17, S18
 
 Copy the T6 test-support conventions, keeping application modules absent so tests fail at runtime and compilation can still pass via `apply/3` or module attributes. Put the non-ECHO fixture owner inline in `connection_request_option_test.exs`. Use `TestPipeline` with `:test_transport` for S2–S10 and the new re-prompt regression. Assert exact bytes and no trailing bytes for S3–S8; verify both handler orders for S2. In S3, read helper state from the notify for `{:request, :will, 1}` and `{:request, :wont, 1}`, then from the peer's `{:dont, 1}` confirmation, comparing each with core's `:wantyes`, `:wantno`, and final `:no` snapshots. In S9, assert `Map.get(Connection.info(conn).options, 1, %{local: :no, remote: :no}).local == :no`, then verify `options[1]` after suppression and the line reaches the session. S12 uses `Code.fetch_docs(AlchemyEcho)` and `__DIR__`-relative paths to the app README and root README; assert suppress/restore and password or login context.
 
-**S13–S15 and additional core regressions.** S13's `echo_restore_resuppress_test.exs` drives the real plugin. S14's `connection_wantno_test.exs` drives an inline generic owner on a different option. Both start at settled `:yes`, request disable then re-enable before client confirmation, assert only `WONT` before client `DONT`, then one `WILL`, then client `DO`, with no extra replies and core plus the relevant owner state ending `:yes`. S15 in the core file pins T16's inbound paths: peer `DONT` at `:wantyes` produces no `WONT`, and peer `DONT` at `:yes` produces exactly one `WONT`. In that same core file, test inbound `DO`/`WILL` at `:wantno` with both `:empty` and `:opposite` queues, owner-emitted positive and negative at `:wantno`, and the absence of a `:wantno` timer. Name the TIMING-MARK regression explicitly in `echo_timing_mark_regression_test.exs`, using `AlchemyTelnet.Handler` alone: `DO 6` must yield `WILL 6, WONT 6` and `options[6].local == :no`; repeating `DO 6` must do the same without a crash. This keeps core tests independent of the Telnet plugin and lets Task 2 run the regression before the ECHO handler exists. Core request tests cover owner-only dispatch, ordered ops, owner no-op, invalid request, unowned request, and closed/closing/queue-overflow results. The additional cases need QA rows listed under Unresolved.
+**S13–S18 regressions.** S13's `echo_restore_resuppress_test.exs` drives the real plugin. S14's `connection_wantno_test.exs` drives an inline generic owner on a different option. Both start at settled `:yes`, request disable then re-enable before client confirmation, assert only `WONT` before client `DONT`, then one `WILL`, then client `DO`, with no extra replies and core plus the relevant owner state ending `:yes`. S15 in the core file pins T16's inbound paths: peer `DONT` at `:wantyes` produces no `WONT`, and peer `DONT` at `:yes` produces exactly one `WONT`. S17 and S18 in that file cover inbound `DO`/`WILL` at `:wantno` with both queue states, owner-emitted positive and negative at `:wantno`, request queue updates, and the absence of a `:wantno` timer. S16 names the TIMING-MARK regression in `echo_timing_mark_regression_test.exs`, using `AlchemyTelnet.Handler` alone: `DO 6` must yield `WILL 6, WONT 6` and `options[6].local == :no`; repeating `DO 6` must do the same without a crash. This keeps core tests independent of the Telnet plugin and lets Task 2 run S16 before the ECHO handler exists. Core request tests cover owner-only dispatch, ordered ops, owner no-op, invalid request, unowned request, and closed/closing/queue-overflow results.
 
 For S11, `AlchemyEcho.TestPeer` starts plugins `[:alchemy_telnet, :alchemy_echo]` with `connection: [protocol_handlers: [:telnet_baseline, :echo]]`. Assert `Application.fetch_env!(:alchemy_core, :mud_port)` equals `String.to_integer(System.fetch_env!("MUD_PORT"))`, bind and release it as T6's precheck, then override the live listener. On one connection, send unsolicited `DO 1` first and expect `<<255, 252, 1>>`; then poll `:peer.call(peer, DynamicSupervisor, :which_children, [AlchemyCore.ConnectionSupervisor])` to identify that live connection pid, call `:peer.call(peer, AlchemyEcho, :suppress, [pid])`, and expect `<<255, 251, 1>>`. Do not race the pending `DO` against suppress. Do not change current tests to make these pass.
 
@@ -63,7 +63,7 @@ For S11, `AlchemyEcho.TestPeer` starts plugins `[:alchemy_telnet, :alchemy_echo]
 **Wave:** 2
 **Depends on:** 1
 **Files:** apps/alchemy_core/lib/alchemy_core/connection.ex, apps/alchemy_core/lib/alchemy_core/connection/negotiation.ex, apps/alchemy_core/lib/alchemy/protocol/handler.ex
-**Covers:** S14, S15
+**Covers:** S14, S15, S16, S17, S18
 
 Implement the exact `request_option/3` and `:wantno` contracts above. Keep `Negotiation.call/5`'s signature and use it for requests, including T9 frame return handling if merged. Widen `Alchemy.Protocol.Handler.option_event` for the synthetic request. Make `connection_request_option_test.exs` and `connection_wantno_test.exs` green, including every `:wantno` event. Make the named TIMING-MARK repeat regression in `echo_timing_mark_regression_test.exs` green too. Preserve S15's two T16 inbound behaviors and run existing T3 core and T6 Telnet tests. Their assertions, including `telnet_timing_mark_test.exs:17`, must not change: TIMING-MARK's `:requested → :yes → :no` happens in one output batch, while `:wantno` requires `:yes` in the batch's starting snapshot. If an assertion changes, identify its exact prior event path and reason before revising the plan or test. Do not edit `apps/alchemy_telnet` or Task 1 tests.
 
@@ -73,7 +73,7 @@ Implement the exact `request_option/3` and `:wantno` contracts above. Keep `Nego
 **Wave:** 3
 **Depends on:** 1, 2
 **Files:** apps/alchemy_echo/lib/alchemy_echo.ex, apps/alchemy_echo/lib/alchemy_echo/manifest.ex, apps/alchemy_echo/lib/alchemy_echo/handler.ex
-**Covers:** S1, S2, S3, S4, S5, S6, S7, S8, S9, S10, S11, S13
+**Covers:** S1, S2, S3, S4, S5, S6, S7, S8, S9, S10, S11, S13, S16
 
 Implement the package and interface contract. Use `AlchemyTelnet.QMethod` directly for every option-1 negotiation transition. Keep policy default refusal and optional `accept_do?`; let the actual peer confirmation settle both WANTNO machines. Make all protocol, re-prompt, and live-boot scenarios green. S12 is expected to stay red until Task 4 adds documentation. Run the applicable suites, compile with warnings as errors, and format check. Preserve current core and Telnet assertions and leave their code unchanged.
 
@@ -100,11 +100,3 @@ Document plugin ID/key and opt-in configuration, `AlchemyEcho.suppress/1` before
 ## Unresolved
 
 No controller decision is blocking the implementation plan. The GitHub issue body could not be fetched in this environment; confirm its scope against the QA plan when issue access is restored. Follow up outside T12 by updating `AlchemyTelnet.QMethod`'s moduledoc: its self-fed `DONT`/`WONT` guidance describes the old core without `:wantno` and will be stale after this task.
-
-S14 covers the negative confirmation and queued re-enable; S15 covers two pre-existing inbound paths. Ask QA to add these exact automated, non-user-facing rows to `qa-plan.md` so the additional Task 1 core tests are traceable:
-
-| Proposed ID | Scenario and expected result | Test |
-|---|---|---|
-| S16 | TIMING-MARK compatibility: with `AlchemyTelnet.Handler`, send `DO 6` twice. Each receives exactly `WILL 6, WONT 6`; `options[6].local` is `:no` after each pair and the connection stays open. This pins the output-batch starting-state rule. | `apps/alchemy_echo/test/echo_timing_mark_regression_test.exs` |
-| S17 | Generic owner at core `:wantno`: peer `DO` (local) or `WILL` (remote) settles to `:no` with `:empty` queue or `:yes` with `:opposite` queue, with no reply and no crash. The inline fixture's recorded state/queue matches core in both cases. | `apps/alchemy_core/test/connection_wantno_test.exs` |
-| S18 | Generic owner at core `:wantno`: an owner-emitted positive is held as `:opposite` without a wire verb; an owner-emitted negative is a no-op with no duplicate and clears the opposite queue. A matching positive or negative `request_option/3` updates the same queue. Waiting past `negotiation_timeout_ms` does not release `:wantno` or emit a new verb; it remains pending until peer confirmation or close. | `apps/alchemy_core/test/connection_wantno_test.exs` |
