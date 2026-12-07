@@ -1,5 +1,5 @@
 # Plan: Health endpoint
-**Status:** Draft
+**Status:** Approved
 **Task:** T54 Health endpoint (#54)
 **PRD:** GitHub issue #54@2b97cc4
 **User-visible:** no — the unauthenticated endpoint is an operational health probe; all approved scenarios are automated and require no UX sign-off.
