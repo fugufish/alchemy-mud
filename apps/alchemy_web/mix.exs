@@ -17,11 +17,14 @@ defmodule AlchemyWeb.MixProject do
 
   def application do
     [
-      extra_applications: [:logger]
+      extra_applications: [:logger],
+      env: [plugin_manifest: AlchemyWeb.Manifest]
     ]
   end
 
   defp deps do
-    []
+    [
+      {:alchemy_core, in_umbrella: true}
+    ]
   end
 end
