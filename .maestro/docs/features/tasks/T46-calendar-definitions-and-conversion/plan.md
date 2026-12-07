@@ -7,7 +7,7 @@
 
 Sources: issue #46 (scope, exclusions, AC1–AC4), the approved `qa-plan.md`@`2b25584` (S1–S13, all automated, none user-facing), and the architect review of the first draft of this plan. There is no PRD, architecture or UX document. Task 1 alone writes the failing tests for all thirteen scenarios. Later tasks may add supporting assertions, but they must not weaken those tests.
 
-**Not user-facing.** No UI, seed data, throwaway accounts, flags, external services or stubs are needed, and there is no sign-off step. Every scenario is an ExUnit test in `apps/alchemy_calendar/test`, or a release-level test run from it (see Release enablement).
+**Not user-facing.** No UI, seed data, throwaway accounts, flags, external services or stubs are needed, and there is no sign-off step. Every scenario is an ExUnit test in `apps/alchemy_calendar/test`, or a release-level test run from it (`release_test.exs`, see Release registration and enablement).
 
 **Verified project facts (this worktree, `2b25584`).**
 - The umbrella has `alchemy_core`, `alchemy_runtime` and `alchemy_fixture_plugin`. Elixir is 1.20.5 and `mix.lock` pins `postgrex` 0.23.0. `jason` is **not** in `mix.lock`.
@@ -228,7 +228,7 @@ Verify that each test fails for its own reason (missing module, missing table, w
 **Tier:** pool
 **Wave:** 2
 **Depends on:** 1
-**Files:** mix.exs, apps/alchemy_calendar/lib/alchemy_calendar/manifest.ex, apps/alchemy_calendar/lib/alchemy_calendar/definition.ex, apps/alchemy_calendar/lib/alchemy_calendar/definition/month.ex, apps/alchemy_calendar/lib/alchemy_calendar/definition/season.ex, apps/alchemy_calendar/lib/alchemy_calendar/definition/holiday.ex, apps/alchemy_calendar/priv/repo/migrations/20261207004600_create_calendar_revisions.exs
+**Files:** mix.exs, apps/alchemy_calendar/lib/alchemy_calendar/manifest.ex, apps/alchemy_calendar/lib/alchemy_calendar/definition.ex, apps/alchemy_calendar/lib/alchemy_calendar/definition/month.ex, apps/alchemy_calendar/lib/alchemy_calendar/definition/season.ex, apps/alchemy_calendar/lib/alchemy_calendar/definition/holiday.ex, apps/alchemy_calendar/priv/repo/migrations/20261207004600_create_calendar_revisions.exs, apps/alchemy_calendar/README.md
 **Covers:** S1, S2
 
 - **Manifest.** Implement it exactly as in Interfaces, with `@behaviour Alchemy.Plugin`.
@@ -237,7 +237,7 @@ Verify that each test fails for its own reason (missing module, missing table, w
 - **Migration.** `AlchemyCalendar.Repo.Migrations.CreateCalendarRevisions` creates the table per Storage shape, with array defaults `'{}'`, `CHECK` constraints `hours_per_day > 0`, `minutes_per_hour > 0` and `revision > 0`, and a unique index on `[:world_id, :revision]`. It is reversible with `change/0`.
 - **Schema.** Stored fields, virtual `months`/`seasons`/`holidays`, and `timestamps(type: :utc_datetime_usec)`. Implement the pure `hydrate/1` and `to_storage/1` round trip, with no validation logic.
 
-S1 and S2 must be green. Confirm that `mix release alchemy --overwrite` still builds. `release_smoke_test` covers this in the umbrella suite.
+S1 and S2 must be green, including `release_test.exs`, which builds the `alchemy` release and migrates with the plugin enabled at runtime. `release_smoke_test` in `alchemy_runtime` must stay green with the extra `:load` app.
 
 ### Task 3. Add validation and the revision lock context
 **Role:** dev
