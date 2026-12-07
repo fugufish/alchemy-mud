@@ -124,8 +124,8 @@ Handlers can turn Telnet lines, subnegotiations, and commands into frames with
 `decode/2`, and encode application messages with `encode/2`. The first handler
 to claim an event or message wins. Unclaimed lines become `{:line, binary}`
 frames; unclaimed `{:text, iodata}` messages receive base NVT encoding
-(`0xFF` is doubled and line feeds become CRLF). Other unclaimed messages are
-dropped.
+(`0xFF` is doubled, bare carriage returns become `CR NUL` per RFC 854, and
+line feeds become `CRLF`). Other unclaimed messages are dropped.
 
 `Alchemy.Session` receives decoded frames and returns output messages. Its
 `init/2` context includes the connection pid, peer address, and negotiated
@@ -178,17 +178,28 @@ confirming `DONT 6` is ignored, and a later independent `DO 6` gets the same
 two replies again. This avoids leaving option 6 enabled, which would cause core
 to suppress subsequent requests.
 
-To offer BINARY when the handler starts, pass `offer: [{:will, 0}]` to request
+Registering by key passes the registration's empty metadata, so the handler
+uses its defaults: no offers and no notifications. To set handler options,
+list the handler directly instead of using `:telnet_baseline`:
+
+```elixir
+config :alchemy_core, AlchemyCore.TcpListener,
+  connection: [handlers: [{AlchemyTelnet.Handler, offer: [{:will, 0}]}]]
+```
+
+To offer BINARY when the handler starts, use `offer: [{:will, 0}]` to request
 the local side or `offer: [{:do, 0}]` to request the remote side. Either offer
 can be crossed by the peer's matching request and settles without a duplicate
 reply. `offer` accepts a list of `{:will | :do, 0 | 3}` entries; its default is
-`[]`. Set `notify: pid` to receive
+`[]`. Set `notify: pid` in the direct handler options to receive
 `{:alchemy_telnet, :negotiated, event, state}` after each negotiation event for
 options 0, 3, or 6. For `{:timeout, option}`, `state` reports the remote
 (`:him`) Q-method state. Option 6 has no persistent Q-method state and reports
 `nil`. Core times out unanswered offers after `negotiation_timeout_ms` (5
 seconds by default); the handler clears timed-out Q-method state and leaves
-the connection open.
+the connection open. Do not configure the key and direct handler together:
+both claim options 0, 3, and 6, and listener validation rejects the duplicate
+owners.
 
 Sibling option plugins can use `AlchemyTelnet.QMethod` directly: keep the
 result of `new/0` in handler state, use `request/4` for local offers and
