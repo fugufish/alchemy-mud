@@ -1,5 +1,5 @@
 # Plan: Core tick scheduler (game loop) and system subscriptions
-**Status:** Draft
+**Status:** Approved
 **Task:** T31 Core tick scheduler (game loop) and system subscriptions (#31)
 **PRD:** GitHub issue #31@5792ec2
 
