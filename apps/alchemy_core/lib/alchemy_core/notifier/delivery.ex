@@ -1,5 +1,21 @@
 defmodule AlchemyCore.Notifier.Delivery do
-  @moduledoc "Validated delivery value passed to notifier receivers."
+  @moduledoc """
+  Validated delivery value passed to notifier receivers.
+
+  `id` is the stable queue message id. Inbound dispatch copies it to
+  `payload["queue_message_id"]` so consumers can deduplicate retries. Outbound
+  delivery pushes `{:text, text}` only to the pid bound to that exact session
+  id and incarnation. A connection pid keeps that incarnation until the pid
+  exits, including after unbind or after a newer incarnation drops its
+  binding, so the lookup and the following push reach that connection or a
+  dead pid. Lookup and push are not serialized with replacement, so a
+  superseded but still-live connection may receive a message of its own
+  incarnation that was already in flight. It can never receive another
+  incarnation's message. Connections must close promptly when superseded.
+  `Connection.push/2` returns `{:error, :closed}` for a dead pid, and that
+  result is a non-chargeable `{:error, :closed_session}`. A missing binding
+  is the same error.
+  """
   alias AlchemyCore.Notifier.SessionRoutes
 
   defstruct [

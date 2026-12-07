@@ -1,5 +1,12 @@
 defmodule AlchemyCore.Notifier do
-  @moduledoc "Durable Postgres notification queue and delivery supervisor."
+  @moduledoc """
+  Durable Postgres notification queue and delivery supervisor.
+
+  The root instance owns the local `SessionRoutes` registry. In v1 every
+  outbound worker runs on that same node, because delivery resolves a local
+  connection binding. Test instances share the root registry and do not start
+  their own.
+  """
   use Supervisor
 
   alias AlchemyCore.Notifier.{Listener, Poller, SessionRoutes, Store, Worker}
