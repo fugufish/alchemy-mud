@@ -1,5 +1,5 @@
 # Plan: Protocol plugin: CHARSET
-**Status:** Draft
+**Status:** Approved
 **Task:** T11 Protocol plugin: CHARSET (#11)
 **PRD:** GitHub issue #11@c924524
 
