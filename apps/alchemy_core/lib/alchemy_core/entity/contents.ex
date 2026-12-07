@@ -12,6 +12,9 @@ defmodule AlchemyCore.Entity.Contents do
   `start_child/2` is a `GenServer.call/3` with timeout `:infinity`: a slow
   first start blocks only this container's Contents. While this process is
   alive it registers `{AlchemyCore.Entity.Contents, container_id}`.
+  `children/1` uses the default call timeout. Because a slow child start
+  blocks its Contents, attaching or detaching under the same container from
+  a child's `init/1` or `child_specs/1` deadlocks.
 
   On a child exit, Contents removes that child. A give-up exit of
   `{:shutdown, {:max_restarts, final_reason}}` emits `:child_failed` with

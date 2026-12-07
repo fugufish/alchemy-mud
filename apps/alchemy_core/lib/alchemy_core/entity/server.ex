@@ -4,6 +4,15 @@ defmodule AlchemyCore.Entity.Server do
   in the entity subtree by `AlchemyCore.Entity.Branch`, it registers the
   entity's address `{AlchemyCore.Entity, id}` only when the Branch publishes
   it as ready.
+
+  In a container, a server exit restarts only the server, from the spec
+  stored at the first start; `init/1` runs again with the original
+  `attach_data`, and the new server is published as ready the same way.
+  The container's helpers, Contents and children keep their pids.
+
+  `children/1` takes a container's ready server pid and returns
+  `AlchemyCore.EntitySupervisor.children/1` for that container. It does not
+  call the server, so an entity may call it on `self()` from its callbacks.
   """
 
   use GenServer
@@ -15,6 +24,20 @@ defmodule AlchemyCore.Entity.Server do
   @doc false
   def start_link({entity_id, module, attach_data}) do
     GenServer.start_link(__MODULE__, {entity_id, module, attach_data})
+  end
+
+  @doc """
+  The live child IDs of the container whose ready server is `server`. Same
+  result as `AlchemyCore.EntitySupervisor.children/1`; `{:error, :not_found}`
+  when `server` is not a ready entity server.
+  """
+  @spec children(pid()) ::
+          {:ok, [term()]} | {:error, :not_found | :not_container | :unavailable}
+  def children(server) do
+    case for({AlchemyCore.Entity, id} <- Registry.keys(@registry, server), do: id) do
+      [id | _] -> AlchemyCore.EntitySupervisor.children(id)
+      [] -> {:error, :not_found}
+    end
   end
 
   @impl true

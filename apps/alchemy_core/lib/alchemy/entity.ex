@@ -6,7 +6,10 @@ defmodule Alchemy.Entity do
   optional data. `attach/4` attaches an entity under the root, or under a
   container when `parent:` names that container. Optional `container?/0`
   marks a container; `child_specs/1` starts that entity's own helper
-  processes. This example starts one named worker child:
+  processes. A container restarts only the failed child and those started
+  after it, reusing the specs from its first start; the restart text below
+  describes non-container entities. This example starts one named worker
+  child:
 
       defmodule Game.Room do
         @behaviour Alchemy.Entity

@@ -14,8 +14,9 @@ defmodule AlchemyCore.Entity.Branch do
   A non-container starts `child_specs/1` in order and then
   `AlchemyCore.Entity.Server`. A container starts those helpers, then a
   reserved `AlchemyCore.Entity.Contents` child (`shutdown: :infinity`), then
-  the server. A helper that uses either reserved id is rejected on the
-  existing invalid-spec path as `{:duplicate_id, id}`.
+  the server. The Contents id is reserved only for containers; the server id
+  is reserved for every entity. A helper that uses a reserved id is rejected
+  on the existing invalid-spec path as `{:duplicate_id, id}`.
 
   The default `:one_for_all` strategy, used for a root entity, treats any
   subtree exit, `:normal` included, as a failure of the whole subtree. The
