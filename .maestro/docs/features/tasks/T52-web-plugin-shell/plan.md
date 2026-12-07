@@ -7,6 +7,8 @@
 
 Sources: issue #52's acceptance criteria AC1–AC6, its out-of-scope list, and the approved `qa-plan.md` @ `5aca423` (S1–S7). Every scenario is automated. None is user-facing. There is no UX document, seed data, sign-off account, or feature flag. Task 1 alone writes the tests for all seven scenarios. S5 and S7 are already committed and stay unmodified. Later tasks may not weaken those tests.
 
+S2, S5, and S7 are regression guards for invariants already true at `e83c82d` (no socket, empty `:plugins`, core not reaching web), so they cannot fail before the change. Their red/green proof is that S5 and S7 already exist and that S2 must stay green after Task 2 adds the `:alchemy_core` dependency. S1, S3, S4, and S6 are the failing tests.
+
 **Product shape.** Add umbrella app `apps/alchemy_web`, following `apps/alchemy_fixture_plugin`. Elixir `~> 1.20`. Shared umbrella paths: `build_path: "../../_build"`, `config_path: "../../config/config.exs"`, `deps_path: "../../deps"`, `lockfile: "../../mix.lock"`. `extra_applications: [:logger]`. `application/0` omits `:mod`. The only Mix dependency is `{:alchemy_core, in_umbrella: true}`. Application env is `plugin_manifest: AlchemyWeb.Manifest`. `AlchemyWeb.Manifest` implements `Alchemy.Plugin`. The manifest is `id: :alchemy_web`, `version: "0.1.0"`, `contract_version: Alchemy.Plugin.contract_version()`, `requires: []`, `registrations: []`, `children: []`, `migrations: nil`. The root `alchemy` release lists `alchemy_web: :load` beside the existing `alchemy_runtime: :permanent` and `alchemy_core: :permanent`. The `alchemy_plugin_fixture` release stays as it is. `apps/alchemy_runtime/mix.exs` stays as it is. `apps/alchemy_core/mix.exs` gains no dependency on `:alchemy_web`. `config :alchemy_runtime, :plugins, []` stays. No `priv/` directory.
 
 **Out of scope.** Any listener or port, `WEB_PORT`, `WEB_BIND`, Bandit, Phoenix, PubSub, `/health` (#54), `ALCHEMY_PLUGINS` (#53), and outbound push (#55). No README edit. No change to `config/config.exs` or `config/runtime.exs`.
@@ -54,6 +56,8 @@ The snapshot is a `MapSet` of:
 
 Do not compile, query the Repo, or call Mix between the two snapshots. `async: false`.
 
+The test measures `:alchemy_web`'s incremental effect with `:alchemy_core` already started: the core listener is in both snapshots, and only a socket opened by starting `:alchemy_web` itself would show up in the diff. A socket that closes during inspection is skipped. Rescue errors from `:prim_inet.getstatus/1` and `:socket.info/1` and omit that entry. When the two snapshots differ, the failure message prints the entries present in only the before snapshot and the entries present in only the after snapshot.
+
 Rejected: asserting an empty absolute set, because the test VM already owns the distribution port, the core listener, and the Mix lock's listen socket from earlier work. Rejected: `:inet.i(:tcp)` as the assertion, because it returns `:ok` and only prints. Rejected: counting every TCP socket, because the Repo pool's client sockets are `tcp_inet` and a new checkout would flake the diff.
 
 ### Decision: S4 loads the real app from core's suite without a core dependency
@@ -62,7 +66,7 @@ Rejected: asserting an empty absolute set, because the test VM already owns the 
 
 `System.cmd("mix", ["compile", "--no-deps-check"], cd: <apps/alchemy_web>, env: [{"MIX_ENV", "test"}], stderr_to_stdout: true)`
 
-Require exit status 0. `Code.prepend_path/1` on `_build/test/lib/alchemy_web/ebin` (umbrella root is `Path.expand("../../..", __DIR__)` from `apps/alchemy_core/test`). Then `PluginLoader.load([:alchemy_web])` in this VM. Expected snapshot: `ids == [:alchemy_web]`, `registrations == []`, `children == [%{id: :alchemy_web, specs: []}]`.
+Require exit status 0. The ebin directory is `_build/test/lib/alchemy_web/ebin` (umbrella root is `Path.expand("../../..", __DIR__)` from `apps/alchemy_core/test`). Assert `File.dir?/1` on that directory before `Code.prepend_path/1`. `on_exit` removes it with `Code.delete_path/1`. Then `PluginLoader.load([:alchemy_web])` in this VM. Expected snapshot: `ids == [:alchemy_web]`, `registrations == []`, `children == [%{id: :alchemy_web, specs: []}]`.
 
 Supervisor proof runs in a fresh `:peer` started with `args: [~c"-pa" | :code.get_path()]` after that prepend, so the peer sees the new ebin. Copy the env of `:alchemy_core`, `:alchemy_runtime`, `:logger`, `:ecto`, `:ecto_sql`, `:postgrex`, and `:db_connection`, then set `:alchemy_runtime, :plugins` to `[:alchemy_web]` on the peer only. `Application.ensure_all_started(:alchemy_core)` must return `{:ok, _}`. `Supervisor.which_children(AlchemyCore.PluginSupervisor)` must be `[]`. Always `:peer.stop/1`. Do not change the parent VM's `:plugins` value. Umbrella apps share this VM, and a leaked list would fail `plugin_list_test.exs` when `alchemy_runtime` runs later.
 
@@ -72,7 +76,7 @@ Rejected: `{:alchemy_web, in_umbrella: true, only: :test}` on `alchemy_core`. `d
 
 New file `apps/alchemy_core/test/release_applications_test.exs`. `async: false`. `@moduletag timeout: 300_000`. No `@tag`. No `ExUnit` exclude. The pre-PR command runs this file.
 
-From the umbrella root (`Path.expand("../../..", __DIR__)`), `System.cmd("mix", ["release", "alchemy", "--overwrite"], env: [{"MIX_ENV", "prod"}], stderr_to_stdout: true)`. Inherit the parent environment so `DB_PORT` and `MUD_PORT` stay available, and do not put a port number in the test. The build is expected to exit 0 both before and after `:alchemy_web` exists. Consult the single `_build/prod/rel/alchemy/releases/*/alchemy.rel` with `:file.consult/1`. Read the mode from either a 3-tuple or a 4-tuple. Assert `:alchemy_web` is `:load`, and `:alchemy_core` and `:alchemy_runtime` are `:permanent`. Do not assert tuple order or the full application list, so a sibling `:load` line such as `:alchemy_calendar` still passes.
+From the umbrella root (`Path.expand("../../..", __DIR__)`), `System.cmd("mix", ["release", "alchemy", "--overwrite"], env: [{"MIX_ENV", "prod"}], stderr_to_stdout: true)`. Inherit the parent environment so `DB_PORT` and `MUD_PORT` stay available, and do not put a port number in the test. The build is expected to exit 0 both before and after `:alchemy_web` exists. Consult `_build/prod/rel/alchemy/releases/0.1.0/alchemy.rel` directly with `:file.consult/1`. Do not glob `releases/*`. The version segment is a module attribute `@root_version "0.1.0"` with a comment that it must match `version:` in the umbrella root `mix.exs`. That constant is the way this test reads the root version: `Mix.Project.config()[:version]` inside `apps/alchemy_core/test` is `alchemy_core`'s project (also `"0.1.0"` today, and not the release version if the two ever diverge), and parsing root `mix.exs` would reimplement Mix's keyword reader. Read the mode from either a 3-tuple or a 4-tuple. Assert `:alchemy_web` is `:load`, and `:alchemy_core` and `:alchemy_runtime` are `:permanent`. Do not assert tuple order or the full application list, so a sibling `:load` line such as `:alchemy_calendar` still passes.
 
 There is no existing test that reads release start types. `release_smoke_test.exs` builds the same release and then boots a daemon; it needs `DB_PORT` and `MUD_PORT`, and it is the wrong place to turn red while the release line is absent. A second `--overwrite` build is sequential: root `mix test` finishes the core child, including S6, before the runtime child runs the smoke test. Leave the `_build/prod` tree in place.
 
@@ -81,6 +85,8 @@ Rejected: `@tag :release`. Nothing excludes it today, and a tag that looks optio
 ## Waves
 
 Two waves. Wave 1 is Task 1 alone and writes every scenario test. Wave 2 makes those tests pass. `mix.lock` is expected to stay unchanged; do not add a Hex package to force a lock edit.
+
+Tasks 1 and 2 both list `apps/alchemy_web/mix.exs`. That share is safe because Task 2 depends on Task 1 and sits in a later wave, so the two tasks never edit the file at the same time.
 
 ### Task 1. Write failing tests for S1–S7
 **Role:** dev
@@ -94,19 +100,21 @@ Create `apps/alchemy_web/mix.exs` as a discovery shell so root `mix test` loads 
 
 Write the tests against the final contract in Global constraints. Reach `AlchemyWeb.Manifest` and `Alchemy.Plugin` through `Module.concat/1` and `apply/3`, so `MIX_ENV=test mix compile --warnings-as-errors` passes while the missing module is a failing assertion.
 
+S2, S5, and S7 are regression guards for invariants already true at `e83c82d` (no socket, empty `:plugins`, core not reaching web), so they cannot fail before the change. Their red/green proof is that S5 and S7 already exist and that S2 must stay green after Task 2 adds the `:alchemy_core` dependency. S1, S3, S4, and S6 are the failing tests. This task still lists `apps/alchemy_web/mix.exs`; Task 2 edits the same file in wave 2 because it depends on this task.
+
 - **S1** (`dependency_graph_test.exs`, `async: true`). Mirror the `.app` walk and the flattened `Mix.Project.deps_tree/0` walk from `dependency_graph_test.exs`. Forbidden set is exactly `[:alchemy_runtime, :phoenix]`. The current Mix app is `:alchemy_web`. Direct top-level deps (`Mix.Dep.cached/0` with `top_level`) are `[:alchemy_core]`. In both the `.app` closure and the deps tree, the only other in-umbrella app (directory under `apps/` with a `mix.exs`) is `:alchemy_core`. The compiled `.app` has no `:mod` key, and `:env` `:plugin_manifest` is `AlchemyWeb.Manifest`.
-- **S2** (`no_socket_test.exs`). The listening-socket diff from the S2 decision. `on_exit` stops `:alchemy_web`.
+- **S2** (`no_socket_test.exs`). The listening-socket diff from the S2 decision, including the rescue/skip of `getstatus` and `info` errors and the printed differing entries. It measures `:alchemy_web`'s incremental effect with core prestarted. `on_exit` stops `:alchemy_web`.
 - **S3** (`manifest_test.exs`, `async: true`). `Code.ensure_loaded?/1` and `function_exported?(module, :manifest, 0)`, then `manifest/0`. Assert the struct module is `Alchemy.Plugin.Manifest` and the field values from Global constraints, including `version == "0.1.0"`.
-- **S4**. The compile, `PluginLoader.load/1` snapshot, and `:peer` supervisor assertions from the S4 decision. The parent `:plugins` env is unchanged at the end of the test.
+- **S4**. The compile, `PluginLoader.load/1` snapshot, and `:peer` supervisor assertions from the S4 decision. Assert the ebin directory exists before `Code.prepend_path/1`, and `on_exit` calls `Code.delete_path/1`. The parent `:plugins` env is unchanged at the end of the test.
 - **S5.** Confirm `apps/alchemy_runtime/test/plugin_list_test.exs` exists. Do not edit it.
-- **S6.** The release consult from the S6 decision. Before the release line exists, the build exits 0 and the assertion fails because `:alchemy_web` is absent.
+- **S6.** The release consult from the S6 decision: the exact `releases/0.1.0/alchemy.rel` path from `@root_version`, not a wildcard. Before the release line exists, the build exits 0 and the assertion fails because `:alchemy_web` is absent.
 - **S7.** Confirm `apps/alchemy_core/test/dependency_graph_test.exs` exists and that `@forbidden` still lists `:alchemy_web`. Do not edit it.
 
 Run, from the umbrella root, after `bin/setup` and sourcing `.env.worktree`:
 
 `mix test apps/alchemy_web/test apps/alchemy_core/test/plugin_loader_web_plugin_test.exs apps/alchemy_core/test/release_applications_test.exs apps/alchemy_core/test/dependency_graph_test.exs apps/alchemy_runtime/test/plugin_list_test.exs`
 
-Expected: S1, S3, S4, and S6 fail. S2 passes for the empty shell. S5 and S7 pass. `git diff --exit-code` is clean for the two existing test files. Then `MIX_ENV=test mix compile --warnings-as-errors` passes.
+Expected: S1, S3, S4, and S6 fail. S2, S5, and S7 pass, because they guard invariants already true at `e83c82d`. `git diff --exit-code` is clean for the two existing test files. Then `MIX_ENV=test mix compile --warnings-as-errors` passes.
 
 ### Task 2. Add the web app, manifest, and release entry
 **Role:** dev
