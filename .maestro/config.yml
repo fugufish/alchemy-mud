@@ -3,7 +3,7 @@ reference_tier: sonnet
 multiplexer: herdr
 issue_tracker: {kind: github}
 services: {mud: 4000, web: 3000, db: 5432}
-workflow: {test_command: "set -a; [ -f .env.worktree ] && . ./.env.worktree; set +a; mix test"}   # queue runs on the host; runtime.exs requires DB_PORT/MUD_PORT from .env.worktree
+workflow: {test_command: "set -a; [ -f .env.worktree ] && . ./.env.worktree; set +a; mix deps.get >/dev/null && mix test"}   # queue runs on the host in fresh checkouts: fetch Hex deps first; runtime.exs requires DB_PORT/MUD_PORT from .env.worktree
 
 # Cheapest first. Prices are USD per million tokens.
 tiers:
