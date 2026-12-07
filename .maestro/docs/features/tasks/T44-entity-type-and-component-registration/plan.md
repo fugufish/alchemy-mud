@@ -1,5 +1,5 @@
 # Plan: Entity type and component registration
-**Status:** Draft
+**Status:** Approved
 **Task:** T44 Entity type and component registration (#44)
 **PRD:** GitHub issue #44@c924524
 
