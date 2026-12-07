@@ -1,5 +1,5 @@
 # QA Plan: Protocol plugin: EOR
-**Status:** Draft
+**Status:** Approved
 **Task:** T16 Protocol plugin: EOR (#16)
 **PRD:** GitHub issue #16@b44981a
 
