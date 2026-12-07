@@ -1,5 +1,5 @@
 # Plan: Protocol plugin: MSSP
-**Status:** Draft
+**Status:** Approved
 **Task:** T13 Protocol plugin: MSSP (#13)
 **PRD:** GitHub issue #13@2b97cc4171c47280cd63793d89973a282deb9ab8
 
