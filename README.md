@@ -24,8 +24,6 @@ Core starts one `:one_for_one` supervisor in this order:
 10. `AlchemyCore.ConnectionSupervisor`
 11. `AlchemyCore.TcpListener`
 
-Several entries remain placeholders: Notifier (#4).
-
 ## Entities
 
 `AlchemyCore.EntitySupervisor` attaches one in-memory entity subtree per ID.
@@ -730,3 +728,67 @@ _build/prod/rel/alchemy/bin/alchemy start
 The release needs `DB_PORT` in its environment and connects to `alchemy_dev`
 unless `POSTGRES_DB` is set. It also accepts `DB_HOST`, `POSTGRES_USER`, and
 `POSTGRES_PASSWORD` as described above.
+
+## Notifier queue
+
+`AlchemyCore.Notifier.enqueue(attrs, repo: repo)` commits a typed inbound
+command or outbound presentation message and returns
+`{:ok, %{id: id, route_key: route, sequence: sequence}}`, or `{:error, reason}`.
+The `repo:` option defaults to `Alchemy.Repo`. An inbound message supplies a
+nonempty `route_key`; an outbound message supplies a `session_id` and
+`session_incarnation`, from which the queue derives its route. Both supply an
+allowlisted `message_type`, JSON-compatible payload, and `schema_version: 1`.
+Apply the core database migrations before enqueueing; the application does not
+migrate at startup. For example, an inbound command can be queued with:
+
+```elixir
+AlchemyCore.Notifier.enqueue(%{
+  direction: :inbound,
+  route_key: "player:42",
+  message_type: :command,
+  payload: %{name: "look"},
+  schema_version: 1
+})
+```
+
+Inbound route keys cannot use the reserved `session:` prefix. The currently
+supported pairs are inbound `:command` and outbound `:presentation`. Payloads
+must be JSON-compatible maps.
+The default receiver dispatches inbound commands to `EventBus` and hands
+outbound presentation to `Connection.push/2`. A custom receiver uses
+`deliver(%AlchemyCore.Notifier.Delivery{}, arg)` and returns `:ok` only after
+acceptance, or `{:error, reason}`. The delivery struct contains the stable
+`id`, `direction`, `route_key`, `sequence`, `message_type`, `payload`,
+`schema_version`, `session_id`, and `incarnation`.
+
+Delivery is at least once: a lease can expire after acceptance but before its
+ack is stored. Consumers needing one logical effect must deduplicate by the
+stable message ID; inbound EventBus payloads include it as `queue_message_id`.
+Only the earliest nonterminal message on each route can be claimed. Other
+routes progress independently. A failed delivery retries with bounded
+exponential delay (up to 30 seconds) and reaches `dead_letter` after three
+chargeable attempts by default; terminal rows release the route. A closed
+outbound session postpones delivery without charging an attempt until its
+enqueue-time TTL expires (five minutes by default). A worker TTL can shorten
+that stamped TTL, but cannot extend it. An inbound route or bus restart also
+postpones without charging while the row is younger than five minutes; after
+that cap, failures consume attempts and can dead-letter. A replacement session
+incarnation has a separate route and never receives the old incarnation's
+queued message. `SessionRoutes` holds local monitored bindings, so v1 outbound
+workers must run on the node with those bindings.
+
+The Postgres table is authoritative. `LISTEN/NOTIFY` wakes workers promptly;
+regular polling recovers missed notifications, expired leases, and messages
+after listener reconnect. If Postgres is unavailable, enqueue returns a
+tagged database error and workers remain alive and keep polling. Message
+transition telemetry uses `[:alchemy, :notifier, :message, event]`, where
+`event` is `:claimed`, `:acked`, `:failed`, `:dead_lettered`, or `:expired`;
+each carries `%{count: 1}` and message ID, route, and sequence metadata.
+Calling `AlchemyCore.Notifier.metrics(repo: repo)` returns a snapshot and emits
+`[:alchemy, :notifier, :metrics]` on success. `queue_depth` counts pending
+(including delayed) and leased rows; `oldest_message_age_ms` measures the
+oldest of those rows using Postgres time, or zero when empty. `attempt_count`
+and `failure_count` sum persisted values over all retained rows;
+`dead_letter_count` counts rows currently in `dead_letter`. A failed scrape
+returns `{:error, :database_unavailable}` without a snapshot event. Retention
+of acknowledged rows is outside this queue's current scope.

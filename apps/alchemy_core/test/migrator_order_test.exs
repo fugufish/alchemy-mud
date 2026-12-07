@@ -23,11 +23,14 @@ defmodule AlchemyCore.MigratorOrderTest do
 
         assert {:ok, ran} = migrator.up(repo, apps, log: false)
 
-        assert Enum.map(ran, &{&1.owner, &1.version}) == [
-                 {:alchemy_core, @core_baseline},
-                 {:mig_a, @mig_a},
-                 {:mig_b, @mig_b}
-               ]
+        {core, plugins} =
+          ran
+          |> Enum.map(&{&1.owner, &1.version})
+          |> Enum.split_while(fn {owner, _version} -> owner == :alchemy_core end)
+
+        assert [{:alchemy_core, @core_baseline} | _] = core
+        assert Enum.map(core, &elem(&1, 1)) == Enum.sort(Enum.map(core, &elem(&1, 1)))
+        assert plugins == [{:mig_a, @mig_a}, {:mig_b, @mig_b}]
 
         versions = MigrationCase.schema_versions(repo)
         assert @core_baseline in versions
