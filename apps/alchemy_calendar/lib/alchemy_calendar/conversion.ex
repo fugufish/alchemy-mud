@@ -4,7 +4,12 @@ defmodule AlchemyCalendar.Conversion do
   alias AlchemyCalendar.Definition
   alias AlchemyCalendar.Moment
 
-  @doc "Converts a nonnegative game-minute instant using a validated, hydrated definition."
+  @doc """
+  Converts a nonnegative game-minute instant using a validated definition.
+
+  A definition with empty virtual lists and populated storage arrays, such as
+  one from `Repo.get/2`, is hydrated first.
+  """
   @spec convert(Definition.t(), integer()) ::
           {:ok, Moment.t()} | {:error, :negative_instant | :invalid_instant}
   def convert(_definition, instant) when not is_integer(instant),
@@ -14,6 +19,7 @@ defmodule AlchemyCalendar.Conversion do
     do: {:error, :negative_instant}
 
   def convert(%Definition{} = definition, instant) do
+    definition = hydrate_stored(definition)
     minutes_per_day = definition.hours_per_day * definition.minutes_per_hour
     day_index = div(instant, minutes_per_day)
     days_per_year = Enum.sum(Enum.map(definition.months, & &1.days))
@@ -53,6 +59,12 @@ defmodule AlchemyCalendar.Conversion do
        minute_of_day: minute_of_day
      }}
   end
+
+  defp hydrate_stored(%Definition{months: [], month_names: [_ | _]} = definition) do
+    Definition.hydrate(definition)
+  end
+
+  defp hydrate_stored(%Definition{} = definition), do: definition
 
   defp month_and_day([month | rest], day, index) when day > month.days,
     do: month_and_day(rest, day - month.days, index + 1)

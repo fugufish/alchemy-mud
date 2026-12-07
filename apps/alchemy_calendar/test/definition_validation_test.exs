@@ -84,6 +84,32 @@ defmodule AlchemyCalendar.DefinitionValidationTest do
     rejects(%{attrs | dawn_start: -1}, :dawn_start)
   end
 
+  test "rejects integers above the Postgres integer maximum with no partial save" do
+    attrs = CalendarFixtures.valid_attrs()
+    rejects(%{attrs | hours_per_day: 3_000_000_000}, :hours_per_day)
+
+    rejects(
+      %{
+        attrs
+        | seasons: [],
+          months: [{"Frost", 3}, {"Thaw", 3_000_000_000}, {"Sun", 4}]
+      },
+      :months,
+      index: 1,
+      field: :days
+    )
+  end
+
+  test "rejects a float scalar with a single must-be-an-integer error" do
+    errors = rejects(%{CalendarFixtures.valid_attrs() | hours_per_day: 4.0}, :hours_per_day)
+    assert errors.hours_per_day == [{"must be an integer", []}]
+  end
+
+  test "returns nil for a non-binary world id or a non-integer revision" do
+    assert get(:not_binary, 1) == nil
+    assert get("w-val", :not_integer) == nil
+  end
+
   test "accepts tuple and map inputs and an empty season list" do
     assert {:ok, first} = create("w-tuples", CalendarFixtures.valid_attrs())
     assert first.revision == 1
@@ -152,17 +178,29 @@ defmodule AlchemyCalendar.DefinitionValidationTest do
         end)
       end)
 
+    racer =
+      Task.async(fn ->
+        send(parent, {:racer_ready, self()})
+
+        receive do
+          :go ->
+            Ecto.Adapters.SQL.Sandbox.unboxed_run(Alchemy.Repo, fn ->
+              create(world_id, attrs)
+            end)
+        after
+          15_000 -> exit(:racer_not_started)
+        end
+      end)
+
     try do
       assert_receive(:held, 5_000)
-
-      racer =
-        Task.async(fn ->
-          Ecto.Adapters.SQL.Sandbox.unboxed_run(Alchemy.Repo, fn ->
-            create(world_id, attrs)
-          end)
-        end)
-
-      await_blocked_revision_insert!()
+      assert_receive({:racer_ready, racer_pid}, 5_000)
+      # max() has already run once insert/1 is entered, so committing the
+      # holder now conflicts whether the INSERT is queued or already blocked.
+      :erlang.trace(racer_pid, true, [:call])
+      :erlang.trace_pattern({Alchemy.Repo, :insert, 1}, true, [])
+      send(racer_pid, :go)
+      assert_receive({:trace, ^racer_pid, :call, {Alchemy.Repo, :insert, [_]}}, 5_000)
       send(holder.pid, :release)
 
       assert {:ok, :release} = Task.await(holder, 5_000)
@@ -174,6 +212,12 @@ defmodule AlchemyCalendar.DefinitionValidationTest do
              end)
     after
       send(holder.pid, :release)
+      send(racer.pid, :go)
+      :erlang.trace_pattern({Alchemy.Repo, :insert, 1}, false, [])
+
+      if Process.alive?(racer.pid) do
+        :erlang.trace(racer.pid, false, [:call])
+      end
     end
   end
 
@@ -194,44 +238,5 @@ defmodule AlchemyCalendar.DefinitionValidationTest do
       )
 
     assert_raise ArgumentError, fn -> apply(module, :hydrate, [definition]) end
-  end
-
-  defp await_blocked_revision_insert! do
-    deadline = System.monotonic_time(:millisecond) + 5_000
-
-    Stream.repeatedly(fn ->
-      %{rows: [[count]]} =
-        Alchemy.Repo.query!("""
-        SELECT count(*)
-        FROM pg_stat_activity
-        WHERE pid <> pg_backend_pid()
-          AND state = 'active'
-          AND wait_event_type = 'Lock'
-          AND query LIKE '%calendar_revisions%'
-          AND query LIKE '%INSERT%'
-        """)
-
-      count
-    end)
-    |> Enum.find_value(fn count ->
-      cond do
-        count > 0 ->
-          true
-
-        System.monotonic_time(:millisecond) > deadline ->
-          %{rows: rows} =
-            Alchemy.Repo.query!("""
-            SELECT pid, state, wait_event_type, wait_event, left(query, 180)
-            FROM pg_stat_activity
-            WHERE query LIKE '%calendar_revisions%'
-            """)
-
-          flunk("duplicate create did not block on the revision insert: #{inspect(rows)}")
-
-        true ->
-          Process.sleep(20)
-          nil
-      end
-    end)
   end
 end

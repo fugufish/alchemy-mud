@@ -112,4 +112,32 @@ defmodule AlchemyCalendar.ConversionTest do
     assert convert(definition, 0) == convert(definition, 0)
     assert convert(definition, 10_000_007) == convert(definition, 10_000_007)
   end
+
+  test "hydrates a definition that only has storage arrays before converting" do
+    definition = CalendarFixtures.definition()
+
+    storage =
+      apply(Module.concat(["AlchemyCalendar", "Definition"]), :to_storage, [definition])
+
+    stored =
+      struct!(
+        Module.concat(["AlchemyCalendar", "Definition"]),
+        Map.merge(storage, %{
+          world_id: definition.world_id,
+          revision: definition.revision,
+          hours_per_day: definition.hours_per_day,
+          minutes_per_hour: definition.minutes_per_hour,
+          weekdays: definition.weekdays,
+          dawn_start: definition.dawn_start,
+          day_start: definition.day_start,
+          dusk_start: definition.dusk_start,
+          night_start: definition.night_start
+        })
+      )
+
+    assert stored.months == []
+    assert stored.month_names != []
+    assert convert(stored, 0) == convert(definition, 0)
+    assert convert(stored, 98) == convert(definition, 98)
+  end
 end

@@ -45,6 +45,25 @@ defmodule AlchemyCalendar.RevisionLockTest do
     assert {:error, :not_found} = calendar(:mark_used, [unused])
   end
 
+  test "changeset reports a used revision while update_revision stays an atom error" do
+    assert {:ok, revision} =
+             calendar(:create_revision, ["w-changeset-lock", CalendarFixtures.valid_attrs()])
+
+    assert {:ok, used} = calendar(:mark_used, [revision])
+    changeset = calendar(:changeset, [used, %{hours_per_day: 5}])
+    errors = CalendarFixtures.errors_on(changeset)
+
+    assert Enum.any?(errors.used_at, fn {message, _opts} -> message == "revision is in use" end)
+
+    assert {:error, :revision_in_use} =
+             calendar(:update_revision, [used, %{hours_per_day: 5}])
+  end
+
+  test "returns not_found when updating a definition that has no id" do
+    definition = struct(Module.concat(["AlchemyCalendar", "Definition"]))
+    assert {:error, :not_found} = calendar(:update_revision, [definition, %{hours_per_day: 5}])
+  end
+
   test "creates a new revision without changing historical conversion under a prior revision simulated as used" do
     assert {:ok, first} =
              calendar(:create_revision, ["w-history", CalendarFixtures.valid_attrs()])

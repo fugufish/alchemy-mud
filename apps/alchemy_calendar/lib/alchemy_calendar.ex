@@ -18,6 +18,9 @@ defmodule AlchemyCalendar do
 
   @revision_index :calendar_revisions_world_id_revision_index
 
+  # Postgres integer and integer[] columns are int4.
+  @max_pg_integer 2_147_483_647
+
   @scalar_fields [
     :hours_per_day,
     :minutes_per_hour,
@@ -38,18 +41,24 @@ defmodule AlchemyCalendar do
   """
   @spec changeset(Definition.t(), map()) :: Ecto.Changeset.t()
   def changeset(%Definition{} = definition, attrs) when is_map(attrs) do
+    {castable, non_integers} = split_scalar_attrs(attrs)
+
     definition
     |> ensure_hydrated()
-    |> cast(attrs, @scalar_fields)
-    |> validate_required(@scalar_fields)
-    |> reject_non_integers(attrs)
-    |> validate_number(:hours_per_day, greater_than: 0)
-    |> validate_number(:minutes_per_hour, greater_than: 0)
+    |> cast(castable, @scalar_fields)
+    |> validate_required(@scalar_fields -- non_integers)
+    |> reject_non_integers(non_integers)
+    |> validate_number(:hours_per_day, greater_than: 0, less_than_or_equal_to: @max_pg_integer)
+    |> validate_number(:minutes_per_hour,
+      greater_than: 0,
+      less_than_or_equal_to: @max_pg_integer
+    )
     |> apply_months(attrs)
     |> apply_weekdays(attrs)
     |> apply_seasons(attrs)
     |> apply_holidays(attrs)
     |> validate_phases()
+    |> reject_locked_revision()
   end
 
   @doc """
@@ -82,6 +91,8 @@ defmodule AlchemyCalendar do
           | {:error, Ecto.Changeset.t()}
           | {:error, :revision_in_use}
           | {:error, :not_found}
+  def update_revision(%Definition{id: nil}, attrs) when is_map(attrs), do: {:error, :not_found}
+
   def update_revision(%Definition{id: id}, attrs) when is_map(attrs) do
     Repo.transaction(fn ->
       case lock_revision(id) do
@@ -133,7 +144,7 @@ defmodule AlchemyCalendar do
   @doc """
   Returns the hydrated revision, or `nil` when no row matches.
   """
-  @spec get_revision(term(), integer()) :: Definition.t() | nil
+  @spec get_revision(term(), term()) :: Definition.t() | nil
   def get_revision(world_id, revision) when is_binary(world_id) and is_integer(revision) do
     if String.valid?(world_id) do
       Definition
@@ -144,6 +155,8 @@ defmodule AlchemyCalendar do
       nil
     end
   end
+
+  def get_revision(_world_id, _revision), do: nil
 
   defp persist(changeset, writer) do
     if changeset.valid? do
@@ -223,20 +236,27 @@ defmodule AlchemyCalendar do
     )
   end
 
-  defp reject_non_integers(changeset, attrs) do
-    Enum.reduce(@scalar_fields, changeset, fn field, changeset ->
+  defp split_scalar_attrs(attrs) do
+    Enum.reduce(@scalar_fields, {attrs, []}, fn field, {castable, rejected} ->
       case fetch_attr(attrs, field) do
         {:ok, value} when is_integer(value) or is_nil(value) ->
-          changeset
+          {castable, rejected}
 
         {:ok, _value} ->
-          changeset
-          |> delete_change(field)
-          |> add_error(field, "must be an integer")
+          {drop_scalar(castable, field), [field | rejected]}
 
         :error ->
-          changeset
+          {castable, rejected}
       end
+    end)
+    |> then(fn {castable, rejected} -> {castable, Enum.reverse(rejected)} end)
+  end
+
+  defp drop_scalar(attrs, field), do: Map.drop(attrs, [field, Atom.to_string(field)])
+
+  defp reject_non_integers(changeset, fields) do
+    Enum.reduce(fields, changeset, fn field, changeset ->
+      add_error(changeset, field, "must be an integer")
     end)
   end
 
@@ -273,6 +293,12 @@ defmodule AlchemyCalendar do
 
         month.days <= 0 ->
           add_error(changeset, :months, "must be greater than 0", index: index, field: :days)
+
+        month.days > @max_pg_integer ->
+          add_error(changeset, :months, "must be less than or equal to #{@max_pg_integer}",
+            index: index,
+            field: :days
+          )
 
         true ->
           changeset
@@ -335,8 +361,11 @@ defmodule AlchemyCalendar do
         changeset
 
       {:ok, seasons} ->
-        # Name errors keep the submitted index. Sort only for storage and tiling.
-        changeset = validate_names(changeset, seasons, :seasons, :name)
+        # Name and bound errors keep the submitted index. Sort only for storage and tiling.
+        changeset =
+          changeset
+          |> validate_names(seasons, :seasons, :name)
+          |> validate_pg_bounds(seasons, :seasons, [:start_day, :end_day])
 
         if error?(changeset, :seasons) do
           changeset
@@ -409,6 +438,7 @@ defmodule AlchemyCalendar do
           changeset
           |> put_holiday_storage(holidays)
           |> validate_names(holidays, :holidays, :name)
+          |> validate_pg_bounds(holidays, :holidays, [:month, :day])
 
         if error?(changeset, :holidays) do
           changeset
@@ -463,7 +493,8 @@ defmodule AlchemyCalendar do
   defp validate_phases(changeset) do
     case minutes_per_day(changeset) do
       {:ok, minutes_per_day} ->
-        max_minute = minutes_per_day - 1
+        # A day can be longer than an int4, but each boundary is stored in one.
+        max_minute = min(minutes_per_day - 1, @max_pg_integer)
         values = Enum.map(@phase_fields, &get_field(changeset, &1))
         changeset = validate_phase_ranges(changeset, values, max_minute)
 
@@ -486,7 +517,7 @@ defmodule AlchemyCalendar do
       error?(changeset, :hours_per_day) or error?(changeset, :minutes_per_hour) ->
         :error
 
-      is_integer(hours) and hours > 0 and is_integer(minutes) and minutes > 0 ->
+      positive_pg_integer?(hours) and positive_pg_integer?(minutes) ->
         {:ok, hours * minutes}
 
       true ->
@@ -525,6 +556,34 @@ defmodule AlchemyCalendar do
   defp phase_in_range?(value, max_minute) do
     is_integer(value) and value >= 0 and value <= max_minute
   end
+
+  defp positive_pg_integer?(value) do
+    is_integer(value) and value > 0 and value <= @max_pg_integer
+  end
+
+  defp validate_pg_bounds(changeset, entries, field, keys) do
+    Enum.reduce(Enum.with_index(entries), changeset, fn {entry, index}, changeset ->
+      Enum.reduce(keys, changeset, fn key, changeset ->
+        case Map.get(entry, key) do
+          value when is_integer(value) and value > @max_pg_integer ->
+            add_error(changeset, field, "must be less than or equal to #{@max_pg_integer}",
+              index: index,
+              field: key
+            )
+
+          _value ->
+            changeset
+        end
+      end)
+    end)
+  end
+
+  defp reject_locked_revision(%{data: %Definition{used_at: used_at}} = changeset)
+       when not is_nil(used_at) do
+    add_error(changeset, :used_at, "revision is in use")
+  end
+
+  defp reject_locked_revision(changeset), do: changeset
 
   defp resolve_optional_list(changeset, attrs, field, normalizer) do
     case fetch_attr(attrs, field) do
@@ -688,7 +747,7 @@ defmodule AlchemyCalendar do
         :error
 
       Enum.any?(months, fn
-        %Month{days: days} when is_integer(days) and days > 0 -> false
+        %Month{days: days} -> not positive_pg_integer?(days)
         _month -> true
       end) ->
         :error
