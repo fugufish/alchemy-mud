@@ -754,12 +754,15 @@ AlchemyCore.Notifier.enqueue(%{
 Inbound route keys cannot use the reserved `session:` prefix. The currently
 supported pairs are inbound `:command` and outbound `:presentation`. Payloads
 must be JSON-compatible maps.
-The default receiver dispatches inbound commands to `EventBus` and hands
-outbound presentation to `Connection.push/2`. A custom receiver uses
-`deliver(%AlchemyCore.Notifier.Delivery{}, arg)` and returns `:ok` only after
-acceptance, or `{:error, reason}`. The delivery struct contains the stable
-`id`, `direction`, `route_key`, `sequence`, `message_type`, `payload`,
-`schema_version`, `session_id`, and `incarnation`.
+The default receiver dispatches inbound commands to `EventBus`. For outbound
+presentations, it looks up the session and incarnation in `SessionRoutes` and
+calls the `Alchemy.Outbound.push/2` implementation recorded for that bound
+pid. `SessionRoutes.bind/3` records `AlchemyCore.Connection` for a Telnet
+connection; `bind/4` records a receiver module for other pid types. A custom
+notifier receiver uses `deliver(%AlchemyCore.Notifier.Delivery{}, arg)` and
+returns `:ok` only after acceptance, or `{:error, reason}`. The delivery struct
+contains the stable `id`, `direction`, `route_key`, `sequence`,
+`message_type`, `payload`, `schema_version`, `session_id`, and `incarnation`.
 
 Delivery is at least once: a lease can expire after acceptance but before its
 ack is stored. Consumers needing one logical effect must deduplicate by the
