@@ -21,7 +21,7 @@ defmodule AlchemyMxp.Output do
   Formats `segments` for one MXP line mode.
 
   Active open, secure, and reset output starts with `ESC[0z`, `ESC[1z`, or
-  `ESC[3z`, escapes `&`, `<`, `>`, and `"` in text, and keeps authored markup.
+  `ESC[3z`, escapes `&`, `<`, `>`, `"`, and `'` in text, and keeps authored markup.
   Active locked output starts with `ESC[2z`, leaves text literal, strips markup
   to plain text, and inserts another `ESC[2z` after every line feed.
 
@@ -60,6 +60,7 @@ defmodule AlchemyMxp.Output do
     |> :binary.replace("<", "&lt;", [:global])
     |> :binary.replace(">", "&gt;", [:global])
     |> :binary.replace("\"", "&quot;", [:global])
+    |> :binary.replace("'", "&apos;", [:global])
   end
 
   defp drop_esc(binary), do: :binary.replace(binary, <<@esc>>, <<>>, [:global])

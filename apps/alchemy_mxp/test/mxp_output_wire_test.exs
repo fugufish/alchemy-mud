@@ -82,6 +82,14 @@ defmodule AlchemyMxp.OutputWireTest do
 
     assert IO.iodata_to_binary(injected) == <<27, ~s([0z<SEND href="&quot;&gt;&lt;B&gt;">)>>
 
+    assert {:ok, single, ^state} =
+             Handler.encode(
+               {:mxp, :open, [{:markup, "<SEND href='"}, {:text, "' hint='x"}, {:markup, "'>"}]},
+               state
+             )
+
+    assert IO.iodata_to_binary(single) == <<27, "[0z<SEND href='&apos; hint=&apos;x'>">>
+
     assert {:ok, markup_esc, ^state} =
              Handler.encode({:mxp, :secure, [{:markup, "<B>\e[6z</B>"}, {:text, "\e[7z"}]}, state)
 

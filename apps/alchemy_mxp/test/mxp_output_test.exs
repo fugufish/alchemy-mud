@@ -163,8 +163,8 @@ defmodule AlchemyMxp.OutputTest do
 
   test "S6 user text is entity-escaped at tag boundaries in open, secure, and reset" do
     for mode <- [:open, :secure, :reset] do
-      assert Output.render(mode, [{:text, "&<>\""}], true) ==
-               mode_bytes(mode) <> "&amp;&lt;&gt;&quot;"
+      assert Output.render(mode, [{:text, "&<>\"'"}], true) ==
+               mode_bytes(mode) <> "&amp;&lt;&gt;&quot;&apos;"
 
       assert Output.render(mode, [{:markup, "<B>"}, {:text, "<"}, {:markup, "</B>"}], true) ==
                mode_bytes(mode) <> "<B>&lt;</B>"
@@ -198,6 +198,16 @@ defmodule AlchemyMxp.OutputTest do
 
     assert rendered == mode_bytes(:open) <> ~s(<SEND href="&quot;&gt;&lt;B&gt;">)
     assert live_modes(rendered) == [?0]
+
+    single =
+      Output.render(
+        :open,
+        [{:markup, "<SEND href='"}, {:text, "' hint='x"}, {:markup, "'>"}],
+        true
+      )
+
+    assert single == mode_bytes(:open) <> "<SEND href='&apos; hint=&apos;x'>"
+    assert live_modes(single) == [?0]
   end
 
   for seq <- @injections do
