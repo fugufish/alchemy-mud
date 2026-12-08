@@ -21,9 +21,10 @@ defmodule AlchemyMxp.CoexistenceTest do
              MapSet.new(AlchemyTelnet.Handler.options())
            )
 
-    assert {:frames, [], _state} = Handler.decode({:subnegotiation, 91, <<>>}, %{})
-    assert {:pass, %{}} = Handler.decode({:subnegotiation, 201, "a"}, %{})
-    assert {:pass, %{}} = Handler.decode({:line, "hi"}, %{})
+    state = TestWire.init_state()
+    assert {:frames, [], ^state} = Handler.decode({:subnegotiation, 91, <<>>}, state)
+    assert {:pass, ^state} = Handler.decode({:subnegotiation, 201, "a"}, state)
+    assert {:pass, ^state} = Handler.decode({:line, "hi"}, state)
   end
 
   test "S7 MXP, Telnet, and a sibling each receive only their own traffic" do

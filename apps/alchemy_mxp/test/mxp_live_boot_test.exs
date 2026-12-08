@@ -46,6 +46,7 @@ defmodule AlchemyMxp.LiveBootTest do
           assert :ok = :gen_tcp.send(socket, TestWire.do_bytes())
           renewed = TestWire.reenable() <> TestSession.active_bytes()
           assert recv_exact(socket, byte_size(renewed)) == renewed
+          assert {:error, :timeout} = :gen_tcp.recv(socket, 1, 50)
         after
           :gen_tcp.close(socket)
         end

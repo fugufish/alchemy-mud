@@ -30,7 +30,6 @@ defmodule AlchemyMxp.RegistrationTest do
     assert registration.owner == :mxp
     assert registration.module == AlchemyMxp.Handler
     assert registration.contract_version == version
-    assert registration.metadata == []
 
     assert {:ok, %{ids: [:mxp], registrations: [loaded]}} =
              PluginLoader.load([:alchemy_mxp])

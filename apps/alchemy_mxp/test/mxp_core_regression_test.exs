@@ -5,7 +5,11 @@ defmodule AlchemyMxp.CoreRegressionTest do
   alias AlchemyMxp.{TestSibling, TestWire}
 
   defp open(overrides \\ []) do
-    TestWire.open([{TestSibling, notify: self()}], overrides)
+    wire = TestWire.open([{TestSibling, notify: self()}], overrides)
+    assert TestWire.take(wire) == TestWire.will()
+    assert :ok = TestPipeline.send_bytes(wire, TestWire.do_bytes())
+    assert TestWire.take(wire) == TestWire.start_bytes()
+    wire
   end
 
   test "S8 split negotiation and sibling subnegotiation match the unsplit control" do
@@ -13,14 +17,12 @@ defmodule AlchemyMxp.CoreRegressionTest do
     control = open()
     split_conn = TestPipeline.conn_pid(split)
     control_conn = TestPipeline.conn_pid(control)
-    assert TestWire.take(split) == TestWire.will()
-    assert TestWire.take(control) == TestWire.will()
 
     bytes = <<255, 253, 91, 255, 250, 201, "a", 255, 255, "b", 255, 240>>
     for <<byte <- bytes>>, do: assert(:ok = TestPipeline.send_bytes(split, <<byte>>))
     assert :ok = TestPipeline.send_bytes(control, bytes)
-    assert TestWire.take(split) == TestWire.start_bytes()
-    assert TestWire.take(control) == TestWire.start_bytes()
+    assert TestWire.take(split) == <<>>
+    assert TestWire.take(control) == <<>>
 
     for conn <- [split_conn, control_conn] do
       assert Connection.info(conn).options[91].local == :yes
@@ -36,7 +38,6 @@ defmodule AlchemyMxp.CoreRegressionTest do
   test "S8 escaped IAC inside a line reaches the session" do
     wire = open()
     conn = TestPipeline.conn_pid(wire)
-    assert TestWire.take(wire) == TestWire.will()
     assert :ok = TestPipeline.send_bytes(wire, <<"x", 255, 255, "y\r\n">>)
     assert_receive {:session_frame, ^conn, {:line, <<"x", 255, "y">>}}, 1_000
   end
@@ -44,7 +45,6 @@ defmodule AlchemyMxp.CoreRegressionTest do
   test "S8 oversized sibling subnegotiation truncates and the next line survives" do
     wire = open(max_frame_bytes: 1_024, oversize_policy: :truncate)
     conn = TestPipeline.conn_pid(wire)
-    assert TestWire.take(wire) == TestWire.will()
 
     assert :ok =
              TestPipeline.send_bytes(wire, [
@@ -63,7 +63,6 @@ defmodule AlchemyMxp.CoreRegressionTest do
   test "S8 an oversized unterminated subnegotiation disconnects without a sibling frame" do
     wire = open(max_frame_bytes: 1_024, oversize_policy: :disconnect)
     conn = TestPipeline.conn_pid(wire)
-    assert TestWire.take(wire) == TestWire.will()
 
     assert TestPipeline.send_bytes(wire, [<<255, 250, 201>>, :binary.copy("A", 4_096)]) in [
              :ok,
@@ -77,7 +76,6 @@ defmodule AlchemyMxp.CoreRegressionTest do
   test "S8 every unowned positive verb is refused statelessly" do
     wire = open()
     conn = TestPipeline.conn_pid(wire)
-    assert TestWire.take(wire) == TestWire.will()
 
     for _ <- 1..3 do
       assert :ok = TestPipeline.send_bytes(wire, <<255, 253, 99>>)

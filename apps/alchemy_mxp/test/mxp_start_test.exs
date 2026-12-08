@@ -3,7 +3,6 @@ defmodule AlchemyMxp.StartTest do
 
   alias AlchemyCore.TestPipeline
   alias AlchemyMxp.{Handler, TestWire}
-  alias AlchemyTelnet.QMethod
 
   test "S3 the transition to yes emits exactly one empty option-91 start" do
     state = wantyes()
@@ -16,7 +15,7 @@ defmodule AlchemyMxp.StartTest do
   end
 
   test "S3 a client DO from :no emits WILL 91 and then the start subnegotiation" do
-    state = %{q: QMethod.new()}
+    state = disabled()
 
     assert {:ok, state, outs, [{:mxp, :active}]} = Handler.negotiate({:do, 91}, state)
     assert outs == [{:will, 91}, {:subnegotiation, 91, <<>>}]
@@ -25,7 +24,7 @@ defmodule AlchemyMxp.StartTest do
   end
 
   test "S3 decode consumes an option-91 subnegotiation and returns no frame" do
-    state = %{q: QMethod.new()}
+    state = TestWire.init_state()
     assert {:frames, [], ^state} = Handler.decode({:subnegotiation, 91, <<>>}, state)
     assert {:frames, [], ^state} = Handler.decode({:subnegotiation, 91, "MXP ?"}, state)
     assert {:pass, ^state} = Handler.decode({:line, "hi"}, state)
@@ -82,8 +81,7 @@ defmodule AlchemyMxp.StartTest do
     assert_receive {:session_frame, ^conn, {:mxp, :active}}, 200
   end
 
-  defp wantyes do
-    {q, [{:will, 91}]} = QMethod.request(QMethod.new(), :us, 91, :enable)
-    %{q: q}
-  end
+  defp wantyes, do: TestWire.init_state()
+
+  defp disabled, do: TestWire.negotiate_state({:dont, 91}, wantyes())
 end

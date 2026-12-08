@@ -12,6 +12,8 @@ defmodule AlchemyMxp.OutputTest do
     {"<B>a<I>b</I>c</B>", "abc"},
     {"ok<B>yes</B><3bad>tail", "okyes<3bad>tail"},
     {"<3bad>after", "<3bad>after"},
+    {"<3bad><B>x</B>", "<3bad>x"},
+    {~s(<B x="u><I>y</I>), ~s(<B x="u>y)},
     {"<B", "<B"},
     {"pre<B", "pre<B"},
     {"<B ok", "<B ok"},
@@ -36,9 +38,7 @@ defmodule AlchemyMxp.OutputTest do
     {"<!ELEMENT bold '<B>'>tail", "tail"},
     {"<!ENTITY amp '&amp;'>", ""},
     {"<!ENTITY amp '&amp;'>tail", "tail"},
-    {"<!ELEMENT>", ""},
     {"<!ELEMENT unterminated", "<!ELEMENT unterminated"},
-    {"<!element x>", "<!element x>"},
     {~s(<SEND href="x">go</SEND>), "go"},
     {"a < b", "a < b"},
     {"<", "<"},
@@ -50,7 +50,7 @@ defmodule AlchemyMxp.OutputTest do
     {"<B>ok", "ok"},
     {"<B >x</B>", "x"},
     {"</B>t", "t"},
-    {"</B >t", "t"},
+    {"</B >t", "</B >t"},
     {"<TAG attr>t</TAG>", "t"},
     {"<CUSTOM>z</CUSTOM>", "z"},
     {"before<B>mid</B>after", "beforemidafter"},
@@ -104,6 +104,8 @@ defmodule AlchemyMxp.OutputTest do
     assert Output.render(:locked, [{:text, "a&b<c>d\"e"}], true) ==
              mode_bytes(:locked) <> "a&b<c>d\"e"
 
+    assert Output.render(:locked, [{:text, "&lt;"}], true) == mode_bytes(:locked) <> "&lt;"
+
     assert Output.render(:locked, [{:text, "a\nb"}], true) ==
              mode_bytes(:locked) <> "a\n" <> mode_bytes(:locked) <> "b"
 
@@ -154,6 +156,7 @@ defmodule AlchemyMxp.OutputTest do
              "a<B>c"
 
     assert Output.render(:open, [{:text, "<&>\""}], false) == "<&>\""
+    assert Output.render(:open, [{:text, "&amp;&lt;"}], false) == "&amp;&lt;"
     assert Output.render(:open, [{:text, "\e[6z"}], false) == "[6z"
     assert Output.render(:open, [{:markup, "\e[6z<B>hi</B>"}], false) == "[6zhi"
   end

@@ -6,10 +6,9 @@ defmodule AlchemyMxp.OutputWireTest do
   alias AlchemyCore.{Connection, TestPipeline}
   alias AlchemyCore.Telnet.Encoder
   alias AlchemyMxp.{Handler, TestWire}
-  alias AlchemyTelnet.QMethod
 
   test "S5 inactive encode claims plain text and an empty mode-only message" do
-    state = %{q: QMethod.new()}
+    state = disabled()
 
     assert {:ok, plain, ^state} =
              Handler.encode({:mxp, :open, [{:markup, "<B>a</B>"}, {:text, "<B>"}]}, state)
@@ -137,9 +136,7 @@ defmodule AlchemyMxp.OutputWireTest do
     assert TestWire.take(absent) == <<>>
   end
 
-  defp yes do
-    {q, _will} = QMethod.request(QMethod.new(), :us, 91, :enable)
-    {q, []} = QMethod.inbound(q, {:do, 91}, true)
-    %{q: q}
-  end
+  defp yes, do: TestWire.negotiate_state({:do, 91}, TestWire.init_state())
+
+  defp disabled, do: TestWire.negotiate_state({:dont, 91}, TestWire.init_state())
 end

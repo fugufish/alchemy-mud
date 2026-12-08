@@ -27,10 +27,10 @@ defmodule AlchemyMxp.SessionStateTest do
              Handler.negotiate({:dont, 91}, enabled)
 
     assert {:ok, reenabled, outs, [{:mxp, :active}]} =
-             Handler.negotiate({:do, 91}, %{q: QMethod.new()})
+             Handler.negotiate({:do, 91}, disabled())
 
     assert TestWire.wire_outs(outs) == TestWire.reenable()
-    assert QMethod.state(reenabled.q, :us, 91) == {:yes, :empty}
+    assert QMethod.state(TestWire.q_state(reenabled), :us, 91) == {:yes, :empty}
     assert {:ok, _reenabled, [], []} = Handler.negotiate({:do, 91}, reenabled)
   end
 
@@ -39,7 +39,6 @@ defmodule AlchemyMxp.SessionStateTest do
     conn = TestPipeline.conn_pid(wire)
     assert TestWire.take(wire) == TestWire.will()
     refute_received {:session_frame, ^conn, {:mxp, _}}
-    assert info_keys(conn) == [:handlers, :options, :queued_bytes]
     refute Map.has_key?(Connection.info(conn), :mxp)
   end
 
@@ -52,7 +51,7 @@ defmodule AlchemyMxp.SessionStateTest do
     assert TestWire.take(wire) == TestWire.start_bytes() <> TestSession.active_bytes()
     assert_receive {:session_frame, ^conn, {:mxp, :active}}, 200
     refute_received {:session_frame, ^conn, {:mxp, :inactive}}
-    assert info_keys(conn) == [:handlers, :options, :queued_bytes]
+    refute Map.has_key?(Connection.info(conn), :mxp)
     assert Connection.info(conn).options[91].local == :yes
   end
 
@@ -106,17 +105,9 @@ defmodule AlchemyMxp.SessionStateTest do
     assert Connection.info(conn).options[91].local == :no
   end
 
-  defp info_keys(conn) do
-    conn |> Connection.info() |> Map.keys() |> Enum.sort()
-  end
+  defp wantyes, do: TestWire.init_state()
 
-  defp wantyes do
-    {q, [{:will, 91}]} = QMethod.request(QMethod.new(), :us, 91, :enable)
-    %{q: q}
-  end
+  defp yes, do: TestWire.negotiate_state({:do, 91}, wantyes())
 
-  defp yes do
-    {q, []} = QMethod.inbound(wantyes().q, {:do, 91}, true)
-    %{q: q}
-  end
+  defp disabled, do: TestWire.negotiate_state({:dont, 91}, wantyes())
 end

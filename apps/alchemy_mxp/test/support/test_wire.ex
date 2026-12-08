@@ -1,7 +1,10 @@
 defmodule AlchemyMxp.TestWire do
   @moduledoc false
 
-  alias AlchemyCore.TestPipeline
+  alias AlchemyCore.{Connection, TestPipeline}
+  alias AlchemyMxp.Handler
+
+  @drain_ms 1_000
 
   @will <<255, 251, 91>>
   @wont <<255, 252, 91>>
@@ -36,12 +39,31 @@ defmodule AlchemyMxp.TestWire do
     )
   end
 
-  def take(%{client: client}) do
+  # One write is in flight at a time. Wait until that write is acked before
+  # reading the client queue, so a later chunk cannot be missed and an empty
+  # read still means nothing was sent.
+  def take(%{client: client, conn: conn}) do
+    await_drained(conn, System.monotonic_time(:millisecond) + @drain_ms)
     state = :sys.get_state(client)
     bytes = state.output |> :queue.to_list() |> IO.iodata_to_binary()
     :sys.replace_state(client, fn current -> %{current | output: :queue.new()} end)
     bytes
   end
+
+  def init_state do
+    {:ok, state, _outs} = Handler.init([])
+    state
+  end
+
+  # State is the second element of either the current three-tuple or the T9
+  # four-tuple. Matching the four-tuple here is a dead clause while
+  # `negotiate/2` is still inferred as a three-tuple.
+  def negotiate_state(event, state) do
+    [:ok, next | _rest] = Tuple.to_list(Handler.negotiate(event, state))
+    next
+  end
+
+  def q_state(%{q: q}), do: q
 
   def wire_outs(outs) do
     outs
@@ -53,5 +75,26 @@ defmodule AlchemyMxp.TestWire do
         AlchemyCore.Telnet.Encoder.command(verb, option)
     end)
     |> IO.iodata_to_binary()
+  end
+
+  defp await_drained(conn, deadline) do
+    case Connection.info(conn) do
+      %{queued_bytes: 0} ->
+        :ok
+
+      %{queued_bytes: queued} ->
+        if System.monotonic_time(:millisecond) >= deadline do
+          ExUnit.Assertions.flunk(
+            "output queue did not drain within #{@drain_ms}ms (#{queued} bytes still queued)"
+          )
+        else
+          receive do
+          after
+            1 -> :ok
+          end
+
+          await_drained(conn, deadline)
+        end
+    end
   end
 end
