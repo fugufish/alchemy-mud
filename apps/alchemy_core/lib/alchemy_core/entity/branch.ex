@@ -11,6 +11,13 @@ defmodule AlchemyCore.Entity.Branch do
   registers `{AlchemyCore.Entity.Branch, id}` with
   `%{parent: parent_id | nil, container: boolean}`.
 
+  A Branch stops when the process that started it exits, even by `:kill`.
+  That process is the root `DynamicSupervisor` or a container's `Contents`.
+  `GenServer` handles the parent's `EXIT` itself, before `handle_info/2`, by
+  running `terminate/2` and exiting with the same reason, which tears the
+  subtree down. A killed Contents therefore leaves no orphaned child Branch
+  (scenario S9).
+
   A non-container starts `child_specs/1` in order and then
   `AlchemyCore.Entity.Server`. A container starts those helpers, then a
   reserved `AlchemyCore.Entity.Contents` child (`shutdown: :infinity`), then
@@ -138,6 +145,8 @@ defmodule AlchemyCore.Entity.Branch do
       {child_id, ^pid, _shutdown} ->
         fail_exit(state, child_id, pid, reason)
 
+      # Never the parent's EXIT: GenServer consumes that one before
+      # handle_info/2 and stops this Branch (see the moduledoc).
       nil ->
         {:noreply, state}
     end
