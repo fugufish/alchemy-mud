@@ -52,12 +52,91 @@ defmodule AlchemyCore.TcpListener do
 
   defp prepare_connection(connection) do
     with {:ok, registered} <- resolve_handlers(Keyword.get(connection, :protocol_handlers, [])),
-         handlers = registered ++ Keyword.get(connection, :handlers, []),
+         {:ok, handlers} <-
+           assemble_handlers(registered, Keyword.get(connection, :handlers, [])),
          connection = Keyword.put(connection, :handlers, handlers),
          :ok <- Connection.validate_opts(connection),
          :ok <- validate_owners(handlers) do
       {:ok, connection}
     end
+  end
+
+  # A non-list stays unchanged so Connection.validate_opts/1 returns
+  # {:invalid_option, :handlers, value} instead of enumerating it.
+  defp assemble_handlers(_registered, handlers) when not is_list(handlers) do
+    {:ok, handlers}
+  end
+
+  defp assemble_handlers(registered, handlers) do
+    with {:ok, direct} <- normalize_handlers(handlers) do
+      {:ok, overlay_handlers(registered, direct)}
+    end
+  end
+
+  defp normalize_handlers(specs) do
+    Enum.reduce_while(specs, {:ok, []}, fn spec, {:ok, acc} ->
+      case normalize_handler(spec) do
+        {:ok, normalized} -> {:cont, {:ok, [normalized | acc]}}
+        {:error, _reason} = error -> {:halt, error}
+      end
+    end)
+    |> case do
+      {:ok, handlers} -> {:ok, Enum.reverse(handlers)}
+      error -> error
+    end
+  end
+
+  defp normalize_handler(module) when is_atom(module), do: {:ok, module}
+
+  defp normalize_handler({module, opts} = spec) when is_list(opts) do
+    if Keyword.keyword?(opts) do
+      {:ok, {module, opts}}
+    else
+      {:error, {:invalid_protocol_handler, spec}}
+    end
+  end
+
+  defp normalize_handler(%{module: module} = spec) when not is_struct(spec) do
+    opts = spec |> Map.delete(:module) |> Map.to_list()
+
+    if Keyword.keyword?(opts) do
+      {:ok, {module, opts}}
+    else
+      {:error, {:invalid_protocol_handler, spec}}
+    end
+  end
+
+  defp normalize_handler(spec), do: {:error, {:invalid_protocol_handler, spec}}
+
+  defp overlay_handlers(registered, direct) do
+    Enum.reduce(direct, registered, fn
+      {module, opts} = spec, handlers ->
+        if registered_module?(registered, module) do
+          # A direct {module, opts} supplies offer: and notify: for a module
+          # already resolved from protocol_handlers: and must not be appended.
+          replace_registered(handlers, module, opts)
+        else
+          handlers ++ [spec]
+        end
+
+      spec, handlers ->
+        handlers ++ [spec]
+    end)
+  end
+
+  defp registered_module?(registered, module) do
+    Enum.any?(registered, fn
+      {^module, _metadata} -> true
+      _other -> false
+    end)
+  end
+
+  defp replace_registered([{module, metadata} | rest], module, opts) do
+    [{module, Keyword.merge(metadata, opts)} | rest]
+  end
+
+  defp replace_registered([entry | rest], module, opts) do
+    [entry | replace_registered(rest, module, opts)]
   end
 
   defp resolve_handlers(keys) do

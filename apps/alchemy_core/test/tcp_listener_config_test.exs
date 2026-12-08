@@ -43,4 +43,15 @@ defmodule AlchemyCore.TcpListenerConfigTest do
 
     assert Process.whereis(:invalid_protocol_listener_test) == nil
   end
+
+  test "a non-list handlers value fails before starting the listener" do
+    assert {:error, {:invalid_option, :handlers, nil}} =
+             TcpListener.start_link(
+               name: :non_list_handlers_listener_test,
+               port: 0,
+               connection: [handlers: nil]
+             )
+
+    assert Process.whereis(:non_list_handlers_listener_test) == nil
+  end
 end

@@ -5,7 +5,9 @@ Elixir umbrella for the Alchemy engine.
 - `apps/alchemy_core` starts shared infrastructure, including the plugin loader,
   read-only plugin registry, and configurable Telnet TCP listener.
 - `apps/alchemy_runtime` composes the release and reads an explicit plugin list
-  (`config :alchemy_runtime, :plugins, []`). It owns no game rules.
+  (`config :alchemy_runtime, :plugins, [:alchemy_telnet]`). See
+  [Baseline Telnet options](#baseline-telnet-options) to opt out. It owns no
+  game rules.
 
 ## Umbrella and startup
 
@@ -155,37 +157,38 @@ with measurements `%{queued_bytes: n, limit_bytes: limit}` and metadata
 ### Baseline Telnet options
 
 The `:alchemy_telnet` plugin registers `:telnet_baseline`, which handles
-BINARY (0), SUPPRESS-GO-AHEAD (3), and TIMING-MARK (6). It is not enabled by
-default. Add the plugin app to the runtime plugin list and its registration key
-to the listener's protocol handlers:
+BINARY (0), SUPPRESS-GO-AHEAD (3), and TIMING-MARK (6). The plugin is enabled
+by default in the `alchemy` release. `config/config.exs` lists the plugin, the
+registration key, and a handler map that offers SGA and then BINARY:
 
 ```elixir
 config :alchemy_runtime, :plugins, [:alchemy_telnet]
 
 config :alchemy_core, AlchemyCore.TcpListener,
-  connection: [protocol_handlers: [:telnet_baseline]]
+  connection: [
+    protocol_handlers: [:telnet_baseline],
+    handlers: [
+      %{module: AlchemyTelnet.Handler, offer: [{:will, 3}, {:will, 0}]}
+    ]
+  ]
 ```
 
-With default handler options, the server makes no unsolicited offers. It
-answers `DO 0` with `WILL 0`, and `WILL 0` with `DO 0`; it answers `DO 3` with
-`WILL 3`. Once either side is enabled, duplicate positive requests get no
-additional reply. The server refuses a client's `WILL 3` or `WILL 6` with
-`DONT 3` or `DONT 6`: it does not ask the client to enable either option.
+Those two `WILL`s are the first bytes a client receives. A matching `DO`
+settles without a second `WILL`.
+
+The registration metadata is still `[]`, and the map is merged onto that
+registration rather than registered as a second owner. A handler whose
+`:offer` is empty makes no unsolicited offers. It answers `DO 0` with
+`WILL 0`, and `WILL 0` with `DO 0`; it answers `DO 3` with `WILL 3`. Once
+either side is enabled, duplicate positive requests get no additional reply.
+The server refuses a client's `WILL 3` or `WILL 6` with `DONT 3` or
+`DONT 6`: it does not ask the client to enable either option.
 
 TIMING-MARK is a point-in-time request, so each `DO 6` gets `WILL 6` followed
 immediately by `WONT 6`. Core's negotiation state ends at `:no`; the peer's
 confirming `DONT 6` is ignored, and a later independent `DO 6` gets the same
 two replies again. This avoids leaving option 6 enabled, which would cause core
 to suppress subsequent requests.
-
-Registering by key passes the registration's empty metadata, so the handler
-uses its defaults: no offers and no notifications. To set handler options,
-list the handler directly instead of using `:telnet_baseline`:
-
-```elixir
-config :alchemy_core, AlchemyCore.TcpListener,
-  connection: [handlers: [{AlchemyTelnet.Handler, offer: [{:will, 0}]}]]
-```
 
 To offer BINARY when the handler starts, use `offer: [{:will, 0}]` to request
 the local side or `offer: [{:do, 0}]` to request the remote side. Either offer
@@ -197,9 +200,21 @@ options 0, 3, or 6. For `{:timeout, option}`, `state` reports the remote
 (`:him`) Q-method state. Option 6 has no persistent Q-method state and reports
 `nil`. Core times out unanswered offers after `negotiation_timeout_ms` (5
 seconds by default); the handler clears timed-out Q-method state and leaves
-the connection open. Do not configure the key and direct handler together:
-both claim options 0, 3, and 6, and listener validation rejects the duplicate
-owners.
+the connection open.
+
+To turn the plugin off, clear the plugin list and both handler fields together:
+
+```elixir
+config :alchemy_runtime, :plugins, []
+
+config :alchemy_core, AlchemyCore.TcpListener,
+  connection: [
+    protocol_handlers: [],
+    handlers: []
+  ]
+```
+
+Clearing only `:plugins` leaves the listener unable to start.
 
 Sibling option plugins can use `AlchemyTelnet.QMethod` directly: keep the
 result of `new/0` in handler state, use `request/4` for local offers and

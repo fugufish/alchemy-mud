@@ -1,6 +1,6 @@
 defmodule AlchemyRuntime.ReleaseSmokeTest do
   # S2 and S3 against a real release: build `alchemy`, boot it as a daemon with
-  # an empty plugin list, and inspect the running node over rpc.
+  # the default plugin list, and inspect the running node over rpc.
   use ExUnit.Case, async: false
 
   @moduletag timeout: 300_000
@@ -96,7 +96,7 @@ defmodule AlchemyRuntime.ReleaseSmokeTest do
     end
   end
 
-  test "release boots core and runtime with an empty plugin list", %{
+  test "release boots core and runtime with the default plugin list", %{
     env: env,
     db_port: db_port,
     mud_port: mud_port,
@@ -135,7 +135,7 @@ defmodule AlchemyRuntime.ReleaseSmokeTest do
     assert :alchemy_core in result.apps
     assert :alchemy_runtime in result.apps
     assert result.child_ids == @start_order
-    assert result.plugins == []
+    assert result.plugins == [:alchemy_telnet]
     assert result.plugin_children == 0
     assert result.runtime_children == 0
     assert result.listener_alive
