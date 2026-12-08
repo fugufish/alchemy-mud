@@ -15,7 +15,7 @@ defmodule AlchemyWeb.SupervisorTest do
     assert flags.strategy == :rest_for_one
 
     assert pubsub_spec.id == Phoenix.PubSub
-    assert spec_module(pubsub_spec) == Phoenix.PubSub
+    assert spec_module(pubsub_spec) == Phoenix.PubSub.Supervisor
 
     assert spec_module(endpoint_spec) == @endpoint
   end

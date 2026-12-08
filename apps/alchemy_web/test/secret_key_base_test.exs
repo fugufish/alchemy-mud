@@ -22,13 +22,8 @@ defmodule AlchemyWeb.SecretKeyBaseTest do
     TestPluginStartup.with_web_peer(opts, fn peer, result ->
       assert {:ok, _started} = result
 
-      assert {:ok, {{127, 0, 0, 1}, port}} =
-               :peer.call(peer, Bandit.PhoenixAdapter, :server_info, [@endpoint, :http])
-
-      url = ~c"http://127.0.0.1:#{port}/health"
-
       assert {:ok, {{_proto, 200, _reason}, _headers, _body}} =
-               :httpc.request(:get, {url, []}, [], [])
+               :peer.call(peer, TestPluginStartup, :peer_http_get, ["/health"])
     end)
   end
 

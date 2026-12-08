@@ -195,7 +195,7 @@ defmodule AlchemyCore.TestPluginStartup do
   end
 
   defp tcp_connect?(listener) when is_pid(listener) do
-    port = apply(AlchemyCore.TcpListener, :port, [])
+    {:ok, port} = apply(AlchemyCore.TcpListener, :port, [])
 
     case :gen_tcp.connect(~c"127.0.0.1", port, [:binary, active: false], 1_000) do
       {:ok, socket} ->
@@ -208,6 +208,24 @@ defmodule AlchemyCore.TestPluginStartup do
   end
 
   defp tcp_connect?(_listener), do: false
+
+  @doc """
+  Issues `GET path` against the real web endpoint from inside the calling
+  process. Must be run via `:peer.call/4` (or from inside a peer already),
+  never from the parent test VM: the parent's pruned code path is missing
+  parts of `:inets` (`:http_util.timestamp/0` undefined), while the peer
+  booted with the full `alchemy_web` ebin closure has the real thing.
+  Returns the raw `:httpc.request/4` result,
+  `{:ok, {{protocol, status, reason}, headers, body}}`.
+  """
+  def peer_http_get(path \\ "/health") do
+    {:ok, _} = Application.ensure_all_started(:inets)
+    endpoint = Module.concat(["AlchemyWeb", "Endpoint"])
+    bandit_phoenix_adapter = Module.concat([Bandit, PhoenixAdapter])
+    {:ok, {ip, port}} = apply(bandit_phoenix_adapter, :server_info, [endpoint, :http])
+    url = ~c"http://#{:inet.ntoa(ip)}:#{port}#{path}"
+    :httpc.request(:get, {url, []}, [], [])
+  end
 
   @doc """
   S5: the whole `/health` side-effect observation, run inside the peer as a
@@ -226,7 +244,8 @@ defmodule AlchemyCore.TestPluginStartup do
        blanket `:all` trace, so background work (the peer's own unpaused
        pollers, `TickScheduler`) cannot produce a false failure.
     4. issue `GET #{"/health"}` against the endpoint's own bound port, from
-       inside the peer, so the whole window is one local call.
+       inside the peer, so the whole window is one local call, by
+       delegating to `peer_http_get/1`.
     5. detach telemetry/trace, drain whatever messages arrived, then
        snapshot metrics/bindings again ("after").
 
@@ -285,12 +304,7 @@ defmodule AlchemyCore.TestPluginStartup do
 
     http_result =
       try do
-        {:ok, _} = Application.ensure_all_started(:inets)
-        endpoint = Module.concat(["AlchemyWeb", "Endpoint"])
-        bandit_phoenix_adapter = Module.concat([Bandit, PhoenixAdapter])
-        {:ok, {ip, port}} = apply(bandit_phoenix_adapter, :server_info, [endpoint, :http])
-        url = ~c"http://#{:inet.ntoa(ip)}:#{port}#{path}"
-        :httpc.request(:get, {url, []}, [], [])
+        peer_http_get(path)
       after
         :telemetry.detach(bandit_handler)
         :telemetry.detach(repo_handler)
