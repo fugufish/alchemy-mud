@@ -32,9 +32,9 @@ defmodule AlchemyCore.Entity.Store.Query do
       repo,
       """
       SELECT entity_id::text FROM entity_components
-      WHERE key = ANY($1)
+      WHERE key = ANY($1::text[])
       GROUP BY entity_id
-      HAVING count(DISTINCT key) = $2
+      HAVING count(DISTINCT key) = $2::bigint
       ORDER BY entity_id
       """,
       [keys, length(keys)]

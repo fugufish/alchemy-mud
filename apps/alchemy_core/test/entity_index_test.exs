@@ -136,7 +136,7 @@ defmodule AlchemyCore.EntityIndexTest do
     {kill_ids, kept} = Enum.split(rest, 15)
     detach_set = MapSet.new(detach_ids)
     kill_set = MapSet.new(kill_ids)
-    sampler = Task.async(fn -> sample_until_stopped([], 2_000) end)
+    sampler = Task.async(fn -> sample_until_stopped([]) end)
 
     confirmed =
       ids
@@ -178,8 +178,15 @@ defmodule AlchemyCore.EntityIndexTest do
     send(sampler.pid, :stop)
     samples = Task.await(sampler, 10_000)
 
-    for {at, result} <- samples, {id, confirmed_at} <- confirmed, at > confirmed_at do
-      refute id in result
+    assert length(confirmed) == length(detach_ids) + length(kill_ids)
+
+    for {id, confirmed_at} <- confirmed do
+      later = for {at, result} <- samples, at > confirmed_at, do: result
+      assert later != [], "no sample was taken after #{inspect(id)} confirmed its exit"
+
+      for result <- later do
+        refute id in result
+      end
     end
 
     expected = ids |> Enum.filter(&(status(&1) == :running)) |> MapSet.new()
@@ -192,18 +199,17 @@ defmodule AlchemyCore.EntityIndexTest do
     {id, System.monotonic_time()}
   end
 
-  defp sample_until_stopped(samples, 0), do: Enum.reverse(samples)
-
-  defp sample_until_stopped(samples, remaining) do
+  # Samples until told to stop, then takes one last sample so every exit
+  # confirmed before the stop is compared against at least one later sample.
+  defp sample_until_stopped(samples) do
     receive do
-      :stop -> Enum.reverse(samples)
+      :stop -> Enum.reverse([sample() | samples])
     after
-      1 ->
-        at = System.monotonic_time()
-        result = query(:health)
-        sample_until_stopped([{at, result} | samples], remaining - 1)
+      1 -> sample_until_stopped([sample() | samples])
     end
   end
+
+  defp sample, do: {System.monotonic_time(), query(:health)}
 
   test "S10 query and ETS rows contain membership only" do
     id = attach([{Health, %{hp: 10}}])
