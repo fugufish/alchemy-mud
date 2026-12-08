@@ -287,7 +287,8 @@ defmodule AlchemyCore.TestPluginStartup do
       try do
         {:ok, _} = Application.ensure_all_started(:inets)
         endpoint = Module.concat(["AlchemyWeb", "Endpoint"])
-        {:ok, {ip, port}} = Bandit.PhoenixAdapter.server_info(endpoint, :http)
+        bandit_phoenix_adapter = Module.concat([Bandit, PhoenixAdapter])
+        {:ok, {ip, port}} = apply(bandit_phoenix_adapter, :server_info, [endpoint, :http])
         url = ~c"http://#{:inet.ntoa(ip)}:#{port}#{path}"
         :httpc.request(:get, {url, []}, [], [])
       after

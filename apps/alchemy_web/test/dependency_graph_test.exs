@@ -19,15 +19,28 @@ defmodule AlchemyWeb.DependencyGraphTest do
 
     case :file.consult(String.to_charlist(path)) do
       {:ok, [{:application, ^app, props}]} ->
-        Keyword.get(props, :applications, []) ++
-          Keyword.get(props, :included_applications, []) ++
-          Keyword.get(props, :optional_applications, [])
+        optional_applications = Keyword.get(props, :optional_applications, [])
+
+        required =
+          (Keyword.get(props, :applications, []) -- optional_applications) ++
+            Keyword.get(props, :included_applications, [])
+
+        optional = Enum.filter(optional_applications, &app_present?/1)
+
+        required ++ optional
 
       _ ->
         []
     end
   rescue
     ArgumentError -> []
+  end
+
+  defp app_present?(app) do
+    path = Application.app_dir(app, "ebin/#{app}.app")
+    File.regular?(path)
+  rescue
+    ArgumentError -> false
   end
 
   defp app_graph(app, seen \\ MapSet.new()) do
@@ -95,5 +108,13 @@ defmodule AlchemyWeb.DependencyGraphTest do
     assert Enum.filter(deps, &forbidden?/1) == []
     assert other_umbrella(app_closure) == MapSet.new([:alchemy_core])
     assert other_umbrella(deps) == MapSet.new([:alchemy_core])
+  end
+
+  test "mix.lock never pulls in cowboy or plug_cowboy" do
+    lock_path = Path.join(@root, "mix.lock")
+    content = File.read!(lock_path)
+
+    refute content =~ "\"cowboy\":", "cowboy must not appear in mix.lock"
+    refute content =~ "\"plug_cowboy\":", "plug_cowboy must not appear in mix.lock"
   end
 end
