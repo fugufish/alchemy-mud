@@ -52,4 +52,56 @@ defmodule AlchemyCore.EntityQuerySystemTest do
 
     refute_receive {:foreign_write, _}, 0
   end
+
+  describe "Alchemy.Systems attrs and errors" do
+    test "raises when attrs supply :target" do
+      id = H.unique_id(:target)
+      attrs = Map.delete(H.event(id, :read, %{op: :read}), :target)
+
+      assert_raise ArgumentError, fn ->
+        Alchemy.Systems.emit_each([id], Map.put(attrs, :target, {:entity, id}))
+      end
+
+      assert_raise ArgumentError, fn ->
+        Alchemy.Systems.emit_each([id], Keyword.new(Map.put(attrs, :target, {:entity, id})))
+      end
+
+      assert_raise ArgumentError, fn ->
+        Alchemy.Systems.emit_each([id], fn id -> Map.put(attrs, :target, {:entity, id}) end)
+      end
+    end
+
+    test "raises for attrs that are not a map, keyword list or 1-arity function" do
+      id = H.unique_id(:invalid)
+
+      assert_raise ArgumentError, fn -> Alchemy.Systems.emit_each([id], :not_attrs) end
+      assert_raise ArgumentError, fn -> Alchemy.Systems.emit_each([id], [1, 2]) end
+      assert_raise ArgumentError, fn -> Alchemy.Systems.emit_each([id], fn -> %{} end) end
+      assert_raise ArgumentError, fn -> Alchemy.Systems.emit_each([id], fn _ -> :bad end) end
+    end
+
+    test "stops at the first emit error and returns the ids already sent" do
+      [first, second, third] =
+        for _ <- 1..3 do
+          id = H.unique_id(:emit_error)
+          H.attach!(id, RegenEntity, %{components: []})
+          id
+        end
+
+      test_pid = self()
+
+      attrs = fn id ->
+        send(test_pid, {:attrs_for, id})
+        valid = Map.delete(H.event(id, :read, %{op: :read}), :target)
+        if id == second, do: Map.delete(valid, :type), else: valid
+      end
+
+      assert {:error, %Alchemy.Event.ValidationError{}, [^first]} =
+               Alchemy.Systems.emit_each([first, second, third], attrs)
+
+      assert_received {:attrs_for, ^first}
+      assert_received {:attrs_for, ^second}
+      refute_received {:attrs_for, ^third}
+    end
+  end
 end
