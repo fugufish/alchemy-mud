@@ -309,15 +309,24 @@ defmodule AlchemyCore.Connection do
   def handle_info(_message, state), do: {:noreply, state}
 
   @impl true
-  def terminate(reason, %{session_started: true, session: {module, session_state}}) do
-    if Code.ensure_loaded?(module) and function_exported?(module, :terminate, 2) do
-      module.terminate(reason, session_state)
+  # A transform still installed here is finished without delivering its
+  # trailer; a graceful close has already cleared it.
+  def terminate(reason, %{session_started: true, session: {module, session_state}} = state) do
+    try do
+      if Code.ensure_loaded?(module) and function_exported?(module, :terminate, 2) do
+        module.terminate(reason, session_state)
+      end
+    after
+      _ = OutputQueue.release_transform(state.queue)
     end
 
     :ok
   end
 
-  def terminate(_reason, _state), do: :ok
+  def terminate(_reason, state) do
+    _ = OutputQueue.release_transform(state.queue)
+    :ok
+  end
 
   # Transport events
 
@@ -514,7 +523,15 @@ defmodule AlchemyCore.Connection do
         state |> enqueue(bytes) |> halt_unless_ok()
 
       {:transform, transform}, {:ok, state} ->
-        {:cont, {:ok, %{state | queue: OutputQueue.set_transform(state.queue, transform)}}}
+        case OutputQueue.set_transform(state.queue, transform) do
+          {:ok, queue} ->
+            {:cont, {:ok, %{state | queue: queue}}}
+
+          {:overflow, queue} ->
+            state = %{state | queue: queue}
+            close_transport(state)
+            {:halt, {:stop, {:shutdown, :slow_client}, state}}
+        end
 
       {:frames, frames}, {:ok, state} ->
         frames |> handle_frames(state) |> halt_unless_ok()
@@ -537,16 +554,38 @@ defmodule AlchemyCore.Connection do
 
   defp begin_close(state, reason), do: maybe_finish_close(%{state | closing: {:stop, reason}})
 
+  # Once output drains, an installed transform is finished and its trailer
+  # written; the close waits for that write's `:sent`.
   defp maybe_finish_close(%{closing: {:stop, reason}} = state) do
-    if OutputQueue.idle?(state.queue) do
-      close_transport(state)
-      {:stop, stop_reason(reason), state}
-    else
-      {:ok, state}
+    case finish_if_idle(state) do
+      {:overflow, state} ->
+        close_transport(state)
+        {:stop, {:shutdown, :slow_client}, state}
+
+      {:ok, state} ->
+        if OutputQueue.idle?(state.queue) do
+          close_transport(state)
+          {:stop, stop_reason(reason), state}
+        else
+          {:ok, state}
+        end
     end
   end
 
   defp maybe_finish_close(state), do: {:ok, state}
+
+  defp finish_if_idle(%{queue: %{transform: nil}} = state), do: {:ok, state}
+
+  defp finish_if_idle(%{queue: queue} = state) do
+    if OutputQueue.idle?(queue) do
+      case OutputQueue.set_transform(queue, nil) do
+        {:ok, queue} -> {:ok, %{state | queue: queue}}
+        {:overflow, queue} -> {:overflow, %{state | queue: queue}}
+      end
+    else
+      {:ok, state}
+    end
+  end
 
   defp stop_reason(reason) when reason in [:normal, :shutdown], do: reason
   defp stop_reason({:shutdown, _} = reason), do: reason
