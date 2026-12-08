@@ -67,6 +67,57 @@ full lifecycle, dispatch errors, and telemetry metadata are documented in
 [`AlchemyCore.EntitySupervisor`](apps/alchemy_core/lib/alchemy_core/entity_supervisor.ex),
 and [`AlchemyCore.EventBus`](apps/alchemy_core/lib/alchemy_core/event_bus.ex).
 
+### Entity index and queries
+
+`AlchemyCore.Entity.Index` is an in-memory index of which ready entities have
+which component keys and which parent they have. It stores membership only,
+never component values, and it covers this node only. An entity appears once
+its server is ready and disappears when it detaches, crashes, or is killed.
+Entities created with `Alchemy.Entity.Spawn.spawn/3` are indexed from their spawned
+components automatically; later `Alchemy.Entity.Components` writes keep the
+index current.
+
+- `Index.with_component(key)` returns the ids that have `key`.
+- `Index.with_components([key, ...])` returns the ids that have every key.
+- `Index.children_of(parent_id)` returns the ready children of a container.
+
+Results are ids only, in no guaranteed order. A query racing a crash that the
+index has not processed yet may still return that id. Entities that are saved
+but not loaded are not in the index; query Postgres for them explicitly with
+`AlchemyCore.Entity.Store.Query.with_component/2`, `with_components/2`, or
+`children_of/2`, which read the last saved rows.
+
+**A system never changes component data directly.** It queries ids and emits
+an event to each entity, which applies the change in its own `handle_event/2`.
+`Alchemy.Systems` does this from inside any handler, including a
+`:scheduled_systems` handler:
+
+```elixir
+def handle_event(%Alchemy.Event{type: :system_tick}, _config) do
+  attrs = %{
+    type: :regen,
+    schema_version: 1,
+    source: {:system, :regen},
+    payload: %{amount: 1}
+  }
+
+  case Alchemy.Systems.emit_matching(:health, attrs) do
+    {:ok, _sent} -> :ok
+    {:error, reason, _sent} -> {:error, reason}
+  end
+end
+```
+
+A handler must return `:ok`, `{:ok, value}`, or `{:error, reason}`, so map
+the helper's three-element error tuple rather than returning it directly.
+
+`emit_matching/2` takes one key or a list, `emit_children/2` takes a container
+id, and `emit_each/2` takes a list of ids. `attrs` is a map, a keyword list, or
+a function from id to attrs, and must not set `:target`. Each returns
+`{:ok, sent_ids}` or `{:error, reason, sent_ids}`. The helper only uses
+`AlchemyCore.EventBus.emit/1`, because a handler cannot nest `dispatch`; see
+[`Alchemy.Systems`](apps/alchemy_core/lib/alchemy/systems.ex).
+
 ## Telnet socket server
 
 Core starts a TCP listener after plugin registration succeeds. If plugin
