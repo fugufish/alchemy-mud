@@ -1,5 +1,5 @@
 # QA Plan: flaky-test-notifier-poll-fallback-test
-**Status:** Draft
+**Status:** Approved
 **Task:** T58 flaky-test-notifier-poll-fallback-test (#58)
 **PRD:** GitHub issue #58 (acceptance criteria derived from issue)@07b36a1
 
