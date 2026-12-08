@@ -5,9 +5,10 @@ defmodule AlchemyCore.PluginLoader.Error do
   `plugins` names the plugin IDs involved, or the application atom when no
   manifest ID exists. `key` is the conflicting registry key for a duplicate
   `{type, key}`, the shared `exclusive` term for a duplicate exclusive event
-  handler, the registration key for an invalid event handler, and `nil`
-  otherwise. `reason` is a tagged cause. The message names the plugins, the
-  key, and the contract versions when those are part of the failure.
+  handler, and the registration key for an invalid event handler, scheduled
+  system, entity type, or component. It is `nil` otherwise. `reason` is a
+  tagged cause. The message names the plugins, the key, and the contract
+  versions when those are part of the failure.
   """
 
   @type t :: %__MODULE__{
@@ -113,6 +114,14 @@ defmodule AlchemyCore.PluginLoader.Error do
     "#{named(plugins)} has an invalid scheduled system #{inspect(key)}: #{inspect(detail)}"
   end
 
+  def message(%__MODULE__{reason: {:invalid_entity_type, detail}, plugins: plugins, key: key}) do
+    "#{named(plugins)} has an invalid entity type #{inspect(key)}: #{inspect(detail)}"
+  end
+
+  def message(%__MODULE__{reason: {:invalid_component, detail}, plugins: plugins, key: key}) do
+    "#{named(plugins)} has an invalid component #{inspect(key)}: #{inspect(detail)}"
+  end
+
   def message(%__MODULE__{reason: {:invalid_child_spec, {:duplicate_id, id}}, plugins: plugins}) do
     "#{named(plugins)} declares duplicate child id #{inspect(id)}"
   end
@@ -161,7 +170,12 @@ defmodule AlchemyCore.PluginLoader do
   `AlchemyCore.TickScheduler.SystemSubscription.validate_registration/1`
   rejects or whose synthetic bus id `{:plugin, owner, {:scheduled_system,
   key}}` equals an `:event_handlers` id (`{:invalid_scheduled_system,
-  detail}`), a
+  detail}`), an `:entity_types` registration whose key, module, or metadata
+  fails the contract (`{:invalid_entity_type, detail}`), a `:components`
+  registration whose key or `Alchemy.Component` callbacks fail the contract
+  (`{:invalid_component, detail}`), an entity type that names a component key
+  no configured plugin registers
+  (`{:invalid_entity_type, {:unknown_component, type_key, component_key}}`), a
   child spec that `Supervisor.child_spec/2` rejects, a child id repeated inside one plugin,
   and a normalized spec list that `:supervisor.check_childspecs/1` rejects.
   Dependency order is Kahn's algorithm.
@@ -178,6 +192,9 @@ defmodule AlchemyCore.PluginLoader do
   alias AlchemyCore.EventBus.Subscription
   alias AlchemyCore.PluginLoader.Error
   alias AlchemyCore.TickScheduler.SystemSubscription
+
+  @entity_metadata_keys [:container, :components, :persistence, :restart]
+  @component_callbacks [key: 0, schema_version: 0, persistence: 0, cast: 1, upgrade: 2]
 
   @type child_plan :: %{id: atom(), specs: [Supervisor.child_spec()]}
 
@@ -202,6 +219,7 @@ defmodule AlchemyCore.PluginLoader do
          :ok <- reject_missing_requirements(manifests),
          {:ok, ordered} <- order_manifests(manifests),
          :ok <- reject_duplicate_keys(ordered),
+         :ok <- reject_unknown_components(ordered),
          :ok <- reject_scheduled_id_collisions(ordered),
          :ok <- reject_duplicate_exclusive_keys(ordered),
          {:ok, children} <- normalize_children(ordered) do
@@ -331,14 +349,14 @@ defmodule AlchemyCore.PluginLoader do
 
   defp validate_registrations(%Manifest{} = manifest, expected) do
     manifest.registrations
-    |> Enum.reduce_while(:ok, fn registration, :ok ->
+    |> Enum.reduce_while({:ok, []}, fn registration, {:ok, acc} ->
       case validate_registration(manifest, registration, expected) do
-        :ok -> {:cont, :ok}
+        {:ok, registration} -> {:cont, {:ok, [registration | acc]}}
         {:error, _error} = error -> {:halt, error}
       end
     end)
     |> case do
-      :ok -> {:ok, manifest}
+      {:ok, registrations} -> {:ok, %{manifest | registrations: Enum.reverse(registrations)}}
       {:error, _error} = error -> error
     end
   end
@@ -354,6 +372,22 @@ defmodule AlchemyCore.PluginLoader do
            {:owner_mismatch, registration.owner},
            owner_plugins(manifest.id, registration.owner),
            nil
+         )}
+
+      registration.type == :entity_types and not valid_id?(registration.module) ->
+        {:error,
+         error(
+           {:invalid_entity_type, {:invalid_module, registration.module}},
+           [manifest.id],
+           registration.key
+         )}
+
+      registration.type == :components and not valid_id?(registration.module) ->
+        {:error,
+         error(
+           {:invalid_component, {:invalid_module, registration.module}},
+           [manifest.id],
+           registration.key
          )}
 
       not valid_id?(registration.module) ->
@@ -372,8 +406,14 @@ defmodule AlchemyCore.PluginLoader do
       registration.type == :scheduled_systems ->
         validate_scheduled_system(manifest, registration)
 
+      registration.type == :entity_types ->
+        validate_entity_type(manifest, registration)
+
+      registration.type == :components ->
+        validate_component(manifest, registration)
+
       true ->
-        :ok
+        {:ok, registration}
     end
   end
 
@@ -384,7 +424,7 @@ defmodule AlchemyCore.PluginLoader do
   defp validate_event_handler(manifest, registration) do
     case Subscription.validate_registration(registration) do
       :ok ->
-        :ok
+        {:ok, registration}
 
       {:error, detail} ->
         {:error, error({:invalid_event_handler, detail}, [manifest.id], registration.key)}
@@ -394,11 +434,226 @@ defmodule AlchemyCore.PluginLoader do
   defp validate_scheduled_system(manifest, registration) do
     case SystemSubscription.validate_registration(registration) do
       :ok ->
-        :ok
+        {:ok, registration}
 
       {:error, detail} ->
         {:error, error({:invalid_scheduled_system, detail}, [manifest.id], registration.key)}
     end
+  end
+
+  defp validate_entity_type(manifest, registration) do
+    with :ok <- validate_entity_key(manifest, registration.key),
+         :ok <- validate_entity_module(registration.module),
+         {:ok, metadata} <- normalize_entity_metadata(registration.metadata) do
+      {:ok, %{registration | metadata: metadata}}
+    else
+      {:error, detail} ->
+        {:error, error({:invalid_entity_type, detail}, [manifest.id], registration.key)}
+    end
+  end
+
+  defp validate_entity_key(%Manifest{id: id}, {owner, name})
+       when owner == id and is_atom(name) and not is_nil(name) do
+    :ok
+  end
+
+  defp validate_entity_key(_manifest, key), do: {:error, {:invalid_key, key}}
+
+  defp validate_entity_module(module) do
+    case Code.ensure_loaded(module) do
+      {:module, ^module} ->
+        case missing_callbacks(module, Alchemy.Entity.required_callbacks()) do
+          [] -> :ok
+          missing -> {:error, {:missing_callbacks, missing}}
+        end
+
+      {:error, _reason} ->
+        {:error, {:module_not_loaded, module}}
+    end
+  end
+
+  defp normalize_entity_metadata(metadata) when is_map(metadata) do
+    case Enum.find(Map.keys(metadata), &(&1 not in @entity_metadata_keys)) do
+      nil ->
+        with {:ok, persistence} <- fetch_persistence(metadata),
+             {:ok, container} <- fetch_container(metadata),
+             {:ok, components} <- fetch_components(metadata),
+             {:ok, restart} <- fetch_restart(metadata) do
+          {:ok,
+           %{
+             container: container,
+             components: components,
+             persistence: persistence,
+             restart: restart
+           }}
+        end
+
+      key ->
+        {:error, {:unknown_metadata_key, key}}
+    end
+  end
+
+  defp normalize_entity_metadata(metadata), do: {:error, {:invalid_metadata, metadata}}
+
+  defp fetch_persistence(metadata) do
+    case Map.fetch(metadata, :persistence) do
+      {:ok, value} when value in [:durable, :transient] -> {:ok, value}
+      {:ok, value} -> {:error, {:invalid_persistence, value}}
+      :error -> {:error, {:invalid_persistence, nil}}
+    end
+  end
+
+  defp fetch_container(metadata) do
+    case Map.fetch(metadata, :container) do
+      :error -> {:ok, false}
+      {:ok, value} when is_boolean(value) -> {:ok, value}
+      {:ok, value} -> {:error, {:invalid_container, value}}
+    end
+  end
+
+  defp fetch_components(metadata) do
+    case Map.fetch(metadata, :components) do
+      :error ->
+        {:ok, []}
+
+      {:ok, components} ->
+        case validate_component_keys(components) do
+          :ok -> {:ok, components}
+          {:error, _detail} = error -> error
+        end
+    end
+  end
+
+  defp validate_component_keys(components) when is_list(components) do
+    if proper_list?(components) do
+      check_component_keys(components, MapSet.new())
+    else
+      {:error, {:invalid_components, components}}
+    end
+  end
+
+  defp validate_component_keys(components), do: {:error, {:invalid_components, components}}
+
+  defp check_component_keys([], _seen), do: :ok
+
+  defp check_component_keys([key | rest], seen) do
+    cond do
+      not is_atom(key) or is_nil(key) ->
+        {:error, {:invalid_component_key, key}}
+
+      MapSet.member?(seen, key) ->
+        {:error, {:duplicate_component, key}}
+
+      true ->
+        check_component_keys(rest, MapSet.put(seen, key))
+    end
+  end
+
+  defp fetch_restart(metadata) do
+    case Map.fetch(metadata, :restart) do
+      :error ->
+        {:ok, {3, 5}}
+
+      {:ok, {max_restarts, max_seconds} = restart}
+      when is_integer(max_restarts) and max_restarts >= 0 and is_integer(max_seconds) and
+             max_seconds >= 0 ->
+        {:ok, restart}
+
+      {:ok, value} ->
+        {:error, {:invalid_restart, value}}
+    end
+  end
+
+  defp validate_component(manifest, %Registration{key: key, module: module} = registration) do
+    with :ok <- validate_component_key(key),
+         :ok <- validate_component_module(module),
+         :ok <- validate_component_contract(module, key) do
+      {:ok, registration}
+    else
+      {:error, detail} ->
+        {:error, error({:invalid_component, detail}, [manifest.id], key)}
+    end
+  end
+
+  defp validate_component_key(key) when is_atom(key) and not is_nil(key), do: :ok
+  defp validate_component_key(key), do: {:error, {:invalid_key, key}}
+
+  defp validate_component_module(module) do
+    case Code.ensure_loaded(module) do
+      {:module, ^module} ->
+        case missing_callbacks(module, @component_callbacks) do
+          [] -> :ok
+          missing -> {:error, {:missing_callbacks, missing}}
+        end
+
+      {:error, _reason} ->
+        {:error, {:module_not_loaded, module}}
+    end
+  end
+
+  defp validate_component_contract(module, key) do
+    with {:ok, returned_key} <- invoke_callback(module, :key, []),
+         :ok <- match_component_key(key, returned_key),
+         {:ok, schema_version} <- invoke_callback(module, :schema_version, []),
+         :ok <- validate_schema_version(schema_version),
+         {:ok, persistence} <- invoke_callback(module, :persistence, []),
+         :ok <- validate_component_persistence(persistence) do
+      :ok
+    end
+  end
+
+  defp match_component_key(key, key), do: :ok
+  defp match_component_key(_key, returned), do: {:error, {:key_mismatch, returned}}
+
+  defp validate_schema_version(version) when is_integer(version) and version > 0, do: :ok
+  defp validate_schema_version(version), do: {:error, {:invalid_schema_version, version}}
+
+  defp validate_component_persistence(value) when value in [:durable, :transient], do: :ok
+  defp validate_component_persistence(value), do: {:error, {:invalid_persistence, value}}
+
+  defp invoke_callback(module, function, args) do
+    try do
+      {:ok, apply(module, function, args)}
+    rescue
+      exception ->
+        {:error, {:callback_error, function, Exception.message(exception)}}
+    catch
+      kind, reason ->
+        {:error, {:callback_error, function, {kind, reason}}}
+    end
+  end
+
+  defp missing_callbacks(module, callbacks) do
+    Enum.reject(callbacks, fn {name, arity} -> function_exported?(module, name, arity) end)
+  end
+
+  # Component references are global. A plugin may name a component it does not require.
+  defp reject_unknown_components(ordered) do
+    registrations = Enum.flat_map(ordered, fn {_app, manifest} -> manifest.registrations end)
+
+    known =
+      for %Registration{type: :components, key: key} <- registrations,
+          into: MapSet.new(),
+          do: key
+
+    Enum.find_value(registrations, :ok, fn
+      %Registration{type: :entity_types, owner: owner, key: type_key, metadata: metadata} ->
+        case Enum.find(metadata.components, &(not MapSet.member?(known, &1))) do
+          nil ->
+            nil
+
+          component_key ->
+            {:error,
+             error(
+               {:invalid_entity_type, {:unknown_component, type_key, component_key}},
+               [owner],
+               type_key
+             )}
+        end
+
+      _other ->
+        nil
+    end)
   end
 
   defp owner_plugins(id, owner) when is_atom(owner) and not is_nil(owner) and owner != id,
