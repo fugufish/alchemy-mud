@@ -46,6 +46,13 @@ Settings are read each time a subnegotiation is built. Handler init options take
 precedence over application env for `:alchemy_mssp`; if neither is set, the
 default is used.
 
+In a normal boot that precedence does not come into play. `AlchemyCore.TcpListener`
+resolves a registered handler as `{module, registration.metadata}`, and this
+plugin's registration has `metadata: []`, so `AlchemyMssp.Handler.init/1`
+receives no options and only the application env has any effect. Handler options
+apply only when a handler is listed directly with options, as
+`{AlchemyMssp.Handler, opts}`, for example in tests.
+
 | Setting | Handler opt | App env | Default |
 |---|---|---|---|
 | Server name | `:name` | `:alchemy_mssp, :name` | `"Alchemy"` |
@@ -130,6 +137,8 @@ user-approved stand-in until logins exist. It counts open connections, including
 crawlers and connections that have not logged in. Replace it by implementing
 `AlchemyMssp.Status` and configuring a source:
 
+Implementation in application code:
+
 ```elixir
 defmodule MyApp.MsspStatus do
   @behaviour AlchemyMssp.Status
@@ -140,7 +149,12 @@ defmodule MyApp.MsspStatus do
   @impl true
   def uptime(_arg), do: MyApp.Runtime.started_at_unix()
 end
+```
 
+Then select it in configuration, for example in `config/runtime.exs` (or
+`config/config.exs`):
+
+```elixir
 config :alchemy_mssp, :status, {MyApp.MsspStatus, []}
 ```
 

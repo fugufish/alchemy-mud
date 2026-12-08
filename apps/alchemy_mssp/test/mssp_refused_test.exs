@@ -27,7 +27,7 @@ defmodule AlchemyMssp.RefusedTest do
     assert {:ok, <<255, 251, 70>>} = TestWire.recv_exact(wire, 3)
 
     assert :ok = TestWire.refute_bytes(wire, 600)
+    assert_receive {:alchemy_mssp, :negotiated, {:timeout, 70}}, 2_000
     assert Connection.info(conn).options[70].local == :no
-    assert_received {:alchemy_mssp, :negotiated, {:timeout, 70}}
   end
 end
