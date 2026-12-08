@@ -1,0 +1,16 @@
+# Sign-off: T55 outbound receiver
+**Feature:** T55 outbound receiver (#55)
+**Readiness:** Unverified
+
+| Id | Scenario | Mode | User-facing | QA | User | Note |
+|---|---|---|---|---|---|---|
+| S1 | Bind a live `AlchemyCore.Connection` process in `SessionRoutes` for a session/incarnation. Deliver an outbound `:presentation` message with payload `%{"text" => text}` through `AlchemyCore.Notifier.Delivery.deliver/2`. Expected: the connection is pushed `{:text, text}`, `deliver/2` returns `:ok`, and the queue row acks. | automated | n | Pass |  |  |
+| S2 | Configure the outbound behaviour (`Alchemy.Outbound`) to a double module that is not `AlchemyCore.Connection`, bind an ordinary test pid implementing that double in `SessionRoutes`, then deliver the same outbound presentation message. Expected: the double's callback receives `{:text, text}`, `deliver/2` returns `:ok`, and `AlchemyCore.Connection.push/2` is never invoked for this delivery. | automated | n | Pass |  |  |
+| S3 | Bind a pid in `SessionRoutes`, kill it, then deliver an outbound presentation message addressed to that session/incarnation. Expected: `deliver/2` returns `{:error, :closed_session}` and the queue attempt is not charged (no attempt-count increment / postponed rather than failed, matching current `notifier_session_routes_test.exs` semantics). | automated | n | Pass |  |  |
+| S4 | Deliver an outbound presentation message for a session/incarnation with no binding (`SessionRoutes.lookup/2` returns `:error`). Expected: `deliver/2` returns `{:error, :closed_session}`, uncharged, same as S3. | automated | n | Pass |  |  |
+| S5 | Bind a double that returns `{:error, some_other_reason}` (not `:closed`/`:closed_session`) from its outbound callback. Expected: `deliver/2` returns `{:error, some_other_reason}` and the delivery is treated as a charged failure, exactly as today's non-`:closed` error path. | automated | n | Pass |  |  |
+| S6 | Deliver an inbound `:command` row through `Delivery.deliver/2`. Expected: the command is dispatched on `AlchemyCore.EventBus` (as today), and the configured outbound behaviour module's callback is never invoked. | automated | n | Pass |  |  |
+| S7 | Compile `:alchemy_core` and walk its application and Mix dependency graphs. Expected: the reachable set still excludes `:phoenix`, `:alchemy_web`, `:alchemy_runtime` and any `alchemy_protocol_*` app after adding the outbound behaviour module. | automated | n | Pass |  |  |
+| S8 | Read the source of the `Alchemy.Outbound` behaviour module (and its default implementation) from disk. Expected: the source text names no Phoenix module (no `Phoenix` substring, no `alchemy_web`/`alchemy_runtime` alias). | automated | n | Pass |  |  |
+| S9 | Run the existing outbound notifier regression suite (`notifier_outbound_frame_test.exs`, `notifier_session_routes_test.exs`) unmodified against the new behaviour-based dispatch. Expected: every existing ack, closed-session, and postponed-delivery assertion still holds with no test edits required. | automated | n | Pass |  |  |
+| S10 | Inspect `AlchemyCore.Notifier.Delivery`'s source for the outbound `:presentation` clause. Expected: it no longer names `AlchemyCore.Connection.push/2` directly; dispatch to a connection goes exclusively through the `Alchemy.Outbound` behaviour. | automated | n | Pass |  |  |
