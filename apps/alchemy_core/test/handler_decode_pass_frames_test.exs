@@ -61,6 +61,23 @@ defmodule AlchemyCore.HookTest.ClaimTag do
   def encode(_, _), do: :pass
 end
 
+defmodule AlchemyCore.HookTest.ClaimOuts do
+  @behaviour Alchemy.Protocol.Handler
+  @impl true
+  def options, do: []
+  @impl true
+  def init(opts), do: {:ok, opts, []}
+  @impl true
+  def negotiate(_event, s), do: {:ok, s, []}
+  @impl true
+  def decode({:line, _}, s),
+    do: {:frames, [{:claimed, 1}], [{:subnegotiation, 211, <<1>>}], s}
+
+  def decode(_event, s), do: {:pass, s}
+  @impl true
+  def encode(_, _), do: :pass
+end
+
 defmodule AlchemyCore.HookTest.PlainPass do
   @behaviour Alchemy.Protocol.Handler
   @impl true
@@ -100,7 +117,7 @@ end
 defmodule AlchemyCore.HandlerDecodePassFramesTest do
   use ExUnit.Case, async: true
   alias AlchemyCore.{Connection, TestPipeline}
-  alias AlchemyCore.HookTest.{ClaimTag, Owner210, PassOuts, PassTag, PlainPass, Spy}
+  alias AlchemyCore.HookTest.{ClaimOuts, ClaimTag, Owner210, PassOuts, PassTag, PlainPass, Spy}
 
   defp open(handlers) do
     wire =
@@ -119,6 +136,15 @@ defmodule AlchemyCore.HandlerDecodePassFramesTest do
     end
   end
 
+  defp recv_bytes(wire, expected, bytes \\ <<>>) do
+    if byte_size(bytes) >= byte_size(expected) do
+      bytes
+    else
+      assert {:ok, chunk} = TestPipeline.recv(wire)
+      recv_bytes(wire, expected, bytes <> chunk)
+    end
+  end
+
   describe "pass with frames and outs" do
     test "S15 outs are applied before the next event of the same chunk" do
       {wire, conn} = open([{PassOuts, []}, {Owner210, notify: self()}])
@@ -130,6 +156,19 @@ defmodule AlchemyCore.HandlerDecodePassFramesTest do
       assert_receive {:owner210, {:do, 210}}
       assert Connection.info(conn).options[210].local == :yes
     end
+  end
+
+  test "claiming with outs keeps earlier outs ahead, delivers frames, and stops later handlers" do
+    {wire, conn} =
+      open([{PassOuts, []}, {ClaimOuts, []}, {Spy, notify: self()}])
+
+    assert :ok = TestPipeline.send_bytes(wire, "hi\r\n" <> <<255, 253, 99>>)
+    assert frames(conn, 2) == [{:probe_a, 1}, {:claimed, 1}]
+
+    assert recv_bytes(wire, <<255, 251, 210, 255, 250, 211, 1, 255, 240, 255, 252, 99>>) ==
+             <<255, 251, 210, 255, 250, 211, 1, 255, 240, 255, 252, 99>>
+
+    refute_received {:spy, :decode, {:line, _}}
   end
 
   describe "pass never claims" do
