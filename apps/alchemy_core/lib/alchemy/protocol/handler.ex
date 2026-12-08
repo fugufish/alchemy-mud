@@ -4,6 +4,12 @@ defmodule Alchemy.Protocol.Handler do
 
   ## `negotiate/2`
 
+  `negotiate/2` receives inbound option verbs and `{:timeout, option}`.
+  `AlchemyCore.Connection.request_option/3` also delivers
+  `{:request, verb, option}` to the first handler that owns that option.
+  Handlers are not sent a request unless a caller asks. A handler with no
+  clause for that event crashes only its own connection.
+
     * `{:ok, state, outs}` - emits `outs` as negotiation output.
     * `{:ok, state, outs, frames}` - emits `outs`, then delivers `frames` to
       the session in the same connection turn.
@@ -34,7 +40,9 @@ defmodule Alchemy.Protocol.Handler do
   idle timeout after the session has already asked to stop.
   """
 
-  @type option_event :: {:will | :wont | :do | :dont | :timeout, byte()}
+  @type option_event ::
+          {:will | :wont | :do | :dont | :timeout, byte()}
+          | {:request, :will | :wont | :do | :dont, byte()}
   @type negotiation_out ::
           {:will | :wont | :do | :dont, byte()} | {:subnegotiation, byte(), iodata()}
 

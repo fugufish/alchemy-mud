@@ -12,10 +12,10 @@ The plugin is off by default. To enable it, add the app to the runtime plugin
 list and add the handler key to the connection's protocol handlers:
 
 ```elixir
-config :alchemy_runtime, :plugins, [:alchemy_mssp]
+config :alchemy_runtime, :plugins, [:alchemy_mssp, :alchemy_telnet]
 
 config :alchemy_core, AlchemyCore.TcpListener,
-  connection: [protocol_handlers: [:mssp]]
+  connection: [protocol_handlers: [:mssp, :telnet_baseline]]
 ```
 
 The manifest also declares `AlchemyMssp.StartTime` as a child so the server
@@ -50,8 +50,8 @@ In a normal boot that precedence does not come into play. `AlchemyCore.TcpListen
 resolves a registered handler as `{module, registration.metadata}`, and this
 plugin's registration has `metadata: []`, so `AlchemyMssp.Handler.init/1`
 receives no options and only the application env has any effect. Handler options
-apply only when a handler is listed directly with options, as
-`{AlchemyMssp.Handler, opts}`, for example in tests.
+apply only through a direct `handlers:` entry, which overlays the `:mssp`
+registration; repeat the Telnet handler map when you set `handlers:`.
 
 | Setting | Handler opt | App env | Default |
 |---|---|---|---|

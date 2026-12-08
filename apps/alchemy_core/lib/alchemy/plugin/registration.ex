@@ -2,14 +2,16 @@ defmodule Alchemy.Plugin.Registration do
   @moduledoc """
   One typed registry entry declared by a plugin manifest.
 
-  The six supported `type` atoms are `:protocol_handlers`, `:entity_types`,
-  `:commands`, `:rulesets`, `:event_handlers`, and `:scheduled_systems`.
-  Commands include aliases, which are stored in `metadata` and are not
-  executed by the registry or by this struct.
+  The seven supported `type` atoms are `:protocol_handlers`, `:entity_types`,
+  `:components`, `:commands`, `:rulesets`, `:event_handlers`, and
+  `:scheduled_systems`. Commands include aliases, which are stored in
+  `metadata` and are not executed by the registry or by this struct.
 
   `owner` must match the declaring manifest's plugin ID. `module` is the
   implementation module. `contract_version` is the core contract version this
-  entry was declared against.
+  entry was declared against. The current contract is version 2
+  (`Alchemy.Plugin.contract_version/0`). A registration that declares version
+  1, or any other integer, is rejected.
 
   ## Event handlers
 
@@ -52,7 +54,72 @@ defmodule Alchemy.Plugin.Registration do
   `{:scheduled_system, key}`. An invalid scheduled system fails startup with
   `{:invalid_scheduled_system, detail}`.
 
-  There is no replacement policy in v1. A duplicate `{type, key}` is a startup
+  ## Entity types
+
+  `:entity_types` names a module that implements `Alchemy.Entity`. The key is
+  exactly `{owner, name}`: `name` is a non-nil atom and `owner` equals the
+  manifest ID. The module must export `init/1`, `handle_event/2`, and
+  `terminate/2`. An unloaded module is
+  `{:invalid_entity_type, {:module_not_loaded, module}}`; missing callbacks
+  are `{:invalid_entity_type, {:missing_callbacks, missing}}`.
+
+  `metadata` must be a map. Only these keys are admitted; any other key fails
+  with `{:invalid_entity_type, {:unknown_metadata_key, key}}`:
+
+    * `:container` - boolean, default `false`. Any other value is
+      `{:invalid_entity_type, {:invalid_container, value}}`.
+    * `:components` - a proper list of unique non-nil atom component keys,
+      default `[]`. A malformed list is
+      `{:invalid_entity_type, {:invalid_components, value}}`, a non-atom entry
+      is `{:invalid_entity_type, {:invalid_component_key, value}}`, and a
+      repeated key is `{:invalid_entity_type, {:duplicate_component, key}}`.
+    * `:persistence` - required. `:durable` or `:transient`. A missing or
+      other value is `{:invalid_entity_type, {:invalid_persistence, value}}`
+      (`nil` when the key is absent).
+    * `:restart` - `{max_restarts, max_seconds}` of non-negative integers,
+      default `{3, 5}`. Anything else is
+      `{:invalid_entity_type, {:invalid_restart, value}}`.
+
+  The loader stores metadata with those defaults filled in. After every
+  configured manifest is accepted, each default component key must exist in
+  the global `:components` set. Plugin `requires` edges and plugin order are
+  not consulted. A missing key fails with
+  `{:invalid_entity_type, {:unknown_component, type_key, component_key}}`.
+  A key that is not `{owner, name}` fails with
+  `{:invalid_entity_type, {:invalid_key, key}}`. `plugins` is the declaring
+  plugin and `key` is the entity type key.
+
+  ## Components
+
+  `:components` names a module that implements `Alchemy.Component`. The
+  registration key is a non-nil atom and must equal `key/0`. The module must
+  export `key/0`, `schema_version/0`, `persistence/0`, `cast/1`, and
+  `upgrade/2`. `schema_version/0` must return a positive integer.
+  `persistence/0` must return `:durable` or `:transient`. Startup calls
+  `key/0`, `schema_version/0`, and `persistence/0`; a raise or throw is
+  reported and does not crash the loader.
+
+  Failures use `{:invalid_component, detail}` with `plugins` set to the
+  declaring plugin and `key` set to the registration key:
+
+    * `{:invalid_key, key}` when the registration key is not a non-nil atom.
+    * `{:module_not_loaded, module}` when the module cannot be loaded.
+    * `{:missing_callbacks, missing}` when any required callback is absent.
+      `missing` is a list of `{name, arity}`.
+    * `{:key_mismatch, returned_key}` when `key/0` does not equal the
+      registration key.
+    * `{:invalid_schema_version, value}` when `schema_version/0` is not a
+      positive integer.
+    * `{:invalid_persistence, value}` when `persistence/0` is not `:durable`
+      or `:transient`.
+    * `{:callback_error, function, detail}` when one of those callbacks
+      raises or throws.
+
+  Two `:components` registrations that share a key use the existing duplicate
+  `{type, key}` path (`{:duplicate_key, :components}`), naming both owners
+  and the key. There is no second duplicate check for components.
+
+  There is no replacement policy. A duplicate `{type, key}` is a startup
   error, never last-wins, and so are two `:event_handlers` registrations that
   share a non-nil `:exclusive` term
   (`{:duplicate_exclusive_key, :event_handlers}`).
@@ -61,6 +128,7 @@ defmodule Alchemy.Plugin.Registration do
   @types [
     :protocol_handlers,
     :entity_types,
+    :components,
     :commands,
     :rulesets,
     :event_handlers,
@@ -70,6 +138,7 @@ defmodule Alchemy.Plugin.Registration do
   @type type ::
           :protocol_handlers
           | :entity_types
+          | :components
           | :commands
           | :rulesets
           | :event_handlers
@@ -94,7 +163,7 @@ defmodule Alchemy.Plugin.Registration do
   ]
 
   @doc """
-  The six registration type atoms supported in v1.
+  The seven registration type atoms supported by contract version 2.
   """
   @spec types() :: [type(), ...]
   def types, do: @types
