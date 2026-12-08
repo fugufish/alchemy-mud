@@ -77,7 +77,8 @@ defmodule AlchemyCore.Connection do
   and no handler is called. `{:error, :unowned_option}` means no handler
   lists the option. `{:error, :slow_client}` means the output queue
   overflowed and the connection stops. `{:error, :closed}` means the
-  connection is gone or already closing.
+  connection is gone or already closing, or the handler's frames made the
+  session stop it.
 
   A handler with no `negotiate/2` clause for the request crashes only this
   connection.
@@ -247,8 +248,14 @@ defmodule AlchemyCore.Connection do
 
       {:ok, negotiation, handlers, ops} ->
         case apply_ops(%{state | negotiation: negotiation, handlers: handlers}, ops) do
-          {:ok, state} -> {:reply, :ok, state}
-          {:stop, reason, state} -> {:stop, reason, {:error, :slow_client}, state}
+          {:ok, state} ->
+            {:reply, :ok, state}
+
+          {:stop, {:shutdown, :slow_client} = reason, state} ->
+            {:stop, reason, {:error, :slow_client}, state}
+
+          {:stop, reason, state} ->
+            {:stop, reason, {:error, :closed}, state}
         end
     end
   end
