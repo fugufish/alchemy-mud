@@ -1,5 +1,5 @@
 # Plan: Ship the telnet plugin in the alchemy release and enable it by default
-**Status:** Draft
+**Status:** Approved
 **Task:** T57 Ship the telnet plugin in the alchemy release and enable it by default (#57)
 **PRD:** GitHub issue #57@36b24ff9b62ab7881c65241564510cd6ef5d3683
 
