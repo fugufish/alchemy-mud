@@ -55,34 +55,44 @@ defmodule AlchemyCore.Entity.Index do
 
   @doc "Returns the current indexed owner of an entity, if any."
   def owner(id) do
-    case :ets.lookup(@owners, id) do
-      [{^id, pid}] -> pid
-      [] -> nil
-    end
+    table_call(@owners, nil, fn table ->
+      case :ets.lookup(table, id) do
+        [{^id, pid}] -> pid
+        [] -> nil
+      end
+    end)
   end
 
   @doc "Returns ids with the given component key."
   def with_component(key) do
-    :ets.select(@table, [{{{:component, key, :"$1"}}, [], [:"$1"]}])
+    table_call(@table, [], fn table ->
+      :ets.select(table, [{{{:component, key, :"$1"}}, [], [:"$1"]}])
+    end)
   end
 
   @doc "Returns ids containing every key. An empty key list is invalid."
   def with_components([]), do: raise(ArgumentError, "at least one component key is required")
 
   def with_components(keys) do
-    [smallest | rest] =
-      Enum.sort_by(keys, fn key ->
-        :ets.select_count(@table, [{{{:component, key, :_}}, [], [true]}])
-      end)
+    table_call(@table, [], fn table ->
+      [smallest | rest] =
+        Enum.sort_by(keys, fn key ->
+          :ets.select_count(table, [{{{:component, key, :_}}, [], [true]}])
+        end)
 
-    Enum.filter(with_component(smallest), fn id ->
-      Enum.all?(rest, &:ets.member(@table, {:component, &1, id}))
+      ids = :ets.select(table, [{{{:component, smallest, :"$1"}}, [], [:"$1"]}])
+
+      Enum.filter(ids, fn id ->
+        Enum.all?(rest, &:ets.member(table, {:component, &1, id}))
+      end)
     end)
   end
 
   @doc "Returns ready child ids of a container."
   def children_of(parent_id) do
-    :ets.select(@table, [{{{:parent, parent_id, :"$1"}}, [], [:"$1"]}])
+    table_call(@table, [], fn table ->
+      :ets.select(table, [{{{:parent, parent_id, :"$1"}}, [], [:"$1"]}])
+    end)
   end
 
   @doc "Returns the entity id for the current server process, or nil."
@@ -105,7 +115,7 @@ defmodule AlchemyCore.Entity.Index do
   @doc false
   def track_put(key) do
     if ctx = context() do
-      if ctx.phase == :live, do: insert_relation(ctx.id, {:component, key})
+      live_update(ctx, &insert_relation(&1, ctx.id, {:component, key}))
       Process.put(@context, %{ctx | keys: MapSet.put(ctx.keys, key)})
     end
 
@@ -115,7 +125,7 @@ defmodule AlchemyCore.Entity.Index do
   @doc false
   def track_delete(key) do
     if ctx = context() do
-      if ctx.phase == :live, do: delete_relation(ctx.id, {:component, key})
+      live_update(ctx, &delete_relation(&1, ctx.id, {:component, key}))
       Process.put(@context, %{ctx | keys: MapSet.delete(ctx.keys, key)})
     end
 
@@ -127,10 +137,17 @@ defmodule AlchemyCore.Entity.Index do
     if ctx = context() do
       keys = MapSet.new(keys)
 
-      if ctx.phase == :live do
-        Enum.each(MapSet.difference(ctx.keys, keys), &delete_relation(ctx.id, {:component, &1}))
-        Enum.each(MapSet.difference(keys, ctx.keys), &insert_relation(ctx.id, {:component, &1}))
-      end
+      live_update(ctx, fn table ->
+        Enum.each(
+          MapSet.difference(ctx.keys, keys),
+          &delete_relation(table, ctx.id, {:component, &1})
+        )
+
+        Enum.each(
+          MapSet.difference(keys, ctx.keys),
+          &insert_relation(table, ctx.id, {:component, &1})
+        )
+      end)
 
       Process.put(@context, %{ctx | keys: keys})
     end
@@ -141,10 +158,12 @@ defmodule AlchemyCore.Entity.Index do
   @doc false
   def track_parent(parent) do
     if ctx = context() do
-      if ctx.phase == :live and ctx.parent != parent do
-        if ctx.parent != nil, do: delete_relation(ctx.id, {:parent, ctx.parent})
-        if parent != nil, do: insert_relation(ctx.id, {:parent, parent})
-      end
+      live_update(ctx, fn table ->
+        if ctx.parent != parent do
+          if ctx.parent != nil, do: delete_relation(table, ctx.id, {:parent, ctx.parent})
+          if parent != nil, do: insert_relation(table, ctx.id, {:parent, parent})
+        end
+      end)
 
       Process.put(@context, %{ctx | parent: parent})
     end
@@ -207,6 +226,17 @@ defmodule AlchemyCore.Entity.Index do
 
   defp context, do: Process.get(@context)
 
+  defp live_update(%{phase: :live, id: id}, fun) do
+    table_call(@owners, :ok, fn owners ->
+      table_call(@table, :ok, fn membership ->
+        if :ets.lookup(owners, id) == [{id, self()}], do: fun.(membership)
+        :ok
+      end)
+    end)
+  end
+
+  defp live_update(_ctx, _fun), do: :ok
+
   defp put_owner(state, id, pid, ref) do
     %{state | owners: Map.put(state.owners, id, {pid, ref}), refs: Map.put(state.refs, ref, id)}
   end
@@ -228,20 +258,37 @@ defmodule AlchemyCore.Entity.Index do
   end
 
   defp delete_membership(id) do
-    for {{:entity, ^id, relation}} <- :ets.match_object(@table, {{:entity, id, :_}}) do
-      delete_relation(id, relation)
-    end
+    table_call(@table, :ok, fn table ->
+      for {{:entity, ^id, relation}} <- :ets.match_object(table, {{:entity, id, :_}}) do
+        delete_relation(table, id, relation)
+      end
+
+      :ok
+    end)
   end
 
-  defp insert_relation(id, relation) do
-    :ets.insert(@table, relation_rows(id, relation))
-  end
+  defp insert_relation(table, id, relation), do: :ets.insert(table, relation_rows(id, relation))
 
   defp relation_rows(id, relation), do: [{forward(id, relation)}, {{:entity, id, relation}}]
 
-  defp delete_relation(id, relation) do
-    :ets.delete(@table, forward(id, relation))
-    :ets.delete(@table, {:entity, id, relation})
+  defp delete_relation(table, id, relation) do
+    :ets.delete(table, forward(id, relation))
+    :ets.delete(table, {:entity, id, relation})
+  end
+
+  defp table_call(name, fallback, fun) do
+    case :ets.whereis(name) do
+      :undefined ->
+        fallback
+
+      table ->
+        try do
+          fun.(table)
+        rescue
+          error in ArgumentError ->
+            if :ets.info(table) == :undefined, do: fallback, else: reraise(error, __STACKTRACE__)
+        end
+    end
   end
 
   defp forward(id, {:component, key}), do: {:component, key, id}

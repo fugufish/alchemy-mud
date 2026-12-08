@@ -222,6 +222,79 @@ defmodule AlchemyCore.EntityIndexTest do
     refute inspect(rows) =~ "hp: 10"
   end
 
+  test "a component write survives missing index tables and re-registers after recovery" do
+    id = attach([])
+    server = owner(id)
+    supervisor = AlchemyCore.Entity.IndexSupervisor
+
+    assert :ok = Supervisor.terminate_child(supervisor, AlchemyCore.Entity.Index)
+
+    try do
+      assert :ok = Supervisor.terminate_child(supervisor, AlchemyCore.Entity.Index.Tables)
+
+      assert {:ok, _, _} =
+               AlchemyCore.EventBus.dispatch(
+                 H.event(id, :put, %{op: :put, module: Health, data: %{hp: 10}})
+               )
+
+      assert Process.alive?(server)
+      assert status(id) == :running
+      assert query(:health) == []
+      assert owner(id) == nil
+    after
+      assert {:ok, _} = Supervisor.restart_child(supervisor, AlchemyCore.Entity.Index.Tables)
+      assert {:ok, _} = Supervisor.restart_child(supervisor, AlchemyCore.Entity.Index)
+    end
+
+    eventually(fn -> owner(id) == server and id in query(:health) end)
+  end
+
+  test "writes before index re-registration cannot leave unowned rows" do
+    survivor = attach([{Health, %{hp: 10}}])
+    survivor_server = owner(survivor)
+    doomed = attach([], max_restarts: 0)
+    doomed_server = owner(doomed)
+    supervisor = AlchemyCore.Entity.IndexSupervisor
+
+    assert :ok = Supervisor.terminate_child(supervisor, AlchemyCore.Entity.Index)
+
+    try do
+      assert :ok = Supervisor.terminate_child(supervisor, AlchemyCore.Entity.Index.Tables)
+      assert {:ok, _} = Supervisor.restart_child(supervisor, AlchemyCore.Entity.Index.Tables)
+
+      assert {:ok, _, _} =
+               AlchemyCore.EventBus.dispatch(
+                 H.event(survivor, :put, %{op: :put, module: Mana, data: %{points: 5}})
+               )
+
+      assert {:ok, _, _} =
+               AlchemyCore.EventBus.dispatch(
+                 H.event(doomed, :put, %{op: :put, module: Health, data: %{hp: 5}})
+               )
+
+      assert Process.alive?(survivor_server)
+      assert query(:health) == []
+      assert query(:mana) == []
+
+      Process.exit(doomed_server, :kill)
+      eventually(fn -> status(doomed) == :not_found end)
+    after
+      if Process.whereis(AlchemyCore.Entity.Index.Tables) == nil do
+        assert {:ok, _} = Supervisor.restart_child(supervisor, AlchemyCore.Entity.Index.Tables)
+      end
+
+      assert {:ok, _} = Supervisor.restart_child(supervisor, AlchemyCore.Entity.Index)
+    end
+
+    eventually(fn ->
+      owner(survivor) == survivor_server and survivor in query(:health) and
+        survivor in query(:mana)
+    end)
+
+    assert owner(doomed) == nil
+    refute doomed in query(:health)
+  end
+
   @tag :requires_t44
   test "S1 spawned component is indexed without plugin tracking" do
     {table, type_key} = spawn_registry()
