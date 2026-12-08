@@ -1,5 +1,5 @@
 # Plan: Ship the telnet plugin in the alchemy release and enable it by default
-**Status:** Approved
+**Status:** Draft
 **Task:** T57 Ship the telnet plugin in the alchemy release and enable it by default (#57)
 **PRD:** GitHub issue #57@36b24ff9b62ab7881c65241564510cd6ef5d3683
 
@@ -15,7 +15,7 @@ GitHub issue #57's body was not readable from this worktree (`gh` returned HTTP 
 1. Include `:alchemy_telnet` in the `alchemy` release with start mode `:load`.
 2. Enable it in the default runtime config: `config :alchemy_runtime, :plugins, [:alchemy_telnet]`, and wire `:telnet_baseline` into the TcpListener connection's `protocol_handlers:` and `handlers:` with an offer policy that sends SGA and BINARY.
 3. Keep `MIX_ENV=test` able to boot core without the plugin, via `config/test.exs`.
-4. Update the README so the Telnet section says the plugin is on by default and shows how to turn it off.
+4. Update the README so the Telnet section says the plugin is on by default and shows how to turn it off. Sibling examples that set `:plugins` keep `:alchemy_telnet`, and those that set `protocol_handlers:` keep `:telnet_baseline`. That includes `apps/alchemy_calendar/README.md` and `apps/alchemy_mssp/README.md`. Those edits are documentation only.
 
 Out of scope:
 - `apps/alchemy_telnet/lib/**`. The handler, manifest, and `QMethod` stay as they are. Manifest metadata stays `[]`. The offer is configuration, not a new default inside `init/1`.
@@ -226,9 +226,23 @@ config :alchemy_core, AlchemyCore.TcpListener,
   ]
 ```
 
-Leaving `:telnet_baseline` in `protocol_handlers:` after removing the plugin makes startup fail with `{:missing_protocol_handler, :telnet_baseline}`. Leaving the map in `handlers:` would still start `AlchemyTelnet.Handler` from the beams. The opening README bullet that shows the committed plugin list changes from `[]` to `[:alchemy_telnet]` and points at that opt-out. No other README section changes. EOR, NAWS, GMCP, and MTTS stay off by default and keep their own examples, including examples that mention `:alchemy_telnet` as an optional sibling.
+Leaving `:telnet_baseline` in `protocol_handlers:` after removing the plugin makes startup fail with `{:missing_protocol_handler, :telnet_baseline}`. Leaving the map in `handlers:` would still start `AlchemyTelnet.Handler` from the beams. The opening README bullet that shows the committed plugin list changes from `[]` to `[:alchemy_telnet]` and points at that opt-out. EOR, NAWS, GMCP, MTTS, MXP, and the web health plugin stay off by default. Their examples are kept consistent with the default by the next decision.
 
 Rejected: documenting only `plugins: []`. The listener would still resolve `:telnet_baseline` or still construct the handler.
+
+### Decision: sibling plugin examples keep the default telnet plugin
+
+A later `config :alchemy_runtime, :plugins, some_list` replaces the committed list. The value is a list of atoms, which Config does not merge. The same is true of `protocol_handlers:`. An example that shows only the sibling therefore drops `:alchemy_telnet` and `:telnet_baseline` from a release that followed it. PR #78 bounced on that: README examples merged from main (web health, MXP) set `:plugins` without `:alchemy_telnet`.
+
+Task 2 keeps `:alchemy_telnet` in every sibling `:plugins` example in `README.md`: EOR, NAWS, GMCP, MTTS, MXP, web health, and the custom `[:my_plugin]` example. Where one of those examples has a `protocol_handlers:` list, that list also keeps `:telnet_baseline`. The Plugins section says that setting the list replaces the default, so the reader knows to keep `:alchemy_telnet` when adding a plugin. The custom registration example in the Telnet walkthrough uses `metadata: []`, matching `AlchemyTelnet.Manifest` and the keyword list the listener passes to `init/1`.
+
+`apps/alchemy_calendar/README.md` and `apps/alchemy_mssp/README.md` get the same plugin-list fix. The MSSP example also keeps `:telnet_baseline` in its `protocol_handlers:` list. Neither app is added to `config/config.exs` or the release.
+
+This is documentation only. S4 still checks the Telnet section and the opening bullet. Review covers the sibling examples. Do not add a QA scenario.
+
+Rejected: leaving the sibling examples as lists that omit `:alchemy_telnet`. Copying one would turn off the default the release just shipped.
+
+Rejected: calling those README edits out of scope. The second bounce of PR #78 was that they sat outside Task 2's old "Telnet section only" limit. They are the fix for the first bounce.
 
 ### Invariants
 
@@ -313,7 +327,7 @@ Finish with `MIX_ENV=test mix compile --warnings-as-errors` passing and all four
 **Tier:** pool
 **Wave:** 2
 **Depends on:** 1
-**Files:** mix.exs, config/config.exs, config/test.exs, apps/alchemy_core/lib/alchemy_core/tcp_listener.ex, apps/alchemy_runtime/test/release_smoke_test.exs, README.md
+**Files:** mix.exs, config/config.exs, config/test.exs, apps/alchemy_core/lib/alchemy_core/tcp_listener.ex, apps/alchemy_runtime/test/release_smoke_test.exs, README.md, apps/alchemy_calendar/README.md, apps/alchemy_mssp/README.md
 **Covers:** S1, S2, S3, S4
 
 Implement the decisions above. Do not edit the four test files from Task 1, `notify_collector.ex`, `test_peer.ex`, `plugin_list_test.exs`, `config/runtime.exs`, `apps/alchemy_core/mix.exs`, or `apps/alchemy_telnet/lib/**`.
@@ -322,7 +336,7 @@ Implement the decisions above. Do not edit the four test files from Task 1, `not
 - **`config/config.exs` and `config/test.exs`:** the snippets in the config decision, including the conditional import and the comment on the map.
 - **`tcp_listener.ex`:** normalize and overlay as specified. A short comment at the overlay says a direct `{module, opts}` supplies `offer:` and `notify:` for a module already resolved from `protocol_handlers:` and must not be appended. Leave `validate_owners/1` and the `Line`/`Line` error path in place.
 - **`release_smoke_test.exs`:** assert `result.plugins == [:alchemy_telnet]`. Rename the test and the file comment so they no longer say the plugin list is empty. Leave the rest of the inspect map and the connect/close alone.
-- **`README.md`:** edit only line 8 and `### Baseline Telnet options` through the paragraph that currently forbids combining the key and the direct handler (today lines 155–202). Keep the QMethod sibling paragraph and every later section. The baseline section must:
+- **`README.md`, `apps/alchemy_calendar/README.md`, and `apps/alchemy_mssp/README.md`:** follow "Decision: sibling plugin examples keep the default telnet plugin". In the root README, also update line 8 and `### Baseline Telnet options` through the paragraph that currently forbids combining the key and the direct handler (today lines 155–202). Keep the QMethod sibling paragraph. The baseline section must:
   - say the plugin is enabled by default in the `alchemy` release;
   - show the `config.exs` plugin list, `protocol_handlers: [:telnet_baseline]`, and the map with `offer: [{:will, 3}, {:will, 0}]`;
   - say those two `WILL`s are the first bytes a client receives, and that a matching `DO` settles without a second `WILL`;
