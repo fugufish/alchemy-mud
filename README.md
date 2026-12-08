@@ -298,6 +298,127 @@ For direct handler configuration, `notify: pid` sends
 negotiation event. The plugin uses `AlchemyTelnet.QMethod` for negotiation and
 does not change core Telnet parsing.
 
+### GMCP
+
+`apps/alchemy_gmcp` provides the `:gmcp` plugin and `:gmcp` protocol handler
+registration for Telnet option 201. It is off by default. Enable it with:
+
+```elixir
+config :alchemy_runtime, :plugins, [:alchemy_gmcp]
+
+config :alchemy_core, AlchemyCore.TcpListener,
+  connection: [protocol_handlers: [:gmcp]]
+```
+
+The handler uses `AlchemyTelnet.QMethod` for negotiation; `:alchemy_telnet`
+does not need to be listed in `:plugins`. The server offers `IAC WILL 201`,
+accepts the client's `IAC DO 201`, and refuses `IAC WILL 201` with
+`IAC DONT 201`. It claims every `IAC SB 201` subnegotiation, but delivers no
+session frame until the local side of option 201 is enabled (`:yes`). Invalid
+GMCP bodies are also claimed without producing a frame.
+
+A delivered message reaches `Alchemy.Session.handle_frame/2` as
+`{:gmcp, %{message: message, data: data, supports: supports, supported: supported, core: core}}`.
+`message` preserves the received name. `data` is `:absent` when no JSON text
+follows the name, or `{:json, value}` for decoded JSON; `{:json, nil}` means
+JSON `null`. `supports` is the updated map of lowercase package names to
+versions (`"Char 1"` becomes `%{"char" => 1}`; an omitted version is `nil`).
+`Core.Supports.Set` replaces the map, `.Add` merges entries, and `.Remove`
+deletes by package. Package and Core names are compared case-insensitively.
+At most 256 packages are stored; a Set or Add that exceeds the cap leaves the
+map unchanged. `supported` reports whether a package prefix of the message
+appears in that map, and `core` is `:hello`, `:set`, `:add`, `:remove`, or `nil`.
+
+Call `AlchemyGmcp.send(conn, message, data \\ :absent)` from outside the
+connection process to queue outbound GMCP. The matching builder is
+`AlchemyGmcp.outbound(message, data \\ :absent)`. In a session's
+`handle_frame/2`, get `{:ok, term} = AlchemyGmcp.outbound(message)` and return
+`term` in the callback's output list; calling `send/3` there would call back
+into the same connection process. Omit `data` for no JSON; pass `nil` for JSON
+`null`. Outbound names must be dotted ASCII names, and JSON data must be
+encodable by Elixir's `JSON.encode!/1` as valid UTF-8. Invalid names or data
+return `{:error, :invalid}`. While option 201 is disabled, `send/3` returns
+`:ok` but queues no subnegotiation bytes.
+
+The live listener test reads its assigned `MUD_PORT` from the environment.
+The plugin assigns no default port.
+
+### MTTS
+
+The `apps/alchemy_mtts` app provides the `:mtts` plugin and protocol-handler
+key. It uses `AlchemyTelnet.QMethod` as a library; `:alchemy_telnet` does not
+need to be enabled as a plugin. MTTS is off by default. Enable the app and its
+handler key in the runtime and listener configuration:
+
+```elixir
+config :alchemy_runtime, :plugins, [:alchemy_mtts]
+
+config :alchemy_core, AlchemyCore.TcpListener,
+  connection: [protocol_handlers: [:mtts]]
+```
+
+The handler owns Telnet option 24 (TTYPE). It offers `DO 24`; after the peer
+answers `WILL 24`, the server sends `SEND` and collects `IS` values. The cycle
+ends when an `IS` repeats the last value. Four `SEND`s are allowed: a client
+can report its name, terminal type and `MTTS <bitvector>`, then repeat the
+last value to end the cycle. A client that does not repeat is stopped at the
+fourth answer.
+
+The completed cycle delivers one
+`{:mtts, %{client_name, terminal_type, flags, bitvector, raw}}` frame. The
+first two distinct `IS` values become `client_name` and `terminal_type`; the
+third is parsed for the MTTS bitvector. `raw` contains each payload that did
+not repeat the one before it, in order. Missing values are `nil`; if the third
+value is missing or invalid, `flags` is `%{}` and `bitvector` is `nil`. The
+twelve recognized flag bits are:
+
+| Bit | Flag |
+|----:|:-----|
+| 1 | `:ansi` |
+| 2 | `:vt100` |
+| 4 | `:utf8` |
+| 8 | `:colors_256` |
+| 16 | `:mouse_tracking` |
+| 32 | `:osc_color_palette` |
+| 64 | `:screen_reader` |
+| 128 | `:proxy` |
+| 256 | `:truecolor` |
+| 512 | `:mnes` |
+| 1024 | `:mslp` |
+| 2048 | `:ssl` |
+
+Registering by key passes the registration's empty metadata, so the handler
+uses its defaults. To set handler options, list `AlchemyMtts.Handler` directly
+instead of using `:mtts`:
+
+```elixir
+config :alchemy_core, AlchemyCore.TcpListener,
+  connection: [handlers: [{AlchemyMtts.Handler, quiet_ms: 3_000}]]
+```
+
+The handler accepts `quiet_ms` (positive milliseconds, default `5_000`) and
+`notify` (a pid, default `nil`). `notify` only applies when handler specs are
+built at runtime, such as in tests. Do not configure the `:mtts` key and the
+direct handler together: both own option 24, so listener validation rejects
+the duplicate owner.
+
+With `notify` set, it sends `{:alchemy_mtts, :negotiated, event, q_state}`
+after negotiation, `{:alchemy_mtts, :captured, raw}` after each distinct
+value, and `{:alchemy_mtts, :closed, reason, result}` when the cycle closes.
+The core handler hooks let MTTS emit a frame without claiming an event via
+`decode/2` (`{:pass, frames, outs, state}`), return frames with negotiation
+output via `negotiate/2` (`{:ok, state, outs, frames}`), and report an
+unfinished cycle from optional `flush/1` on idle timeout. The shared callback
+contract is documented in `Alchemy.Protocol.Handler`.
+
+The frame arrives on a repeat or the fourth answer, immediately when the
+peer refuses with `WONT 24` or does not answer the offer before its
+negotiation timeout, or on the next line, subnegotiation or command the handler
+sees after `quiet_ms` expires. Negotiation verbs do not close the quiet window,
+and an event claimed by an earlier handler does not reach MTTS. An idle timeout
+reports the frame through `flush/1`; a client disconnect before then does not
+report it.
+
 ## Plugins
 
 Configure plugins as an explicit list of OTP application atoms. Each
