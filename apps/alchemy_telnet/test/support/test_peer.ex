@@ -16,6 +16,32 @@ defmodule AlchemyTelnet.TestPeer do
     boot(overrides, &install_collector/1, callback)
   end
 
+  # Binds and closes `port` as a free-port precheck. A previous peer's
+  # listener can take a moment to release the port after :peer.stop/1, so
+  # retry until `timeout_ms` before returning the last bind result.
+  def await_port_free(port, timeout_ms \\ 5_000) do
+    deadline = System.monotonic_time(:millisecond) + timeout_ms
+    try_bind(port, deadline)
+  end
+
+  defp try_bind(port, deadline) do
+    case :gen_tcp.listen(port, [:binary, active: false, reuseaddr: true]) do
+      {:ok, socket} ->
+        :gen_tcp.close(socket)
+
+      {:error, :eaddrinuse} = error ->
+        if System.monotonic_time(:millisecond) < deadline do
+          Process.sleep(50)
+          try_bind(port, deadline)
+        else
+          error
+        end
+
+      error ->
+        error
+    end
+  end
+
   defp boot(overrides, before_start, callback) do
     paths = :code.get_path()
     {:ok, peer, _node} = :peer.start_link(%{connection: :standard_io, args: [~c"-pa" | paths]})

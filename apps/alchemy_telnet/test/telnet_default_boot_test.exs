@@ -15,8 +15,7 @@ defmodule AlchemyTelnet.DefaultBootTest do
 
     mud_port = Application.fetch_env!(:alchemy_core, :mud_port)
     assert mud_port == String.to_integer(System.fetch_env!("MUD_PORT"))
-    assert {:ok, precheck} = :gen_tcp.listen(mud_port, [:binary, active: false, reuseaddr: true])
-    :ok = :gen_tcp.close(precheck)
+    assert :ok = AlchemyTelnet.TestPeer.await_port_free(mud_port)
 
     wire =
       TestPipeline.open(:test_transport,
@@ -24,7 +23,7 @@ defmodule AlchemyTelnet.DefaultBootTest do
         session: {AlchemyCore.TestSession, notify: self()}
       )
 
-    assert {:ok, @offer_bytes} = TestPipeline.recv(wire)
+    assert recv_exactly(wire, byte_size(@offer_bytes)) == @offer_bytes
     assert :ok = TestPipeline.send_bytes(wire, <<255, 253, 3>>)
     assert :ok = TestPipeline.send_bytes(wire, <<255, 253, 0>>)
     assert_receive {:alchemy_telnet, :negotiated, {:do, 3}, {:yes, :empty}}
@@ -65,5 +64,19 @@ defmodule AlchemyTelnet.DefaultBootTest do
         end
       end
     )
+  end
+
+  # Each offer is its own write, so read until `size` bytes or the deadline.
+  defp recv_exactly(wire, size, timeout_ms \\ 2_000) do
+    deadline = System.monotonic_time(:millisecond) + timeout_ms
+    recv_until(wire, size, deadline, <<>>)
+  end
+
+  defp recv_until(_wire, size, _deadline, acc) when byte_size(acc) >= size, do: acc
+
+  defp recv_until(wire, size, deadline, acc) do
+    remaining = max(deadline - System.monotonic_time(:millisecond), 0)
+    {:ok, bytes} = TestPipeline.recv(wire, remaining)
+    recv_until(wire, size, deadline, acc <> bytes)
   end
 end
