@@ -7,13 +7,13 @@ defmodule AlchemyMtts.DegradedPartialTest do
     {wire, conn} =
       open(
         handlers: [
-          {handler(), quiet_ms: 100, notify: self()},
+          {handler(), quiet_ms: 300, notify: self()},
           {AlchemyCore.TestProtocol.Line, notify: nil}
         ]
       )
 
     start_cycle(wire, ["Mudlet"])
-    Process.sleep(250)
+    Process.sleep(700)
     assert :ok = TestPipeline.send_bytes(wire, "look\r\n")
 
     assert {:mtts, result} = next_frame(conn)

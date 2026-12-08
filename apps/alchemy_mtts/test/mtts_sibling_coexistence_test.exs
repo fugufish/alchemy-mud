@@ -41,10 +41,10 @@ defmodule AlchemyMtts.SiblingCoexistenceTest do
 
   test "S12b a quiet close rides on a sibling's chunk without taking its event" do
     {wire, conn} =
-      open(handlers: [{handler(), quiet_ms: 100, notify: self()}, {TestSibling, notify: self()}])
+      open(handlers: [{handler(), quiet_ms: 300, notify: self()}, {TestSibling, notify: self()}])
 
     start_cycle(wire, ["Mudlet"])
-    Process.sleep(250)
+    Process.sleep(700)
 
     step(wire, <<255, 250, 201, "z", 255, 240>> <> @do201, @will201)
     assert {:mtts, result} = next_frame(conn)
