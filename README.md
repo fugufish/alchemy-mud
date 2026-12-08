@@ -83,6 +83,11 @@ runtime still requires `MUD_PORT`, but binds its application listener to port
 `0` so the operating system chooses an available port. Tests can read the
 actual port with `AlchemyCore.TcpListener.port/0`.
 
+`WEB_PORT` follows the same rules for the web plugin's HTTP listener: it is
+required, has no default, and must be an integer from 1 through 65535. The test
+runtime still requires a valid `WEB_PORT`, even though its HTTP listener binds
+to port `0`. `WEB_BIND` sets the listener address and defaults to `127.0.0.1`.
+
 The listener configuration in `config/config.exs` sets the transport and
 connection defaults. Register protocol handlers in a plugin manifest using
 `:protocol_handlers`, then enable their registration keys in
@@ -490,6 +495,27 @@ contracts before the listener stage. Missing dependencies, dependency cycles,
 duplicate plugin IDs or `{type, key}` entries, and contract mismatches stop
 startup. Plugin child workers run under a per-plugin supervisor; exhausting
 that supervisor's restart limit stops the plugin subtree without stopping core.
+
+### Web health endpoint
+
+The `:alchemy_web` plugin serves an unauthenticated `GET /health` endpoint.
+Enable it by adding the app to the runtime plugin list in
+`config/config.exs` (then rebuild the release if using one):
+
+```elixir
+config :alchemy_runtime, :plugins, [:alchemy_web]
+```
+
+With `WEB_PORT` set to a valid port, start the application and probe it with:
+
+```sh
+curl -i "http://${WEB_BIND:-127.0.0.1}:$WEB_PORT/health"
+```
+
+The response is `200 OK`, has an `application/json` content type, and contains
+`{"status":"ok"}`. `WEB_PORT` is required even in the test environment, where
+the listener binds to an OS-assigned port instead. `WEB_BIND` defaults to
+`127.0.0.1`.
 
 ## Event bus
 
@@ -984,9 +1010,10 @@ mix deps.get && mix test
 ```
 
 `bin/setup` starts a local Postgres on `127.0.0.1:$DB_PORT` and creates
-`alchemy_dev` and `alchemy_test`. It is safe to run again. Export both `DB_PORT`
-and `MUD_PORT` before `mix test`; the test listener binds to port `0`, but the
-configuration still requires `MUD_PORT`.
+`alchemy_dev` and `alchemy_test`. It is safe to run again. Export `DB_PORT`,
+`MUD_PORT`, and `WEB_PORT` before `mix test`; the test TCP and HTTP listeners
+bind to port `0`, but the configuration still requires `MUD_PORT` and
+`WEB_PORT`.
 
 ### `DB_PORT`
 
@@ -1012,8 +1039,9 @@ MIX_ENV=prod mix release
 _build/prod/rel/alchemy/bin/alchemy start
 ```
 
-The release needs `DB_PORT` in its environment and connects to `alchemy_dev`
-unless `POSTGRES_DB` is set. It also accepts `DB_HOST`, `POSTGRES_USER`, and
+The release needs `DB_PORT`, `MUD_PORT`, and `WEB_PORT` in its environment;
+`WEB_BIND` is optional and defaults to `127.0.0.1`. It connects to `alchemy_dev`
+unless `POSTGRES_DB` is set, and also accepts `DB_HOST`, `POSTGRES_USER`, and
 `POSTGRES_PASSWORD` as described above.
 
 ## Notifier queue

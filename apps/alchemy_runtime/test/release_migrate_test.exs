@@ -33,6 +33,9 @@ defmodule AlchemyRuntime.ReleaseMigrateTest do
     db_port = System.get_env("DB_PORT")
     assert db_port not in [nil, ""], "export DB_PORT before mix test"
 
+    web_port = System.get_env("WEB_PORT")
+    assert web_port not in [nil, ""], "export WEB_PORT before mix test"
+
     repo_config = Application.fetch_env!(:alchemy_core, Alchemy.Repo)
     refuse_remote!(repo_config)
     recreate_database!(repo_config, @database)
@@ -40,6 +43,7 @@ defmodule AlchemyRuntime.ReleaseMigrateTest do
     env = [
       {"MIX_ENV", "prod"},
       {"DB_PORT", db_port},
+      {"WEB_PORT", web_port},
       {"POSTGRES_USER", System.get_env("POSTGRES_USER", "postgres")},
       {"POSTGRES_PASSWORD", System.get_env("POSTGRES_PASSWORD", "postgres")},
       {"POSTGRES_DB", @database},
