@@ -42,10 +42,12 @@ def handle_frame({:line, _secret}, :awaiting_password),
 
 ## Return values and negotiation
 
-`suppress/0,1` sends `IAC WILL ECHO` (`{:request_option, :will, 1}`) and
-`restore/0,1` sends `IAC WONT ECHO` (`{:request_option, :wont, 1}`). The
-message forms are queued in order with the session's other messages, so
-`IAC WILL ECHO` reaches the client before the prompt.
+`suppress/0` and `restore/0` only build the message tuples
+`{:request_option, :will, 1}` and `{:request_option, :wont, 1}`. The
+connection sends `IAC WILL ECHO` or `IAC WONT ECHO` when it processes them,
+in order with the session's other messages, so `IAC WILL ECHO` reaches the
+client before the prompt. `suppress/1` and `restore/1` ask the connection
+directly from another process.
 
 `suppress/1` and `restore/1` return the
 `AlchemyCore.Connection.request_option/3` result unchanged:
