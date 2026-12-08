@@ -14,9 +14,10 @@ defmodule AlchemyMlsp.CoexistenceTest do
     assert {:ok, snapshot} =
              AlchemyCore.PluginLoader.load([:alchemy_telnet, :alchemy_mtts, :alchemy_mlsp])
 
-    assert snapshot.ids == [:telnet_baseline, :mtts, :mlsp]
+    assert snapshot.ids == [:telnet, :mtts, :mlsp]
     registrations = Enum.filter(snapshot.registrations, &(&1.type == :protocol_handlers))
-    assert Enum.map(registrations, & &1.owner) == [:telnet_baseline, :mtts]
+    assert Enum.map(registrations, & &1.owner) == [:telnet, :mtts]
+    assert Enum.map(registrations, & &1.key) == [:telnet_baseline, :mtts]
     refute Enum.any?(snapshot.registrations, &(&1.owner == :mlsp))
     handlers = Enum.map(registrations, & &1.module)
     assert handlers == [AlchemyTelnet.Handler, AlchemyMtts.Handler]
