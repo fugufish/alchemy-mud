@@ -12,9 +12,9 @@ defmodule AlchemyCharset.Handler do
   `{:charset, %{status: :rejected, name: nil}}`. No frame means the charset
   is still unknown.
 
-  `decode/2` cannot return wire output, so replies to peer subnegotiations
-  go through one replier process per connection, which pushes
-  `{:charset_reply, payload}` back to the connection in order.
+  `decode/2` returns replies to peer subnegotiations as negotiation output,
+  so each reply is written before session frames and later parser events.
+  All option-42 subnegotiations are claimed, including those with replies.
 
   Options: `notify: pid` receives
   `{:alchemy_charset, :negotiated, event, %{us: state, him: state}}`.
@@ -22,7 +22,6 @@ defmodule AlchemyCharset.Handler do
 
   @behaviour Alchemy.Protocol.Handler
 
-  alias AlchemyCore.Telnet.Encoder
   alias AlchemyTelnet.QMethod
 
   @charset 42
@@ -48,7 +47,6 @@ defmodule AlchemyCharset.Handler do
     state = %{
       q: q,
       notify: Keyword.get(opts, :notify),
-      replier: start_replier(self()),
       request: :none,
       agreed: nil
     }
@@ -93,17 +91,16 @@ defmodule AlchemyCharset.Handler do
 
   @impl true
   def decode({:subnegotiation, @charset, payload}, state) do
-    {frames, state} = subnegotiation(payload, state)
-    {:frames, frames, state}
+    case subnegotiation(payload, state) do
+      # Both return shapes claim option 42, with or without a reply.
+      {frames, [], state} -> {:frames, frames, state}
+      {frames, outs, state} -> {:frames, frames, outs, state}
+    end
   end
 
   def decode(_event, state), do: {:pass, state}
 
   @impl true
-  def encode({:charset_reply, payload}, state) do
-    {:ok, Encoder.command(:subnegotiation, {@charset, payload}), state}
-  end
-
   def encode(_message, _state), do: :pass
 
   defp subnegotiation(<<@request, rest::binary>>, state) do
@@ -120,40 +117,36 @@ defmodule AlchemyCharset.Handler do
   end
 
   defp subnegotiation(<<@ttable_is, _table::binary>>, state) do
-    reply(state, <<@ttable_rejected>>)
-
     case state.request do
       :outstanding -> rejected(%{state | request: :settled})
-      _other -> {[], state}
+      _other -> {[], [], state}
     end
+    |> reply(<<@ttable_rejected>>)
   end
 
-  defp subnegotiation(_payload, state), do: {[], state}
+  defp subnegotiation(_payload, state), do: {[], [], state}
 
   defp peer_request(body, state) do
     with {:yes, _queue} <- QMethod.state(state.q, :him, @charset),
          {:ok, tokens} <- parse_list(body) do
       answer_peer(tokens, state)
     else
-      _ -> {[], state}
+      _ -> {[], [], state}
     end
   end
 
   # While our own REQUEST is open, RFC 2066 has the server reject the peer's.
   defp answer_peer(_tokens, %{request: :outstanding} = state) do
-    reply(state, <<@rejected>>)
-    {[], state}
+    reply({[], [], state}, <<@rejected>>)
   end
 
   defp answer_peer(tokens, state) do
     case Enum.find_value(tokens, &match_preferred/1) do
       {token, name} ->
-        reply(state, <<@accepted, token::binary>>)
-        agreed(name, state)
+        agreed(name, state) |> reply(<<@accepted, token::binary>>)
 
       nil ->
-        reply(state, <<@rejected>>)
-        rejected(state)
+        rejected(state) |> reply(<<@rejected>>)
     end
   end
 
@@ -195,12 +188,13 @@ defmodule AlchemyCharset.Handler do
     do: for(<<byte <- token>>, reduce: true, do: (acc -> acc and byte in 0x21..0x7E))
 
   defp agreed(name, state) do
-    {[{:charset, %{status: :agreed, name: name}}], %{state | agreed: name}}
+    {[{:charset, %{status: :agreed, name: name}}], [], %{state | agreed: name}}
   end
 
-  defp rejected(state), do: {[{:charset, %{status: :rejected, name: nil}}], state}
+  defp rejected(state), do: {[{:charset, %{status: :rejected, name: nil}}], [], state}
 
-  defp reply(state, payload), do: send(state.replier, {:reply, payload})
+  defp reply({frames, outs, state}, payload),
+    do: {frames, outs ++ [{:subnegotiation, @charset, payload}], state}
 
   defp notify(%{notify: nil}, _event), do: :ok
 
@@ -210,22 +204,5 @@ defmodule AlchemyCharset.Handler do
       {:alchemy_charset, :negotiated, event,
        %{us: QMethod.state(state.q, :us, @charset), him: QMethod.state(state.q, :him, @charset)}}
     )
-  end
-
-  # The replier is not linked: it watches the connection and exits with it,
-  # and its own crash cannot take the socket down.
-  defp start_replier(conn) do
-    spawn(fn -> replier_loop(conn, Process.monitor(conn)) end)
-  end
-
-  defp replier_loop(conn, ref) do
-    receive do
-      {:reply, payload} ->
-        _ = AlchemyCore.Connection.push(conn, {:charset_reply, payload})
-        replier_loop(conn, ref)
-
-      {:DOWN, ^ref, :process, _pid, _reason} ->
-        :ok
-    end
   end
 end

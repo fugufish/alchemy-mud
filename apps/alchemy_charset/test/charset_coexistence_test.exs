@@ -68,6 +68,15 @@ defmodule AlchemyCharset.CoexistenceTest do
     assert :ok = TestPipeline.send_bytes(wire, Wire.sb(<<2, "UTF-8">>))
     assert_receive {:session_frame, ^conn, {:charset, %{status: :agreed, name: "UTF-8"}}}
     refute_received {:sibling, :saw, {:subnegotiation, 42, _}}
+
+    assert :ok = TestPipeline.send_bytes(wire, Wire.sb(<<1, 32, "UTF-8">>))
+    Wire.assert_recv(wire, Wire.accepted("UTF-8"))
+    assert_receive {:session_frame, ^conn, {:charset, %{status: :agreed, name: "UTF-8"}}}
+    refute_received {:sibling, :saw, {:subnegotiation, 42, _}}
+
+    assert :ok = TestPipeline.send_bytes(wire, Wire.sb(<<4, 1>>))
+    Wire.assert_recv(wire, Wire.ttable_rejected())
+    refute_received {:sibling, :saw, {:subnegotiation, 42, _}}
   end
 
   defp assert_negotiated(event, us, him) do

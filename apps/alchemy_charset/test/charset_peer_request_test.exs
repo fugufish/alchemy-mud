@@ -6,6 +6,22 @@ defmodule AlchemyCharset.PeerRequestTest do
 
   @handler Module.concat([AlchemyCharset, Handler])
 
+  test "peer subnegotiation replies are returned as decode outputs" do
+    assert {:ok, state, _offer} = apply(@handler, :init, [[]])
+    assert {:ok, state, []} = apply(@handler, :negotiate, [{:will, 42}, state])
+
+    assert {:frames, [{:charset, %{status: :agreed, name: "UTF-8"}}],
+            [{:subnegotiation, 42, <<2, "utf-8">>}], state} =
+             apply(@handler, :decode, [{:subnegotiation, 42, <<1, 32, "utf-8">>}, state])
+
+    assert {:frames, [{:charset, %{status: :rejected, name: nil}}],
+            [{:subnegotiation, 42, <<3>>}], state} =
+             apply(@handler, :decode, [{:subnegotiation, 42, <<1, 32, "KOI8-R">>}, state])
+
+    assert {:frames, [], [{:subnegotiation, 42, <<5>>}], _state} =
+             apply(@handler, :decode, [{:subnegotiation, 42, <<4, 1>>}, state])
+  end
+
   test "S7 a peer REQUEST is accepted while only the peer side is yes" do
     wire = him_only()
     conn = TestPipeline.conn_pid(wire)
@@ -69,8 +85,21 @@ defmodule AlchemyCharset.PeerRequestTest do
 
     assert_receive {:session_frame, ^conn, {:charset, %{status: :agreed, name: "UTF-8"}}}
     buffer = recv_until(wire, [Wire.dont42(), Wire.accepted("utf-8")], 2_000)
-    assert String.contains?(buffer, Wire.dont42())
-    assert String.contains?(buffer, Wire.accepted("utf-8"))
+    assert buffer == Wire.accepted("utf-8") <> Wire.dont42()
+  end
+
+  test "a peer REQUEST reply precedes a later unowned option refusal in the same chunk" do
+    wire = him_only()
+    conn = TestPipeline.conn_pid(wire)
+    wont99 = <<255, 252, 99>>
+
+    assert :ok =
+             TestPipeline.send_bytes(wire, [Wire.sb(<<1, 32, "utf-8">>), <<255, 253, 99>>])
+
+    assert_receive {:session_frame, ^conn, {:charset, %{status: :agreed, name: "UTF-8"}}}
+
+    assert recv_until(wire, [Wire.accepted("utf-8"), wont99], 2_000) ==
+             Wire.accepted("utf-8") <> wont99
   end
 
   defp him_only do
