@@ -50,11 +50,13 @@ defmodule AlchemyRuntime.ReleaseSmokeTest do
   setup_all do
     db_port = System.get_env("DB_PORT")
     mud_port = System.get_env("MUD_PORT")
+    web_port = System.get_env("WEB_PORT")
 
     env = [
       {"MIX_ENV", "prod"},
       {"DB_PORT", db_port},
       {"MUD_PORT", mud_port},
+      {"WEB_PORT", web_port},
       {"POSTGRES_USER", System.get_env("POSTGRES_USER", "postgres")},
       {"POSTGRES_PASSWORD", System.get_env("POSTGRES_PASSWORD", "postgres")},
       # Unset an inherited POSTGRES_DB so the release uses the default
@@ -71,7 +73,7 @@ defmodule AlchemyRuntime.ReleaseSmokeTest do
         stderr_to_stdout: true
       )
 
-    %{env: env, db_port: db_port, mud_port: mud_port, build: build}
+    %{env: env, db_port: db_port, mud_port: mud_port, web_port: web_port, build: build}
   end
 
   defp release(args, env) do
@@ -100,10 +102,12 @@ defmodule AlchemyRuntime.ReleaseSmokeTest do
     env: env,
     db_port: db_port,
     mud_port: mud_port,
+    web_port: web_port,
     build: {build_output, build_status}
   } do
     assert db_port not in [nil, ""], "export DB_PORT before mix test"
     assert mud_port not in [nil, ""], "export MUD_PORT before mix test"
+    assert web_port not in [nil, ""], "export WEB_PORT before mix test"
     assert build_status == 0, "mix release failed:\n#{build_output}"
     assert File.exists?(@bin)
 
