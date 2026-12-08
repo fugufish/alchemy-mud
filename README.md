@@ -1390,14 +1390,16 @@ of acknowledged rows is outside this queue's current scope.
 ### CHARSET (option 42)
 
 `apps/alchemy_charset` provides Telnet CHARSET (RFC 2066), option 42 only. Its
-plugin id and protocol-handler registration key are both `:charset`. It is off
-by default. Enable the app and registration explicitly:
+plugin id and protocol-handler registration key are both `:charset`. It uses
+`AlchemyTelnet.QMethod` as a library; keep `:alchemy_telnet` in `:plugins` so
+`:telnet_baseline` stays registered. CHARSET is off by default. Enable the app
+and its handler key in the runtime and listener configuration:
 
 ```elixir
-config :alchemy_runtime, :plugins, [:alchemy_charset]
+config :alchemy_runtime, :plugins, [:alchemy_charset, :alchemy_telnet]
 
 config :alchemy_core, AlchemyCore.TcpListener,
-  connection: [protocol_handlers: [:charset]]
+  connection: [protocol_handlers: [:charset, :telnet_baseline]]
 ```
 
 On connection, the handler offers `WILL 42` and then `DO 42`. When the peer
@@ -1438,15 +1440,27 @@ Core's Telnet parser has already unescaped `IAC IAC` in a subnegotiation
 before the plugin receives it.
 
 Registering by key passes the registration's empty metadata, so the handler
-sends no notifications. For negotiation notifications, list the handler
-directly with `notify: pid` instead of using `:charset`:
+sends no notifications. To set handler options, keep the `:charset` key and add
+a direct map entry that overlays it:
 
 ```elixir
 config :alchemy_core, AlchemyCore.TcpListener,
-  connection: [handlers: [{AlchemyCharset.Handler, notify: pid}]]
+  connection: [
+    protocol_handlers: [:charset, :telnet_baseline],
+    handlers: [
+      %{module: AlchemyTelnet.Handler, offer: [{:will, 3}, {:will, 0}]},
+      %{module: AlchemyCharset.Handler, notify: pid}
+    ]
+  ]
 ```
 
-The process receives
-`{:alchemy_charset, :negotiated, event, %{us: state, him: state}}`. Do not
-configure the key and the direct handler together. The handler uses
-`AlchemyTelnet.QMethod` for option negotiation.
+The direct entry merges into the `:charset` registration. Setting `handlers:`
+replaces its default list, so repeat the Telnet handler map to keep its SGA and
+BINARY offers.
+
+The handler accepts `notify` (a pid, default `nil`). `notify` only applies when
+handler specs are built at runtime, such as in tests. With `notify` set, the
+process receives `{:alchemy_charset, :negotiated, event, %{us: state, him:
+state}}` after each option-42 negotiation verb that core forwards to the
+handler, and after a negotiation timeout. Core does not forward a repeated
+verb that would leave that side's state unchanged.

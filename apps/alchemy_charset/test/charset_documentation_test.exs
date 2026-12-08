@@ -9,7 +9,9 @@ defmodule AlchemyCharset.DocumentationTest do
     runtime = File.read!(Path.join(root, "config/runtime.exs"))
     refute config =~ "alchemy_charset"
     refute runtime =~ "alchemy_charset"
-    assert config =~ "protocol_handlers: []"
+    # The committed default listener keeps only the baseline Telnet handler.
+    assert config =~ "protocol_handlers: [:telnet_baseline]"
+    refute config =~ ":charset"
     assert Application.fetch_env(:alchemy_runtime, :plugins) == {:ok, []}
 
     readme = File.read!(Path.join(root, "README.md"))
@@ -19,5 +21,7 @@ defmodule AlchemyCharset.DocumentationTest do
     assert section =~ ":alchemy_charset"
     assert section =~ ":charset"
     assert section =~ "protocol_handlers"
+    assert section =~ ":telnet_baseline"
+    assert section =~ ":alchemy_telnet"
   end
 end
