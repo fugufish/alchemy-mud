@@ -3,6 +3,12 @@ defmodule AlchemyCore.ProtocolPipelineTest do
   alias AlchemyCore.TestPipeline, as: Pipeline
   alias AlchemyCore.TestPluginStartup
 
+  test "S4 unclaimed prompt is NVT encoded by the default pipeline" do
+    wire = Pipeline.open(:test_transport, session: {AlchemyCore.TestSession, notify: self()})
+    assert :ok = AlchemyCore.Connection.push(Pipeline.conn_pid(wire), {:prompt, "a\nb"})
+    assert {:ok, "a\r\nb"} = Pipeline.recv(wire)
+  end
+
   test "S3 registered handler decodes and encodes on a TCP connection" do
     Pipeline.s3(:tcp)
   end
