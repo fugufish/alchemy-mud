@@ -65,6 +65,36 @@ defmodule AlchemyCore.Connection do
     :exit, _ -> {:error, :closed}
   end
 
+  @doc """
+  Asks the first handler that owns `option` to negotiate `verb`.
+
+  `verb` is `:will`, `:wont`, `:do`, or `:dont`. `option` is an integer from
+  0 to 255. The handler receives `{:request, verb, option}` and its returned
+  negotiation output is applied in order.
+
+  `:ok` means that handler was called and its output applied. It does not
+  mean the peer agreed. `{:error, :invalid_request}` is a bad verb or option,
+  and no handler is called. `{:error, :unowned_option}` means no handler
+  lists the option. `{:error, :slow_client}` means the output queue
+  overflowed and the connection stops. `{:error, :closed}` means the
+  connection is gone or already closing, or the handler's frames made the
+  session stop it.
+
+  A handler with no `negotiate/2` clause for the request crashes only this
+  connection.
+  """
+  @spec request_option(GenServer.server(), atom(), integer()) ::
+          :ok | {:error, :invalid_request | :unowned_option | :slow_client | :closed}
+  def request_option(conn, verb, option) do
+    if valid_request?(verb, option) do
+      GenServer.call(conn, {:request_option, verb, option})
+    else
+      {:error, :invalid_request}
+    end
+  catch
+    :exit, _ -> {:error, :closed}
+  end
+
   @doc "Diagnostic snapshot of the connection."
   @spec info(GenServer.server()) :: %{
           queued_bytes: non_neg_integer(),
@@ -101,6 +131,12 @@ defmodule AlchemyCore.Connection do
   defp valid?(:session, session), do: module_spec?(session)
   defp valid?(:oversize_policy, policy), do: policy in [:truncate, :disconnect]
   defp valid?(_key, value), do: is_integer(value) and value > 0
+
+  defp valid_request?(verb, option)
+       when verb in [:will, :wont, :do, :dont] and is_integer(option),
+       do: option in 0..255
+
+  defp valid_request?(_verb, _option), do: false
 
   defp module_spec?({module, _opts}), do: is_atom(module) and not is_nil(module)
   defp module_spec?(module), do: is_atom(module) and not is_nil(module)
@@ -198,6 +234,29 @@ defmodule AlchemyCore.Connection do
     case enqueue_messages(state, [message]) do
       {:ok, state} -> {:reply, :ok, state}
       {:stop, reason, state} -> {:stop, reason, {:error, :slow_client}, state}
+    end
+  end
+
+  def handle_call({:request_option, _verb, _option}, _from, %{closing: reason} = state)
+      when reason != nil,
+      do: {:reply, {:error, :closed}, state}
+
+  def handle_call({:request_option, verb, option}, _from, state) do
+    case Negotiation.request(state.negotiation, state.handlers, verb, option) do
+      {:error, :unowned_option} ->
+        {:reply, {:error, :unowned_option}, state}
+
+      {:ok, negotiation, handlers, ops} ->
+        case apply_ops(%{state | negotiation: negotiation, handlers: handlers}, ops) do
+          {:ok, state} ->
+            {:reply, :ok, state}
+
+          {:stop, {:shutdown, :slow_client} = reason, state} ->
+            {:stop, reason, {:error, :slow_client}, state}
+
+          {:stop, reason, state} ->
+            {:stop, reason, {:error, :closed}, state}
+        end
     end
   end
 
