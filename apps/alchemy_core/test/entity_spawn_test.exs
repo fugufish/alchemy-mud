@@ -76,6 +76,16 @@ defmodule AlchemyCore.EntitySpawnTest do
     {entity_state, Components.state(entity_state.components)}
   end
 
+  test "S12 public spawn API uses the production registry" do
+    type_key = {:t44, :unregistered_public_spawn}
+
+    assert {:module, Alchemy.Entity} = Code.ensure_loaded(Alchemy.Entity)
+    assert function_exported?(Alchemy.Entity, :spawn, 3)
+
+    assert {:error, {:unknown_entity_type, ^type_key}} =
+             Alchemy.Entity.spawn(type_key, nil, %{})
+  end
+
   test "S12 a durable type spawns live, persisted, with its default components", %{opts: opts} do
     type_key = @valid.durable_key()
 

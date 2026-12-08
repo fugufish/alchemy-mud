@@ -116,4 +116,8 @@ defmodule Alchemy.Entity do
   @doc "The callbacks every entity module must export."
   @spec required_callbacks() :: [{atom(), arity()}]
   def required_callbacks, do: [init: 1, handle_event: 2, terminate: 2]
+
+  @doc "Spawns a registered entity under `parent` with the given components."
+  @spec spawn(term(), term() | nil, map()) :: {:ok, String.t()} | {:error, term()}
+  defdelegate spawn(type_key, parent, components), to: Alchemy.Entity.Spawn
 end
