@@ -298,6 +298,51 @@ For direct handler configuration, `notify: pid` sends
 negotiation event. The plugin uses `AlchemyTelnet.QMethod` for negotiation and
 does not change core Telnet parsing.
 
+### GMCP
+
+`apps/alchemy_gmcp` provides the `:gmcp` plugin and `:gmcp` protocol handler
+registration for Telnet option 201. It is off by default. Enable it with:
+
+```elixir
+config :alchemy_runtime, :plugins, [:alchemy_gmcp]
+
+config :alchemy_core, AlchemyCore.TcpListener,
+  connection: [protocol_handlers: [:gmcp]]
+```
+
+The handler uses `AlchemyTelnet.QMethod` for negotiation; `:alchemy_telnet`
+does not need to be listed in `:plugins`. The server offers `IAC WILL 201`,
+accepts the client's `IAC DO 201`, and refuses `IAC WILL 201` with
+`IAC DONT 201`. It claims every `IAC SB 201` subnegotiation, but delivers no
+session frame until the local side of option 201 is enabled (`:yes`). Invalid
+GMCP bodies are also claimed without producing a frame.
+
+A delivered message reaches `Alchemy.Session.handle_frame/2` as
+`{:gmcp, %{message: message, data: data, supports: supports, supported: supported, core: core}}`.
+`message` preserves the received name. `data` is `:absent` when no JSON text
+follows the name, or `{:json, value}` for decoded JSON; `{:json, nil}` means
+JSON `null`. `supports` is the updated map of lowercase package names to
+versions (`"Char 1"` becomes `%{"char" => 1}`; an omitted version is `nil`).
+`Core.Supports.Set` replaces the map, `.Add` merges entries, and `.Remove`
+deletes by package. Package and Core names are compared case-insensitively.
+At most 256 packages are stored; a Set or Add that exceeds the cap leaves the
+map unchanged. `supported` reports whether a package prefix of the message
+appears in that map, and `core` is `:hello`, `:set`, `:add`, `:remove`, or `nil`.
+
+Call `AlchemyGmcp.send(conn, message, data \\ :absent)` from outside the
+connection process to queue outbound GMCP. The matching builder is
+`AlchemyGmcp.outbound(message, data \\ :absent)`. In a session's
+`handle_frame/2`, get `{:ok, term} = AlchemyGmcp.outbound(message)` and return
+`term` in the callback's output list; calling `send/3` there would call back
+into the same connection process. Omit `data` for no JSON; pass `nil` for JSON
+`null`. Outbound names must be dotted ASCII names, and JSON data must be
+encodable by Elixir's `JSON.encode!/1` as valid UTF-8. Invalid names or data
+return `{:error, :invalid}`. While option 201 is disabled, `send/3` returns
+`:ok` but queues no subnegotiation bytes.
+
+The live listener test reads its assigned `MUD_PORT` from the environment.
+The plugin assigns no default port.
+
 ## Plugins
 
 Configure plugins as an explicit list of OTP application atoms. Each
