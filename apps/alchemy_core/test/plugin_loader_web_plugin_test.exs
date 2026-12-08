@@ -1,5 +1,8 @@
 defmodule AlchemyCore.PluginLoaderWebPluginTest do
-  # S4: the real :alchemy_web application loads with no supervised children.
+  # S9 (T54 contract): the real :alchemy_web application loads with exactly
+  # one normalized child spec, for AlchemyWeb.Supervisor. Supersedes T52's
+  # "starts no plugin child" contract; actual process boot is exercised by
+  # AlchemyCore.TestPluginStartup.with_web_peer/2, not here.
   use ExUnit.Case, async: false
 
   @root Path.expand("../../..", __DIR__)
@@ -41,44 +44,16 @@ defmodule AlchemyCore.PluginLoaderWebPluginTest do
     :ok
   end
 
-  test "loads alchemy_web and starts no plugin supervisor child" do
+  test "loads alchemy_web with one normalized child spec for AlchemyWeb.Supervisor" do
     assert {:ok, snapshot} = AlchemyCore.PluginLoader.load([:alchemy_web])
     assert snapshot.ids == [:alchemy_web]
     assert snapshot.registrations == []
-    assert snapshot.children == [%{id: :alchemy_web, specs: []}]
+    assert [%{id: :alchemy_web, specs: [spec]}] = snapshot.children
 
-    prove_supervisor_empty()
+    web_supervisor = Module.concat(["AlchemyWeb", "Supervisor"])
+    assert spec_module(spec) == web_supervisor
   end
 
-  defp prove_supervisor_empty do
-    paths = :code.get_path()
-    {:ok, peer, _node} = :peer.start_link(%{connection: :standard_io, args: [~c"-pa" | paths]})
-
-    try do
-      :ok = :peer.call(peer, Application, :load, [:alchemy_core])
-
-      env =
-        [:alchemy_core, :alchemy_runtime, :logger, :ecto, :ecto_sql, :postgrex, :db_connection]
-        |> Enum.map(fn app -> {app, Application.get_all_env(app)} end)
-
-      :ok = :peer.call(peer, Application, :put_all_env, [env])
-
-      :ok =
-        :peer.call(peer, Application, :put_env, [
-          :alchemy_runtime,
-          :plugins,
-          [:alchemy_web]
-        ])
-
-      :ok = :peer.call(peer, Logger, :configure, [[level: :warning]])
-
-      result = :peer.call(peer, Application, :ensure_all_started, [:alchemy_core], 30_000)
-      assert {:ok, _} = result
-
-      children = :peer.call(peer, Supervisor, :which_children, [AlchemyCore.PluginSupervisor])
-      assert children == []
-    after
-      :peer.stop(peer)
-    end
-  end
+  defp spec_module(%{start: {module, _fun, _args}}), do: module
+  defp spec_module(%{id: id}), do: id
 end
