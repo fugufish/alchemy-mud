@@ -46,6 +46,10 @@ defmodule Alchemy.Entity.Spawn do
   the commit fails after a successful attach, the branch is detached before
   the error is returned.
 
+  Do not call `spawn/4` for a durable type inside a caller's own
+  `repo.transaction/1`. The nested transaction does not commit, so if the
+  caller's transaction later rolls back, the branch stays live with no row.
+
   ## Attach data
 
   The entity module receives:
