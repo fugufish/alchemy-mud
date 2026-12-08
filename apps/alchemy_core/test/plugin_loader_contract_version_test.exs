@@ -26,4 +26,25 @@ defmodule AlchemyCore.PluginLoaderContractVersionTest do
       assert listener == nil
     end)
   end
+
+  # Version 1 is the contract published before :components registrations.
+  # Keep this a literal: it must not follow Alchemy.Plugin.contract_version/0.
+  @previous_contract_version 1
+
+  test "S11 a manifest declaring the previous contract version is rejected" do
+    TestFixtures.load([:old_version])
+    manifest = TestFixtures.module(:old_version).manifest()
+    assert manifest.contract_version == @previous_contract_version
+
+    assert {:error, error} =
+             apply(AlchemyCore.PluginLoader, :load, [[TestFixtures.app(:old_version)]])
+
+    assert error.__struct__ == AlchemyCore.PluginLoader.Error
+
+    assert {:contract_version, _plugin_version, @previous_contract_version, expected} =
+             error.reason
+
+    assert expected == apply(Alchemy.Plugin, :contract_version, [])
+    assert error.plugins == [:old_version]
+  end
 end
