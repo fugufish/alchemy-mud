@@ -869,7 +869,7 @@ by default. Enable the app and registration explicitly:
 config :alchemy_runtime, :plugins, [:alchemy_charset]
 
 config :alchemy_core, AlchemyCore.TcpListener,
-  connection: [protocol_handlers: [:telnet_baseline, :charset]]
+  connection: [protocol_handlers: [:charset]]
 ```
 
 On connection, the handler offers `WILL 42` and then `DO 42`. When the peer
@@ -897,7 +897,8 @@ choice in the peer's list wins, and `ACCEPTED` echoes that token's spelling.
 An inbound `ACCEPTED` for the server's request must match `"UTF-8"` or
 `"US-ASCII"` byte for byte.
 
-A leading `[TTABLE]` marker and its version in a peer `REQUEST` indicate
+A leading `[TTABLE ]` marker (with its trailing space, case-insensitive) and
+the version byte after it in a peer `REQUEST` indicate
 willingness to receive a translation table; the charset list after them is
 still processed normally. The handler answers `TTABLE-IS` with
 `TTABLE-REJECTED`; if its own request is outstanding, this ends that exchange
@@ -908,7 +909,16 @@ do not close the connection. The handler does not transcode session text.
 Core's Telnet parser has already unescaped `IAC IAC` in a subnegotiation
 before the plugin receives it.
 
-For negotiation notifications, pass `notify: pid` in the handler metadata;
-the process receives
-`{:alchemy_charset, :negotiated, event, %{us: state, him: state}}`. The
-handler uses `AlchemyTelnet.QMethod` for option negotiation.
+Registering by key passes the registration's empty metadata, so the handler
+sends no notifications. For negotiation notifications, list the handler
+directly with `notify: pid` instead of using `:charset`:
+
+```elixir
+config :alchemy_core, AlchemyCore.TcpListener,
+  connection: [handlers: [{AlchemyCharset.Handler, notify: pid}]]
+```
+
+The process receives
+`{:alchemy_charset, :negotiated, event, %{us: state, him: state}}`. Do not
+configure the key and the direct handler together. The handler uses
+`AlchemyTelnet.QMethod` for option negotiation.
