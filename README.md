@@ -83,6 +83,11 @@ runtime still requires `MUD_PORT`, but binds its application listener to port
 `0` so the operating system chooses an available port. Tests can read the
 actual port with `AlchemyCore.TcpListener.port/0`.
 
+`WEB_PORT` follows the same rules for the web plugin's HTTP listener: it is
+required, has no default, and must be an integer from 1 through 65535. The test
+runtime still requires a valid `WEB_PORT`, even though its HTTP listener binds
+to port `0`. `WEB_BIND` sets the listener address and defaults to `127.0.0.1`.
+
 The listener configuration in `config/config.exs` sets the transport and
 connection defaults. Register protocol handlers in a plugin manifest using
 `:protocol_handlers`, then enable their registration keys in
@@ -439,6 +444,81 @@ and an event claimed by an earlier handler does not reach MTTS. An idle timeout
 reports the frame through `flush/1`; a client disconnect before then does not
 report it.
 
+### MSLP
+
+The `apps/alchemy_mlsp` app provides plugin id `:mlsp`, implementing MSLP
+(Mud Server Link Protocol; the app name follows issue #15's spelling,
+"MLSP"). It registers nothing and owns no Telnet option. MSLP is off by
+default; enable it with:
+
+```elixir
+config :alchemy_runtime, :plugins, [:alchemy_mlsp]
+```
+
+It needs no `protocol_handlers` entry. `AlchemyMlsp.encode/1` accepts these
+link forms:
+
+| Link | Encoded bytes |
+| --- | --- |
+| `{:link, text}` | `ESC[4m` text `ESC[24m` |
+| `{:send, text, command}` | `ESC]68;1;SEND;` command `BEL ESC[4m` text `ESC[24m` |
+| `{:prompt, text, command}` | `ESC]68;1;PROMPT;` command `BEL ESC[4m` text `ESC[24m` |
+| `{:menu, text, [{name, command}, ...]}` | `ESC]68;1;MENU;{name}{command}...` `BEL ESC[4m` text `ESC[24m` |
+
+Here `ESC` is byte 27 and `BEL` is byte 7. Fields must be non-empty
+binaries without NUL, BEL, ESC, CR or LF. Menu names and commands also cannot
+contain `{` or `}`; menus need at least one pair. Invalid links return
+`{:error, :invalid}`.
+
+Use `AlchemyMlsp.outbound/1` in `handle_frame/2` and return its
+`{:text, bytes}` term in the callback's message list. Use
+`AlchemyMlsp.send/2` outside that callback to queue a link on a connection.
+`AlchemyMlsp.supported?/1` reads the boolean `flags.mslp` from a
+`{:mtts, result}` frame (or its result map); sending is not gated on this
+check.
+
+### MXP (option 91)
+
+The `apps/alchemy_mxp` app provides the `:mxp` plugin and protocol-handler key.
+MXP is off by default. Enable the app and its handler key in the runtime and
+listener configuration:
+
+```elixir
+config :alchemy_runtime, :plugins, [:alchemy_mxp]
+
+config :alchemy_core, AlchemyCore.TcpListener,
+  connection: [protocol_handlers: [:mxp]]
+```
+
+`:alchemy_mxp` depends on `:alchemy_telnet` for `AlchemyTelnet.QMethod`; the
+Telnet library does not need to be enabled as a plugin. The handler initially
+offers `WILL 91`. A client `DO 91` accepts MXP; the server then sends the MXP
+start subnegotiation `IAC SB 91 IAC SE` (`255, 250, 91, 255, 240`) and delivers
+`{:mxp, :active}` to the session. When MXP becomes inactive, the session gets
+`{:mxp, :inactive}`. These frames are returned through the four-tuple
+`negotiate/2` hook, after negotiation output is queued. After a disable, the
+client can send `DO 91` again on the same connection; the server replies
+`WILL 91`, sends the start subnegotiation, and delivers a new active frame.
+
+To send MXP output, return or push `{:mxp, mode, segments}` where `mode` is
+`:open`, `:secure`, `:locked`, or `:reset`, and `segments` is an ordered list of
+`{:markup, binary}` (trusted authored MXP) and `{:text, binary}` (literal text).
+For example, `{:mxp, :secure, [{:markup, "<B>"}, {:text, player_name},
+{:markup, "</B>"}]}`. Always put user-provided text in a `{:text, _}` segment:
+the formatter removes ESC and escapes `&`, `<`, `>`, `"`, and `'` in open,
+secure, and reset modes (`'` becomes `&apos;`).
+Do not send user text as `{:markup, _}`. Plain `{:text, text}` output bypasses
+this MXP escaping and can be interpreted by a client in open mode. When MXP is
+inactive, tagged output has no mode bytes: markup is stripped to plain text and
+text is passed through with ESC removed. Invalid MXP messages are not encoded.
+
+Active output begins with `ESC[0z` for open, `ESC[1z` for secure, `ESC[2z` for
+locked, or `ESC[3z` for reset. Modes 0, 1, and 2 last for the current line;
+newline returns to the default, which starts open. Locked output reapplies
+`ESC[2z` after each newline. `{:mxp, ...}` is its own output shape, not a
+`{:prompt, ...}`; it does not receive an EOR marker. The listener port is
+assigned through `MUD_PORT` as described above.
+
 ## Plugins
 
 Configure plugins as an explicit list of OTP application atoms. Each
@@ -483,13 +563,35 @@ config :alchemy_runtime, :plugins, [:my_plugin]
 ```
 
 `Alchemy.Plugin.Registration` supports `:protocol_handlers`, `:entity_types`,
-`:commands`, `:rulesets`, `:event_handlers`, and `:scheduled_systems`. Look up
+`:components`, `:commands`, `:rulesets`, `:event_handlers`, and
+`:scheduled_systems`. Look up
 an entry with `AlchemyCore.PluginRegistry.fetch(type, key)`; it returns
 `{:ok, registration}` or `:error`. Startup validates dependencies and
 contracts before the listener stage. Missing dependencies, dependency cycles,
 duplicate plugin IDs or `{type, key}` entries, and contract mismatches stop
 startup. Plugin child workers run under a per-plugin supervisor; exhausting
 that supervisor's restart limit stops the plugin subtree without stopping core.
+
+### Web health endpoint
+
+The `:alchemy_web` plugin serves an unauthenticated `GET /health` endpoint.
+Enable it by adding the app to the runtime plugin list in
+`config/config.exs` (then rebuild the release if using one):
+
+```elixir
+config :alchemy_runtime, :plugins, [:alchemy_web]
+```
+
+With `WEB_PORT` set to a valid port, start the application and probe it with:
+
+```sh
+curl -i "http://${WEB_BIND:-127.0.0.1}:$WEB_PORT/health"
+```
+
+The response is `200 OK`, has an `application/json` content type, and contains
+`{"status":"ok"}`. `WEB_PORT` is required even in the test environment, where
+the listener binds to an OS-assigned port instead. `WEB_BIND` defaults to
+`127.0.0.1`.
 
 ## Event bus
 
@@ -984,9 +1086,10 @@ mix deps.get && mix test
 ```
 
 `bin/setup` starts a local Postgres on `127.0.0.1:$DB_PORT` and creates
-`alchemy_dev` and `alchemy_test`. It is safe to run again. Export both `DB_PORT`
-and `MUD_PORT` before `mix test`; the test listener binds to port `0`, but the
-configuration still requires `MUD_PORT`.
+`alchemy_dev` and `alchemy_test`. It is safe to run again. Export `DB_PORT`,
+`MUD_PORT`, and `WEB_PORT` before `mix test`; the test TCP and HTTP listeners
+bind to port `0`, but the configuration still requires `MUD_PORT` and
+`WEB_PORT`.
 
 ### `DB_PORT`
 
@@ -1012,8 +1115,9 @@ MIX_ENV=prod mix release
 _build/prod/rel/alchemy/bin/alchemy start
 ```
 
-The release needs `DB_PORT` in its environment and connects to `alchemy_dev`
-unless `POSTGRES_DB` is set. It also accepts `DB_HOST`, `POSTGRES_USER`, and
+The release needs `DB_PORT`, `MUD_PORT`, and `WEB_PORT` in its environment;
+`WEB_BIND` is optional and defaults to `127.0.0.1`. It connects to `alchemy_dev`
+unless `POSTGRES_DB` is set, and also accepts `DB_HOST`, `POSTGRES_USER`, and
 `POSTGRES_PASSWORD` as described above.
 
 ## Notifier queue

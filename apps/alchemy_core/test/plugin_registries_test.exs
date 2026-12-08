@@ -5,7 +5,8 @@ defmodule AlchemyCore.PluginRegistriesTest do
 
   @keys [
     protocol_handlers: :protocol,
-    entity_types: :entity,
+    entity_types: {:all_types, :entity},
+    components: :all_types,
     commands: :command,
     rulesets: :ruleset,
     event_handlers: :event,
@@ -18,7 +19,7 @@ defmodule AlchemyCore.PluginRegistriesTest do
     assert {:ok, snapshot} =
              apply(AlchemyCore.PluginLoader, :load, [[TestFixtures.app(:all_types)]])
 
-    assert length(snapshot.registrations) == 6
+    assert length(snapshot.registrations) == 7
 
     TestPluginStartup.with_peer([:all_types], fn peer, result, listener ->
       assert {:ok, _} = result
@@ -32,6 +33,11 @@ defmodule AlchemyCore.PluginRegistriesTest do
         assert registration.module == TestFixtures.module(:all_types)
 
         if type == :commands, do: assert(registration.metadata.aliases == [:shortcut])
+
+        if type == :entity_types do
+          assert registration.metadata.persistence == :durable
+          assert registration.metadata.components == [:all_types]
+        end
 
         if type == :event_handlers do
           assert registration.metadata.subscriptions == [:fixture_event]

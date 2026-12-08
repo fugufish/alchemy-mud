@@ -8,10 +8,8 @@ defmodule AlchemyCore.Transport.ThousandIsland.Handler do
 
   @impl ThousandIsland.Handler
   def handle_connection(socket, %{connection: opts} = state) do
-    case ThousandIsland.Socket.peername(socket) do
-      {:ok, peer} -> start_connection(socket, opts, state, peer)
-      {:error, _reason} -> {:close, state}
-    end
+    {:ok, peer} = ThousandIsland.Socket.peername(socket)
+    start_connection(socket, opts, state, peer)
   end
 
   defp start_connection(socket, opts, state, peer) do

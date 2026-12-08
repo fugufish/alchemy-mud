@@ -141,6 +141,24 @@ defmodule AlchemyCore.FixtureEntities.RespecEntity do
   def terminate(_reason, _state), do: :ok
 end
 
+defmodule AlchemyCore.FixtureEntities.SpawnEntity do
+  # Keeps the whole attach data, including its cast `%Alchemy.Entity.Components{}`,
+  # as entity state. init/1 never reads the database: a spawned entity can be
+  # live before its rows commit.
+  def init(attach_data), do: {:ok, attach_data}
+  def handle_event(%{payload: %{label: label}}, state), do: {:ok, {:spawned, label}, state}
+  def terminate(_reason, _state), do: :ok
+end
+
+defmodule AlchemyCore.FixtureEntities.RaisingComponent do
+  # A component whose key/0 raises during startup validation.
+  def key, do: raise("fixture component key failure")
+  def schema_version, do: 1
+  def persistence, do: :durable
+  def cast(data), do: {:ok, data}
+  def upgrade(_, _), do: {:error, :not_versioned}
+end
+
 defmodule AlchemyCore.FixtureEntities.ContainerEntity do
   alias AlchemyCore.FixtureEntities.FixtureChild
 
