@@ -6,6 +6,8 @@ defmodule AlchemyWeb.RuntimeConfigTest do
 
   @root Path.expand("../../..", __DIR__)
   @runtime_exs Path.join(@root, "config/runtime.exs")
+  @required_message "WEB_PORT is required and has no default"
+  @invalid_message "WEB_PORT must be an integer between 1 and 65535"
 
   setup do
     assert System.get_env("DB_PORT") not in [nil, ""],
@@ -38,7 +40,7 @@ defmodule AlchemyWeb.RuntimeConfigTest do
 
     error = read_runtime_config()
     assert error, "expected Config.Reader.read!/2 to raise with WEB_PORT unset"
-    assert Exception.message(error) =~ "WEB_PORT"
+    assert Exception.message(error) =~ @required_message
   end
 
   @invalid_web_ports ["not-a-number", "0", "65536", "-1"]
@@ -49,7 +51,7 @@ defmodule AlchemyWeb.RuntimeConfigTest do
 
       error = read_runtime_config()
       assert error, "expected Config.Reader.read!/2 to raise for WEB_PORT=#{unquote(value)}"
-      assert Exception.message(error) =~ "WEB_PORT"
+      assert Exception.message(error) =~ @invalid_message
     end
   end
 end

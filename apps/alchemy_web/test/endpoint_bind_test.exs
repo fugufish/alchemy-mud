@@ -15,12 +15,11 @@ defmodule AlchemyWeb.EndpointBindTest do
 
       endpoint = Module.concat(["AlchemyWeb", "Endpoint"])
 
-      assert {:ok, info} =
+      assert {:ok, {{127, 0, 0, 1}, port}} =
                :peer.call(peer, Bandit.PhoenixAdapter, :server_info, [endpoint, :http])
 
-      assert info.ip == {127, 0, 0, 1}
-      assert is_integer(info.port)
-      refute info.port == String.to_integer(web_port)
+      assert is_integer(port)
+      refute port == String.to_integer(web_port)
     end)
   end
 end

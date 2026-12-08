@@ -17,10 +17,10 @@ defmodule AlchemyWeb.HealthControllerTest do
 
       endpoint = Module.concat(["AlchemyWeb", "Endpoint"])
 
-      assert {:ok, info} =
+      assert {:ok, {{127, 0, 0, 1}, port}} =
                :peer.call(peer, Bandit.PhoenixAdapter, :server_info, [endpoint, :http])
 
-      url = ~c"http://127.0.0.1:#{info.port}/health"
+      url = ~c"http://127.0.0.1:#{port}/health"
 
       assert {:ok, {{_proto, 200, _reason}, headers, body}} =
                :httpc.request(:get, {url, []}, [], [])
@@ -29,7 +29,7 @@ defmodule AlchemyWeb.HealthControllerTest do
       assert content_type, "expected a content-type header, got: #{inspect(headers)}"
       assert String.starts_with?(content_type, "application/json")
 
-      assert {:ok, %{"status" => "ok"}} = Jason.decode(List.to_string(body))
+      assert Jason.decode!(List.to_string(body)) == %{"status" => "ok"}
     end)
   end
 

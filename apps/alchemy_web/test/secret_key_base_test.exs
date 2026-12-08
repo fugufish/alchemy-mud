@@ -14,13 +14,18 @@ defmodule AlchemyWeb.SecretKeyBaseTest do
   end
 
   test "boots and serves /health with SECRET_KEY_BASE absent from the peer" do
-    TestPluginStartup.with_web_peer([omit_keys: [{:alchemy_web, @endpoint}]], fn peer, result ->
+    opts = [
+      omit_nested_keys: [{:alchemy_web, @endpoint, :secret_key_base}],
+      unset_env_vars: ["SECRET_KEY_BASE"]
+    ]
+
+    TestPluginStartup.with_web_peer(opts, fn peer, result ->
       assert {:ok, _started} = result
 
-      assert {:ok, info} =
+      assert {:ok, {{127, 0, 0, 1}, port}} =
                :peer.call(peer, Bandit.PhoenixAdapter, :server_info, [@endpoint, :http])
 
-      url = ~c"http://127.0.0.1:#{info.port}/health"
+      url = ~c"http://127.0.0.1:#{port}/health"
 
       assert {:ok, {{_proto, 200, _reason}, _headers, _body}} =
                :httpc.request(:get, {url, []}, [], [])

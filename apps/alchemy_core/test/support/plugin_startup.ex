@@ -4,7 +4,6 @@ defmodule AlchemyCore.TestPluginStartup do
   alias AlchemyCore.TestFixtures
 
   @root Path.expand("../../../..", __DIR__)
-  @web Path.join(@root, "apps/alchemy_web")
   @build_lib Path.join(@root, "_build/test/lib")
 
   @web_env_apps [
@@ -32,69 +31,98 @@ defmodule AlchemyCore.TestPluginStartup do
     * `:plugins` - the peer's `:alchemy_runtime, :plugins` list (default `[:alchemy_web]`).
     * `:env_overrides` - `{app, key, value}` tuples deep-merged into the peer's env
       after the base copy, applied in order (used by S7's busy-port override).
-    * `:omit_keys` - `{app, key}` tuples removed from the copied env before it is
-      pushed to the peer (used by S6 to omit `SECRET_KEY_BASE`-derived config).
+    * `:omit_nested_keys` - `{app, key, nested_key}` tuples: `nested_key` is deleted
+      from the *keyword value* stored at `key`, leaving the rest of that keyword
+      (e.g. `:http`/`:adapter`/`:server`) intact (used by S6 to omit only
+      `:secret_key_base` from the endpoint's config, not the whole endpoint config).
+    * `:unset_env_vars` - OS environment variable names deleted from this process's
+      env before the peer is spawned (and restored in `after`), since `:peer`
+      inherits the parent's OS environment at spawn (used by S6 to boot with
+      `SECRET_KEY_BASE` genuinely absent, not just absent from app env).
 
-  `callback.(peer, result)` runs with the peer still alive; the peer, its
-  prepended ebin paths, and any env mutation are always cleaned up.
+  `callback.(peer, result)` runs with the peer still alive; the peer and any
+  OS env mutation are always cleaned up. The parent VM's code path and
+  `Alchemy_web`'s compiled artifacts are never mutated here.
   """
   def with_web_peer(opts \\ [], callback) when is_function(callback, 2) do
-    ensure_web_compiled!()
-    ebin_paths = web_ebin_closure()
-    Enum.each(ebin_paths, &Code.prepend_path/1)
+    ensure_web_compiled_once!()
 
-    paths = :code.get_path()
-    {:ok, peer, _node} = :peer.start_link(%{connection: :standard_io, args: [~c"-pa" | paths]})
+    unset_env_vars = Keyword.get(opts, :unset_env_vars, [])
+    saved_env_vars = Enum.map(unset_env_vars, &{&1, System.get_env(&1)})
+    Enum.each(unset_env_vars, &System.delete_env/1)
 
     try do
-      :ok = :peer.call(peer, Application, :load, [:alchemy_core])
-      :ok = :peer.call(peer, Application, :load, [:alchemy_web])
+      # The parent VM's own code path is never mutated (Code.prepend_path and
+      # Code.delete_path were tried and, even cleaned up in `after`, observably
+      # corrupted unrelated peer-boot tests running in the same suite). The
+      # peer gets its own `-pa` list: the parent's current path plus whatever
+      # ebin directories its dependency closure needs that aren't already on it.
+      existing_paths = :code.get_path()
+      extra_paths = web_ebin_closure() -- existing_paths
+      paths = extra_paths ++ existing_paths
+      {:ok, peer, _node} = :peer.start_link(%{connection: :standard_io, args: [~c"-pa" | paths]})
 
-      omit_keys = Keyword.get(opts, :omit_keys, [])
+      try do
+        :ok = :peer.call(peer, Application, :load, [:alchemy_core])
+        :ok = :peer.call(peer, Application, :load, [:alchemy_web])
 
-      env =
-        Enum.map(@web_env_apps, fn app ->
-          all = Application.get_all_env(app)
+        omit_nested_keys = Keyword.get(opts, :omit_nested_keys, [])
 
-          all =
-            Enum.reduce(omit_keys, all, fn {omit_app, key}, acc ->
-              if omit_app == app, do: Keyword.delete(acc, key), else: acc
-            end)
+        env =
+          Enum.map(@web_env_apps, fn app ->
+            all = Application.get_all_env(app)
 
-          {app, all}
+            all =
+              Enum.reduce(omit_nested_keys, all, fn {omit_app, key, nested_key}, acc ->
+                if omit_app == app do
+                  Keyword.update(acc, key, [], &Keyword.delete(&1, nested_key))
+                else
+                  acc
+                end
+              end)
+
+            {app, all}
+          end)
+
+        :ok = :peer.call(peer, Application, :put_all_env, [env])
+        :ok = :peer.call(peer, Logger, :configure, [[level: :warning]])
+
+        :ok =
+          :peer.call(peer, Application, :put_env, [
+            :alchemy_runtime,
+            :plugins,
+            Keyword.get(opts, :plugins, [:alchemy_web])
+          ])
+
+        Enum.each(Keyword.get(opts, :env_overrides, []), fn {app, key, value} ->
+          existing = :peer.call(peer, Application, :get_env, [app, key])
+          merged = deep_merge(existing, value)
+          :ok = :peer.call(peer, Application, :put_env, [app, key, merged])
         end)
 
-      :ok = :peer.call(peer, Application, :put_all_env, [env])
-      :ok = :peer.call(peer, Logger, :configure, [[level: :warning]])
-
-      :ok =
-        :peer.call(peer, Application, :put_env, [
-          :alchemy_runtime,
-          :plugins,
-          Keyword.get(opts, :plugins, [:alchemy_web])
-        ])
-
-      Enum.each(Keyword.get(opts, :env_overrides, []), fn {app, key, value} ->
-        existing = :peer.call(peer, Application, :get_env, [app, key])
-        merged = deep_merge(existing, value)
-        :ok = :peer.call(peer, Application, :put_env, [app, key, merged])
-      end)
-
-      result = :peer.call(peer, Application, :ensure_all_started, [:alchemy_core], 30_000)
-      callback.(peer, result)
+        result = :peer.call(peer, Application, :ensure_all_started, [:alchemy_core], 30_000)
+        callback.(peer, result)
+      after
+        :peer.stop(peer)
+      end
     after
-      :peer.stop(peer)
-      Enum.each(ebin_paths, &Code.delete_path/1)
+      Enum.each(saved_env_vars, fn
+        {name, nil} -> System.delete_env(name)
+        {name, value} -> System.put_env(name, value)
+      end)
     end
   end
 
   @doc """
-  S8: resolves the named `AlchemyWeb.Supervisor` process under
-  `AlchemyCore.PluginSupervisor`'s `:alchemy_web` subtree, re-resolving after
-  each kill, kills it `times` times, then reports whether the plugin subtree
-  shut down, whether the outer plugin supervisor dropped it, and whether
-  `AlchemyCore.TcpListener` is still alive and accepting connections. Runs
-  inside the peer via `:peer.call/4`.
+  S8: resolves the `{:plugin, :alchemy_web}` `PluginWorkerSupervisor` subtree
+  under `AlchemyCore.PluginSupervisor`, then kills the named
+  `AlchemyWeb.Supervisor` process `times` times, waiting for each kill's
+  `:DOWN` and (after kills 1 through `times - 1`) for a newly-registered
+  replacement pid before the next kill, all inside a single monotonic 5
+  second deadline and without `Process.sleep/1`. Reports whether the plugin
+  subtree itself then shut down, whether the outer plugin supervisor dropped
+  it, and whether `AlchemyCore.TcpListener` is still alive and accepting
+  connections. Runs inside the peer via `:peer.call/4`.
   """
   def observe_web_supervisor_crash(times \\ 4) do
     plugin_supervisor = Process.whereis(AlchemyCore.PluginSupervisor)
@@ -104,19 +132,31 @@ defmodule AlchemyCore.TestPluginStartup do
     [{_, subtree, :supervisor, _}] =
       plugin_supervisor
       |> Supervisor.which_children()
-      |> Enum.filter(fn {id, _pid, _type, _mods} -> id == :alchemy_web end)
+      |> Enum.filter(fn {id, _pid, _type, _mods} -> id == {:plugin, :alchemy_web} end)
 
-    ref = Process.monitor(subtree)
+    subtree_ref = Process.monitor(subtree)
+    deadline = System.monotonic_time(:millisecond) + 5_000
 
-    for _ <- 1..times do
+    for n <- 1..times do
       pid = Process.whereis(web_supervisor)
       true = is_pid(pid)
+
+      kill_ref = Process.monitor(pid)
       Process.exit(pid, :kill)
+
+      receive do
+        {:DOWN, ^kill_ref, :process, ^pid, _reason} -> :ok
+      after
+        remaining_ms(deadline) ->
+          raise "timed out waiting for AlchemyWeb.Supervisor kill #{n} to register :DOWN"
+      end
+
+      if n < times, do: await_replacement(web_supervisor, pid, deadline)
     end
 
     down =
       receive do
-        {:DOWN, ^ref, :process, ^subtree, reason} -> {:down, reason}
+        {:DOWN, ^subtree_ref, :process, ^subtree, reason} -> {:down, reason}
       after
         10_000 -> :timeout
       end
@@ -127,6 +167,31 @@ defmodule AlchemyCore.TestPluginStartup do
       listener_alive: is_pid(listener) and Process.alive?(listener),
       tcp_connect: tcp_connect?(listener)
     }
+  end
+
+  defp await_replacement(name, old_pid, deadline) do
+    case Process.whereis(name) do
+      pid when is_pid(pid) and pid != old_pid ->
+        :ok
+
+      _ ->
+        if remaining_ms(deadline) <= 0 do
+          raise "timed out waiting for a replacement #{inspect(name)} after a kill"
+        end
+
+        # Yield without a fixed delay; the restart is expected within
+        # microseconds, so this busy-polls the deadline instead of sleeping.
+        receive do
+        after
+          0 -> :ok
+        end
+
+        await_replacement(name, old_pid, deadline)
+    end
+  end
+
+  defp remaining_ms(deadline) do
+    max(deadline - System.monotonic_time(:millisecond), 0)
   end
 
   defp tcp_connect?(listener) when is_pid(listener) do
@@ -145,58 +210,163 @@ defmodule AlchemyCore.TestPluginStartup do
   defp tcp_connect?(_listener), do: false
 
   @doc """
-  S5: starts a process-global trace of `AlchemyCore.EventBus.dispatch/2`
-  calls, collected by a dedicated, registered tracer process so messages
-  survive the short-lived `:peer.call/4` RPC process that starts the trace.
+  S5: the whole `/health` side-effect observation, run inside the peer as a
+  single function (and in a single process, for the Ecto sandbox checkout)
+  so none of its steps race the peer being stopped. In order:
+
+    1. put `Alchemy.Repo`'s sandbox in `:manual` mode and check out this
+       process, then `AlchemyCore.Notifier.pause/0`.
+    2. snapshot `Notifier.metrics/0` and `SessionRoutes`'s bindings ("before").
+    3. attach telemetry for `[:alchemy, :repo, :query]` and the event-bus
+       subscriber `:failed`/`:dropped` events, and set a `:call` trace
+       pattern on `AlchemyCore.EventBus.dispatch/2` that is only *enabled*
+       (via a `[:bandit, :request, :start]` handler, which runs in the
+       connection process itself, so `self()` there is the connection pid)
+       for the one connection process that serves this request - never a
+       blanket `:all` trace, so background work (the peer's own unpaused
+       pollers, `TickScheduler`) cannot produce a false failure.
+    4. issue `GET #{"/health"}` against the endpoint's own bound port, from
+       inside the peer, so the whole window is one local call.
+    5. detach telemetry/trace, drain whatever messages arrived, then
+       snapshot metrics/bindings again ("after").
+
+  Raises (rather than silently returning an empty list) if draining the
+  dispatch trace cannot settle within the drain window, since a hidden
+  real call must fail this scenario, not pass it.
   """
-  def start_dispatch_trace do
-    unless Process.whereis(:health_dispatch_trace_collector) do
-      collector = spawn(fn -> dispatch_trace_loop([]) end)
-      Process.register(collector, :health_dispatch_trace_collector)
-    end
+  def observe_health_request(path \\ "/health") do
+    main_pid = self()
+
+    AlchemyCore.Notifier.pause()
+    :ok = Ecto.Adapters.SQL.Sandbox.mode(Alchemy.Repo, :manual)
+    :ok = Ecto.Adapters.SQL.Sandbox.checkout(Alchemy.Repo)
+
+    {:ok, before_metrics} = AlchemyCore.Notifier.metrics()
+    before_bindings = :sys.get_state(AlchemyCore.Notifier.SessionRoutes).bindings
 
     :erlang.trace_pattern({AlchemyCore.EventBus, :dispatch, 2}, [], [:local])
 
-    :erlang.trace(:all, true, [
-      :call,
-      {:tracer, Process.whereis(:health_dispatch_trace_collector)}
-    ])
+    handler_id = make_ref()
+    bandit_handler = {:health_obs_bandit, handler_id}
+    repo_handler = {:health_obs_repo, handler_id}
+    bus_handler = {:health_obs_bus, handler_id}
 
-    :ok
+    :telemetry.attach(
+      bandit_handler,
+      [:bandit, :request, :start],
+      fn _event, _measurements, _metadata, _config ->
+        conn_pid = self()
+        :erlang.trace(conn_pid, true, [:call, {:tracer, main_pid}])
+        send(main_pid, {:connection_pid, handler_id, conn_pid})
+      end,
+      nil
+    )
+
+    :telemetry.attach(
+      repo_handler,
+      [:alchemy, :repo, :query],
+      fn _event, _measurements, _metadata, _config ->
+        send(main_pid, {:repo_query, handler_id})
+      end,
+      nil
+    )
+
+    :telemetry.attach_many(
+      bus_handler,
+      [
+        [:alchemy, :event_bus, :subscriber, :failed],
+        [:alchemy, :event_bus, :subscriber, :dropped]
+      ],
+      fn event, _measurements, _metadata, _config ->
+        send(main_pid, {:bus_event, handler_id, event})
+      end,
+      nil
+    )
+
+    http_result =
+      try do
+        {:ok, _} = Application.ensure_all_started(:inets)
+        endpoint = Module.concat(["AlchemyWeb", "Endpoint"])
+        {:ok, {ip, port}} = Bandit.PhoenixAdapter.server_info(endpoint, :http)
+        url = ~c"http://#{:inet.ntoa(ip)}:#{port}#{path}"
+        :httpc.request(:get, {url, []}, [], [])
+      after
+        :telemetry.detach(bandit_handler)
+        :telemetry.detach(repo_handler)
+        :telemetry.detach(bus_handler)
+
+        case drain_connection_pid(handler_id) do
+          pid when is_pid(pid) -> :erlang.trace(pid, false, [:call])
+          nil -> :ok
+        end
+      end
+
+    dispatches = drain_dispatch_calls([])
+    repo_events = drain_tagged(:repo_query, handler_id, [])
+    bus_events = drain_tagged(:bus_event, handler_id, [])
+
+    {:ok, after_metrics} = AlchemyCore.Notifier.metrics()
+    after_bindings = :sys.get_state(AlchemyCore.Notifier.SessionRoutes).bindings
+
+    %{
+      http_result: http_result,
+      dispatches: dispatches,
+      repo_events: repo_events,
+      bus_events: bus_events,
+      before_metrics: before_metrics,
+      after_metrics: after_metrics,
+      before_bindings: before_bindings,
+      after_bindings: after_bindings
+    }
   end
 
-  @doc "S5: stops the trace started by `start_dispatch_trace/0` and returns `{pid, args}` calls seen."
-  def collect_dispatch_trace do
-    :erlang.trace(:all, false, [:call])
-    send(:health_dispatch_trace_collector, {:collect, self()})
-
+  defp drain_connection_pid(handler_id) do
     receive do
-      {:dispatches, dispatches} -> dispatches
+      {:connection_pid, ^handler_id, pid} -> pid
     after
-      1_000 -> []
+      50 -> nil
     end
   end
 
-  defp dispatch_trace_loop(acc) do
+  defp drain_dispatch_calls(acc) do
     receive do
       {:trace, pid, :call, {AlchemyCore.EventBus, :dispatch, args}} ->
-        dispatch_trace_loop([{pid, args} | acc])
-
-      {:collect, from} ->
-        send(from, {:dispatches, Enum.reverse(acc)})
-        dispatch_trace_loop([])
+        drain_dispatch_calls([{pid, args} | acc])
+    after
+      200 -> Enum.reverse(acc)
     end
   end
 
-  defp ensure_web_compiled! do
-    {output, status} =
-      System.cmd("mix", ["compile", "--no-deps-check"],
-        cd: @web,
-        env: [{"MIX_ENV", "test"}],
-        stderr_to_stdout: true
-      )
+  defp drain_tagged(tag, handler_id, acc) do
+    receive do
+      {^tag, ^handler_id} -> drain_tagged(tag, handler_id, [:event | acc])
+      {^tag, ^handler_id, event} -> drain_tagged(tag, handler_id, [event | acc])
+    after
+      50 -> Enum.reverse(acc)
+    end
+  end
 
-    unless status == 0, do: raise("mix compile of alchemy_web failed:\n#{output}")
+  @web_app_dir Path.join(@root, "apps/alchemy_web")
+  @compiled_once_key {__MODULE__, :web_compiled_once}
+
+  # `mix test` run from apps/alchemy_core alone never compiles the sibling
+  # alchemy_web app (core must not depend on it), so with_web_peer/2 must
+  # compile it itself. Compiles at most once per test VM (persistent_term
+  # guard) and never touches this (parent) VM's own code path - only the
+  # peer's `-pa` list sees the result, via web_ebin_closure/0 below.
+  defp ensure_web_compiled_once! do
+    unless :persistent_term.get(@compiled_once_key, false) do
+      {output, status} =
+        System.cmd("mix", ["compile", "--no-deps-check"],
+          cd: @web_app_dir,
+          env: [{"MIX_ENV", "test"}],
+          stderr_to_stdout: true
+        )
+
+      unless status == 0, do: raise("mix compile of alchemy_web failed:\n#{output}")
+      :persistent_term.put(@compiled_once_key, true)
+    end
+
     :ok
   end
 
@@ -206,6 +376,7 @@ defmodule AlchemyCore.TestPluginStartup do
     |> MapSet.to_list()
     |> Enum.map(&Path.join(@build_lib, "#{&1}/ebin"))
     |> Enum.filter(&File.dir?/1)
+    |> Enum.map(&String.to_charlist/1)
   end
 
   defp expand_app_closure(app, seen) do
