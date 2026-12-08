@@ -18,6 +18,7 @@ defmodule Alchemy.MixProject do
           alchemy_runtime: :permanent,
           alchemy_core: :permanent,
           alchemy_web: :load,
+          alchemy_telnet: :load,
           alchemy_calendar: :load
         ]
       ],

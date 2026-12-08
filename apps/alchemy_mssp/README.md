@@ -12,10 +12,10 @@ The plugin is off by default. To enable it, add the app to the runtime plugin
 list and add the handler key to the connection's protocol handlers:
 
 ```elixir
-config :alchemy_runtime, :plugins, [:alchemy_mssp]
+config :alchemy_runtime, :plugins, [:alchemy_mssp, :alchemy_telnet]
 
 config :alchemy_core, AlchemyCore.TcpListener,
-  connection: [protocol_handlers: [:mssp]]
+  connection: [protocol_handlers: [:mssp, :telnet_baseline]]
 ```
 
 The manifest also declares `AlchemyMssp.StartTime` as a child so the server
