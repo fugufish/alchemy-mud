@@ -96,6 +96,20 @@ defmodule AlchemyCore.Telnet.ParserTest do
                Parser.feed(parser(), <<@t_iac, @t_nop, "x\n">>)
     end
 
+    test "S5 EOR in a line is a command and keeps surrounding text" do
+      bytes = <<"left", 255, 239, "right\r\n">>
+      expected = [{:command, 239}, {:line, "leftright"}]
+      assert {:ok, ^expected, _} = Parser.feed(parser(), bytes)
+      assert {:ok, ^expected, _} = feed_all(parser(), [<<"left", 255>>, <<239, "right\r\n">>])
+    end
+
+    test "S5 EOR between lines preserves both line boundaries" do
+      bytes = <<"left\r\n", 255, 239, "right\r\n">>
+
+      assert {:ok, [{:line, "left"}, {:command, 239}, {:line, "right"}], _} =
+               Parser.feed(parser(), bytes)
+    end
+
     test "negotiation inside a line does not break the line" do
       assert {:ok, [{:will, 1}, {:line, "abcd"}], _} =
                Parser.feed(parser(), <<"ab", @t_iac, @t_will, 1, "cd\r\n">>)

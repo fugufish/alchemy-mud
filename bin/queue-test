@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Test entry point for Maestro (workflow.test_command).
+# The merge queue tests batched PRs in a fresh stack checkout that has no
+# .env.worktree and no database. Assign this checkout its ports and start its
+# Postgres before running the suite. Never falls back to a fixed port.
+set -euo pipefail
+
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+cd "$root"
+
+if [[ ! -f .env.worktree ]]; then
+  maestro ports db mud web >/dev/null
+  [[ -f .env.worktree ]] || { echo 'maestro ports did not write .env.worktree' >&2; exit 1; }
+  provisioned=1
+fi
+
+set -a
+. ./.env.worktree
+set +a
+
+if [[ ${provisioned:-0} == 1 ]]; then
+  bin/setup
+fi
+
+mix deps.get >/dev/null
+exec mix test "$@"

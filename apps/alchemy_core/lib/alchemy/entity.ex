@@ -3,10 +3,13 @@ defmodule Alchemy.Entity do
   Behaviour for an entity attached beneath `AlchemyCore.EntitySupervisor`.
 
   Implement the required callbacks, then attach the module with an ID and
-  optional data. `attach/4` attaches one entity directly under the entity
-  root; it has no parent-entity argument. Use `child_specs/1` as the container
-  hook to start processes in the entity's subtree. This example starts one
-  named worker child:
+  optional data. `attach/4` attaches an entity under the root, or under a
+  container when `parent:` names that container. Optional `container?/0`
+  marks a container; `child_specs/1` starts that entity's own helper
+  processes. A container restarts only the failed child and those started
+  after it, reusing the specs from its first start; the restart text below
+  describes non-container entities. This example starts one named worker
+  child:
 
       defmodule Game.Room do
         @behaviour Alchemy.Entity
@@ -106,7 +109,9 @@ defmodule Alchemy.Entity do
               Supervisor.child_spec() | module() | {module(), term()}
             ]
 
-  @optional_callbacks child_specs: 1
+  @callback container?() :: boolean()
+
+  @optional_callbacks child_specs: 1, container?: 0
 
   @doc "The callbacks every entity module must export."
   @spec required_callbacks() :: [{atom(), arity()}]

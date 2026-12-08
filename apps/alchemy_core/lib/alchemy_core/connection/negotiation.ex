@@ -19,10 +19,13 @@ defmodule AlchemyCore.Connection.Negotiation do
 
     * `{:send, iodata}` - bytes to enqueue under the transform active then
     * `{:transform, nil | {module, state}}` - the transform for later bytes
+    * `{:frames, [frame]}` - session frames a handler returned from
+      `negotiate/2`, delivered after every earlier op
 
   After each `negotiate/2` call the call's own output is emitted first, then
   the handler's optional `output_transform/1` is consulted. So the reply that
-  accepts an option is never transformed by the transform it enables.
+  accepts an option is never transformed by the transform it enables. Frames
+  from a four-element `{:ok, state, outs, frames}` reply come last.
   """
 
   alias AlchemyCore.Telnet.Encoder
@@ -36,7 +39,8 @@ defmodule AlchemyCore.Connection.Negotiation do
 
   @type side :: :local | :remote
   @type handlers :: [{module(), term()}]
-  @type op :: {:send, iodata()} | {:transform, nil | {module(), term()}}
+  @type op ::
+          {:send, iodata()} | {:transform, nil | {module(), term()}} | {:frames, [term()]}
   @type t :: %__MODULE__{}
 
   @doc "Builds the negotiation state; the first handler listing an option owns it."
@@ -145,12 +149,21 @@ defmodule AlchemyCore.Connection.Negotiation do
 
   defp call(neg, handlers, index, event, ops) do
     {module, state} = Enum.at(handlers, index)
-    {:ok, state, outs} = module.negotiate(event, state)
+
+    {state, outs, frames} =
+      case module.negotiate(event, state) do
+        {:ok, state, outs} -> {state, outs, []}
+        {:ok, state, outs, frames} -> {state, outs, frames}
+      end
+
     handlers = List.replace_at(handlers, index, {module, state})
     {neg, out_ops} = emit(neg, outs)
     {neg, transform_ops} = gate(neg, index, module, state)
-    {neg, handlers, ops ++ out_ops ++ transform_ops}
+    {neg, handlers, ops ++ out_ops ++ transform_ops ++ frames_ops(frames)}
   end
+
+  defp frames_ops([]), do: []
+  defp frames_ops(frames), do: [{:frames, frames}]
 
   defp gate(neg, index, module, state) do
     if Code.ensure_loaded?(module) and function_exported?(module, :output_transform, 1) do
