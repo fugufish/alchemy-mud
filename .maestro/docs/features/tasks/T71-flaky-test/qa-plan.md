@@ -1,5 +1,5 @@
 # QA Plan: Flaky test — TickScheduler crash isolation (killed route worker)
-**Status:** Draft
+**Status:** Approved
 **Task:** T71 Flaky test (#71)
 **PRD:** GitHub issue #71@07b36a1
 
