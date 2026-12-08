@@ -41,9 +41,28 @@ defmodule AlchemyCore.Connection.OutputQueue do
   @spec new(Handle.t(), pos_integer()) :: t()
   def new(%Handle{} = handle, limit), do: %__MODULE__{handle: handle, limit: limit}
 
-  @doc "Sets the transform applied to bytes pushed from now on."
-  @spec set_transform(t(), nil | {module(), term()}) :: t()
-  def set_transform(queue, transform), do: %{queue | transform: transform}
+  @doc """
+  Sets the transform applied to bytes pushed from now on.
+
+  An installed transform that exports `finish/1` is finished first, and its
+  trailer is pushed untransformed. On `:overflow` the transform stays cleared.
+  """
+  @spec set_transform(t(), nil | {module(), term()}) :: {:ok, t()} | {:overflow, t()}
+  def set_transform(queue, transform) do
+    {trailer, queue} = finish_transform(queue)
+
+    case push(queue, trailer) do
+      {:ok, queue} -> {:ok, %{queue | transform: transform}}
+      {:overflow, queue} -> {:overflow, queue}
+    end
+  end
+
+  @doc "Finishes an installed transform and drops its trailer, without writing."
+  @spec release_transform(t()) :: t()
+  def release_transform(queue) do
+    {_trailer, queue} = finish_transform(queue)
+    queue
+  end
 
   @spec push(t(), iodata()) :: {:ok, t()} | {:overflow, t()}
   def push(%__MODULE__{overflowed: true} = queue, _iodata), do: {:overflow, queue}
@@ -82,6 +101,19 @@ defmodule AlchemyCore.Connection.OutputQueue do
   defp apply_transform(%{transform: {module, state}} = queue, iodata) do
     {bytes, state} = module.transform(iodata, state)
     {bytes, %{queue | transform: {module, state}}}
+  end
+
+  defp finish_transform(%{transform: nil} = queue), do: {[], queue}
+
+  defp finish_transform(%{transform: {module, state}} = queue) do
+    queue = %{queue | transform: nil}
+
+    if Code.ensure_loaded?(module) and function_exported?(module, :finish, 1) do
+      {trailer, _state} = module.finish(state)
+      {trailer, queue}
+    else
+      {[], queue}
+    end
   end
 
   defp append(queue, bytes), do: %{queue | pending: [queue.pending | bytes]}
