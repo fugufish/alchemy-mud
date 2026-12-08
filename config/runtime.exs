@@ -16,6 +16,32 @@ db_port =
       end
   end
 
+web_port =
+  case System.get_env("WEB_PORT") do
+    value when value in [nil, ""] ->
+      raise "WEB_PORT is required and has no default"
+
+    value ->
+      case Integer.parse(value) do
+        {port, ""} when port in 1..65_535 -> port
+        _ -> raise "WEB_PORT must be an integer between 1 and 65535"
+      end
+  end
+
+web_bind = System.get_env("WEB_BIND", "127.0.0.1")
+
+web_ip =
+  case :inet.parse_address(String.to_charlist(web_bind)) do
+    {:ok, ip} -> ip
+    {:error, _} -> raise "WEB_BIND must be an IP address"
+  end
+
+config :alchemy_web, AlchemyWeb.Endpoint,
+  adapter: Bandit.PhoenixAdapter,
+  server: true,
+  url: [host: web_bind],
+  http: [ip: web_ip, port: if(config_env() == :test, do: 0, else: web_port)]
+
 mud_port =
   case System.get_env("MUD_PORT") do
     value when value in [nil, ""] ->

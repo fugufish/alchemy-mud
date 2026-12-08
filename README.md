@@ -30,11 +30,31 @@ Core starts one `:one_for_one` supervisor in this order:
 Implement `Alchemy.Entity` (`init/1`, `handle_event/2`, and `terminate/2`),
 then call `attach/4`; it validates the callbacks and returns only when the
 entity is ready. Those required callbacks run in the entity server. Optional
-`child_specs/1` runs in the Branch process during attach and restart to define
-the entity's supporting processes; it should not rely on `self()` or
-process-local state. Use `detach/1`, `status/1`, and `whereis/1` to manage and
-inspect attachments. The entity's first initialization and child starts
-should be fast because they block other operations on the shared entity root.
+`child_specs/1` runs in the Branch process during attach to define the entity's
+supporting processes; it should not rely on `self()` or process-local state.
+For non-container entities (root or parented), it runs again on each subtree
+restart. Containers reuse their initial specs for internal restarts. Use
+`detach/1`, `status/1`, and
+`whereis/1` to manage and inspect attachments. A root entity's first
+initialization and child starts block other operations on the shared entity
+root; a parented child's first start blocks operations on its container's
+Contents.
+
+An entity can opt into container behavior with the optional `container?/0`
+callback or `container: true` at attach time. Attach a child with
+`parent: container_id`; it gets its own entity address and Branch under the
+container's `Contents` supervisor. `EntitySupervisor.children/1` (or
+`Entity.Server.children/1` from a ready server) lists its live child IDs.
+Containers use `:rest_for_one`: a failed helper restarts it and later
+processes, a Contents failure restarts Contents and the server, and a server
+failure restarts only the server. Child give-up sends a `:child_failed` event
+to the container; parented-child restarts and give-ups also emit
+`[:alchemy, :entity, :child, :restarted]` and
+`[:alchemy, :entity, :child, :gave_up]` telemetry events. See
+[`AlchemyCore.EntitySupervisor`](apps/alchemy_core/lib/alchemy_core/entity_supervisor.ex)
+for parent attach errors and listing results, and
+[`AlchemyCore.Entity.Branch`](apps/alchemy_core/lib/alchemy_core/entity/branch.ex)
+for restart behavior and telemetry metadata.
 
 Dispatch to an entity with an event whose target is `{:entity, id}` and whose
 topic is unset. `dispatch/1,2` waits for `handle_event/2` and returns its reply
@@ -62,6 +82,11 @@ option. An adapter implements `child_spec/1`, `listener_port/1`, `send/2`,
 runtime still requires `MUD_PORT`, but binds its application listener to port
 `0` so the operating system chooses an available port. Tests can read the
 actual port with `AlchemyCore.TcpListener.port/0`.
+
+`WEB_PORT` follows the same rules for the web plugin's HTTP listener: it is
+required, has no default, and must be an integer from 1 through 65535. The test
+runtime still requires a valid `WEB_PORT`, even though its HTTP listener binds
+to port `0`. `WEB_BIND` sets the listener address and defaults to `127.0.0.1`.
 
 The listener configuration in `config/config.exs` sets the transport and
 connection defaults. Register protocol handlers in a plugin manifest using
@@ -503,6 +528,27 @@ contracts before the listener stage. Missing dependencies, dependency cycles,
 duplicate plugin IDs or `{type, key}` entries, and contract mismatches stop
 startup. Plugin child workers run under a per-plugin supervisor; exhausting
 that supervisor's restart limit stops the plugin subtree without stopping core.
+
+### Web health endpoint
+
+The `:alchemy_web` plugin serves an unauthenticated `GET /health` endpoint.
+Enable it by adding the app to the runtime plugin list in
+`config/config.exs` (then rebuild the release if using one):
+
+```elixir
+config :alchemy_runtime, :plugins, [:alchemy_web]
+```
+
+With `WEB_PORT` set to a valid port, start the application and probe it with:
+
+```sh
+curl -i "http://${WEB_BIND:-127.0.0.1}:$WEB_PORT/health"
+```
+
+The response is `200 OK`, has an `application/json` content type, and contains
+`{"status":"ok"}`. `WEB_PORT` is required even in the test environment, where
+the listener binds to an OS-assigned port instead. `WEB_BIND` defaults to
+`127.0.0.1`.
 
 ## Event bus
 
@@ -997,9 +1043,10 @@ mix deps.get && mix test
 ```
 
 `bin/setup` starts a local Postgres on `127.0.0.1:$DB_PORT` and creates
-`alchemy_dev` and `alchemy_test`. It is safe to run again. Export both `DB_PORT`
-and `MUD_PORT` before `mix test`; the test listener binds to port `0`, but the
-configuration still requires `MUD_PORT`.
+`alchemy_dev` and `alchemy_test`. It is safe to run again. Export `DB_PORT`,
+`MUD_PORT`, and `WEB_PORT` before `mix test`; the test TCP and HTTP listeners
+bind to port `0`, but the configuration still requires `MUD_PORT` and
+`WEB_PORT`.
 
 ### `DB_PORT`
 
@@ -1025,8 +1072,9 @@ MIX_ENV=prod mix release
 _build/prod/rel/alchemy/bin/alchemy start
 ```
 
-The release needs `DB_PORT` in its environment and connects to `alchemy_dev`
-unless `POSTGRES_DB` is set. It also accepts `DB_HOST`, `POSTGRES_USER`, and
+The release needs `DB_PORT`, `MUD_PORT`, and `WEB_PORT` in its environment;
+`WEB_BIND` is optional and defaults to `127.0.0.1`. It connects to `alchemy_dev`
+unless `POSTGRES_DB` is set, and also accepts `DB_HOST`, `POSTGRES_USER`, and
 `POSTGRES_PASSWORD` as described above.
 
 ## Notifier queue
