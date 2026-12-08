@@ -31,7 +31,8 @@ defmodule AlchemyCore.Connection.Negotiation do
 
   After each `negotiate/2` call the call's own output is emitted first, then
   the handler's optional `output_transform/1` is consulted. So the reply that
-  accepts an option is never transformed by the transform it enables. Frames
+  accepts an option is never transformed by the transform it enables, and a
+  `DONT`/`WONT` reply whose call clears the transform follows that clear. Frames
   from a four-element `{:ok, state, outs, frames}` reply come last.
   """
 
@@ -185,7 +186,18 @@ defmodule AlchemyCore.Connection.Negotiation do
 
       :yes ->
         neg = put(neg, side, option, :no)
-        call(neg, handlers, index, event, [{:send, Encoder.command(negative(side), option)}])
+        {neg, handlers, ops} = call(neg, handlers, index, event, [])
+        reply = {:send, Encoder.command(negative(side), option)}
+        {neg, handlers, place_negative_reply(ops, reply)}
+    end
+  end
+
+  # The reply leads, unless this call clears the transform: then the clear
+  # leads, so the old transform is finished before the reply goes out raw.
+  defp place_negative_reply(ops, reply) do
+    case Enum.split_with(ops, &match?({:transform, nil}, &1)) do
+      {[], _} -> [reply | ops]
+      {clears, rest} -> clears ++ [reply | rest]
     end
   end
 
