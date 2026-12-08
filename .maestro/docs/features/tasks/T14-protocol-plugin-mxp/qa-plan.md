@@ -1,5 +1,5 @@
 # QA Plan: Protocol plugin: MXP
-**Status:** Draft
+**Status:** Approved
 **Task:** T14 Protocol plugin: MXP (#14)
 **PRD:** GitHub issue #14@4666708
 
