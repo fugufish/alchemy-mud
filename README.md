@@ -126,7 +126,7 @@ end
 For example, a plugin manifest can register the handler as
 `%Alchemy.Plugin.Registration{type: :protocol_handlers, key: :telnet,
 owner: :my_plugin, module: MyPlugin.Telnet, contract_version:
-Alchemy.Plugin.contract_version(), metadata: %{}}`. Enable it with:
+Alchemy.Plugin.contract_version(), metadata: []}`. Enable it with:
 
 ```elixir
 config :alchemy_core, AlchemyCore.TcpListener,
@@ -261,10 +261,10 @@ default. Add the plugin app to the runtime plugin list and its registration key
 to the listener's protocol handlers:
 
 ```elixir
-config :alchemy_runtime, :plugins, [:alchemy_eor]
+config :alchemy_runtime, :plugins, [:alchemy_eor, :alchemy_telnet]
 
 config :alchemy_core, AlchemyCore.TcpListener,
-  connection: [protocol_handlers: [:eor]]
+  connection: [protocol_handlers: [:eor, :telnet_baseline]]
 ```
 
 `:alchemy_eor` depends on `:alchemy_telnet`, and `:alchemy_telnet` must be on
@@ -339,10 +339,10 @@ does not change core Telnet parsing.
 registration for Telnet option 201. It is off by default. Enable it with:
 
 ```elixir
-config :alchemy_runtime, :plugins, [:alchemy_gmcp]
+config :alchemy_runtime, :plugins, [:alchemy_gmcp, :alchemy_telnet]
 
 config :alchemy_core, AlchemyCore.TcpListener,
-  connection: [protocol_handlers: [:gmcp]]
+  connection: [protocol_handlers: [:gmcp, :telnet_baseline]]
 ```
 
 The handler uses `AlchemyTelnet.QMethod` for negotiation; `:alchemy_telnet`
@@ -386,10 +386,10 @@ need to be enabled as a plugin. MTTS is off by default. Enable the app and its
 handler key in the runtime and listener configuration:
 
 ```elixir
-config :alchemy_runtime, :plugins, [:alchemy_mtts]
+config :alchemy_runtime, :plugins, [:alchemy_mtts, :alchemy_telnet]
 
 config :alchemy_core, AlchemyCore.TcpListener,
-  connection: [protocol_handlers: [:mtts]]
+  connection: [protocol_handlers: [:mtts, :telnet_baseline]]
 ```
 
 The handler owns Telnet option 24 (TTYPE). It offers `DO 24`; after the peer
@@ -456,7 +456,9 @@ report it.
 
 ## Plugins
 
-Configure plugins as an explicit list of OTP application atoms. Each
+Configure plugins as an explicit list of OTP application atoms. Setting this
+list replaces the default: when adding a plugin to the default release,
+keep `:alchemy_telnet` in the list to retain the baseline Telnet plugin. Each
 application must be available on the release code path and set
 `config :plugin_app, :plugin_manifest, MyPlugin.Manifest`. Core loads only
 applications in this list; it does not scan modules or loaded applications.
@@ -494,7 +496,7 @@ end
 Add the OTP app to runtime config to load it:
 
 ```elixir
-config :alchemy_runtime, :plugins, [:my_plugin]
+config :alchemy_runtime, :plugins, [:alchemy_telnet, :my_plugin]
 ```
 
 `Alchemy.Plugin.Registration` supports `:protocol_handlers`, `:entity_types`,

@@ -11,7 +11,7 @@ The `alchemy` release ships this app with `:load`, so its migration is
 available without starting the app. Enable it in runtime configuration:
 
 ```elixir
-config :alchemy_runtime, :plugins, [:alchemy_calendar]
+config :alchemy_runtime, :plugins, [:alchemy_calendar, :alchemy_telnet]
 ```
 
 Migrations do not run at boot. With the plugin enabled, migrate before

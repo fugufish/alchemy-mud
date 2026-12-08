@@ -68,8 +68,9 @@ defmodule AlchemyCore.TcpListener do
   end
 
   defp assemble_handlers(registered, handlers) do
-    with {:ok, direct} <- normalize_handlers(handlers) do
-      {:ok, overlay_handlers(registered, direct)}
+    with {:ok, direct} <- normalize_handlers(handlers),
+         {:ok, handlers} <- overlay_handlers(registered, direct) do
+      {:ok, handlers}
     end
   end
 
@@ -109,19 +110,36 @@ defmodule AlchemyCore.TcpListener do
   defp normalize_handler(spec), do: {:error, {:invalid_protocol_handler, spec}}
 
   defp overlay_handlers(registered, direct) do
-    Enum.reduce(direct, registered, fn
-      {module, opts} = spec, handlers ->
-        if registered_module?(registered, module) do
-          # A direct {module, opts} supplies offer: and notify: for a module
-          # already resolved from protocol_handlers: and must not be appended.
-          replace_registered(handlers, module, opts)
-        else
-          handlers ++ [spec]
-        end
-
-      spec, handlers ->
-        handlers ++ [spec]
+    Enum.reduce_while(direct, {:ok, registered, MapSet.new()}, fn spec,
+                                                                  {:ok, handlers, overlaid} ->
+      case apply_direct(spec, handlers, registered, overlaid) do
+        {:ok, handlers, overlaid} -> {:cont, {:ok, handlers, overlaid}}
+        {:error, _reason} = error -> {:halt, error}
+      end
     end)
+    |> case do
+      {:ok, handlers, _overlaid} -> {:ok, handlers}
+      error -> error
+    end
+  end
+
+  # The first direct {module, opts} supplies offer: and notify: for a module
+  # already resolved from protocol_handlers:. It replaces that entry in place.
+  # A later direct entry for the same module is appended so ownership validation
+  # still reports the duplicate.
+  defp apply_direct({module, opts} = spec, handlers, registered, overlaid) do
+    if registered_module?(registered, module) and not MapSet.member?(overlaid, module) do
+      case overlay_registered(handlers, module, opts) do
+        {:ok, handlers} -> {:ok, handlers, MapSet.put(overlaid, module)}
+        {:error, _reason} = error -> error
+      end
+    else
+      {:ok, handlers ++ [spec], overlaid}
+    end
+  end
+
+  defp apply_direct(spec, handlers, _registered, overlaid) do
+    {:ok, handlers ++ [spec], overlaid}
   end
 
   defp registered_module?(registered, module) do
@@ -131,12 +149,22 @@ defmodule AlchemyCore.TcpListener do
     end)
   end
 
-  defp replace_registered([{module, metadata} | rest], module, opts) do
-    [{module, Keyword.merge(metadata, opts)} | rest]
+  defp overlay_registered([{module, metadata} | rest], module, opts) do
+    if Keyword.keyword?(metadata) do
+      {:ok, [{module, Keyword.merge(metadata, opts)} | rest]}
+    else
+      {:error, {:invalid_protocol_handler, {module, metadata}}}
+    end
   end
 
-  defp replace_registered([entry | rest], module, opts) do
-    [entry | replace_registered(rest, module, opts)]
+  defp overlay_registered([entry | rest], module, opts) do
+    with {:ok, rest} <- overlay_registered(rest, module, opts) do
+      {:ok, [entry | rest]}
+    end
+  end
+
+  defp overlay_registered([], module, _opts) do
+    {:error, {:invalid_protocol_handler, module}}
   end
 
   defp resolve_handlers(keys) do

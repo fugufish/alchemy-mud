@@ -16,7 +16,8 @@ config :alchemy_core, AlchemyCore.TcpListener,
   transport_options: [send_timeout: 5_000],
   connection: [
     protocol_handlers: [:telnet_baseline],
-    # Config deep-merges keyword lists, and {Module, opts} is a keyword entry, so handlers: [] in config/test.exs would not remove it.
+    # Config deep-merges keyword lists, and {Module, opts} is a keyword
+    # entry, so handlers: [] in config/test.exs would not remove it.
     handlers: [
       %{module: AlchemyTelnet.Handler, offer: [{:will, 3}, {:will, 0}]}
     ],
