@@ -7,6 +7,8 @@
 
 Source of truth: approved `qa-plan.md` at `1b35f78` (AC1–AC3, S1–S4). Every scenario is automated, and none is user-facing. There is no architecture or UX document. No seed data, sign-off accounts, flags, or `.maestro/signoff/*.local.json` are needed. The only setup command is `mix deps.get`.
 
+This revision follows reviewer run `20261208T171909-reviewer-ebbb7b`. The live half of S2 does not use `notify: self()` from the test process. The peer is started with `connection: :standard_io` and no distribution, and a send from that peer to the parent pid does not arrive. S2 records handler events on a collector process that lives on the peer. The in-process `TestPipeline` half still uses `notify: self()`, because that connection runs in the test VM.
+
 GitHub issue #57's body was not readable from this worktree (`gh` returned HTTP 401). The requirements below are the approved QA plan plus the controller brief. The PRD line pins the same commit the QA plan pins.
 
 **Scope.**
@@ -34,14 +36,13 @@ Checked on this worktree at `1b35f78`. These describe the current code. They are
 - **Listener assembly.** `AlchemyCore.TcpListener.prepare_connection/1` resolves each `protocol_handlers:` key to `{module, metadata}` and concatenates `connection[:handlers]`. `validate_owners/1` rejects a repeated option with `{:duplicate_option_owner, option, first, module}`. `:telnet_baseline` resolves to `{AlchemyTelnet.Handler, []}` because the manifest metadata is `[]`. Listing that key and `{AlchemyTelnet.Handler, offer: ...}` together therefore fails on option 0 before the listener opens a port. `handlers: [Line, Line]` in `tcp_listener_config_test.exs` expects that same error tuple and must keep expecting it.
 - **Offer behaviour.** `AlchemyTelnet.Handler.init/1` reads `:offer`, default `[]`. A legal entry is `{:will | :do, 0 | 3}`; anything else raises. `{:will, 3}` then `{:will, 0}` asks `QMethod.request/4` to enable `:us` for 3 and then for 0, so the first bytes are `IAC WILL 3` (`<<255, 251, 3>>`) followed by `IAC WILL 0` (`<<255, 251, 0>>`). `init/1` does not notify. `negotiate/2` does, with `{:alchemy_telnet, :negotiated, event, q_state}`. A `DO` that completes an outstanding `:wantyes` sends no second reply and reports `{:yes, :empty}` (`telnet_q_method_simultaneous_offer_test.exs`). The handler does not accept a client `WILL 3` unless it completes the server's own `DO 3`.
 - **Tests that encode the empty list.** `apps/alchemy_runtime/test/plugin_list_test.exs` asserts the test env's `:plugins` is `[]`. `apps/alchemy_runtime/test/release_smoke_test.exs` boots the prod release and asserts `result.plugins == []` (line 138) and `plugin_children == 0`. The manifest declares no child specs, so `plugin_children` stays `0` after this change.
-- **Ports and the peer.** `AlchemyTelnet.TestPeer.with_live_peer/2` takes a callback of arity 3. It copies application env, deep-merges overrides with the same keyword rule as Config, then forces `:plugins` to `[:alchemy_telnet]`. `telnet_live_boot_test.exs` reads `Application.fetch_env!(:alchemy_core, :mud_port)`, asserts it equals `System.fetch_env!("MUD_PORT")`, and binds that port only as a free-port precheck. No test file contains a port number.
+- **Ports and the peer.** `AlchemyTelnet.TestPeer.with_live_peer/2` takes a callback of arity 3. It copies application env, deep-merges overrides with the same keyword rule as Config, forces `:plugins` to `[:alchemy_telnet]`, and only then calls `ensure_all_started`. The callback runs after the listener has started. `:peer.start_link/1` uses `connection: :standard_io` and does not distribute the peer. Reviewer run `20261208T171909-reviewer-ebbb7b` reproduced that `send/2` from the peer to a pid on the test node returns and the test process receives nothing. `telnet_live_boot_test.exs` reads `Application.fetch_env!(:alchemy_core, :mud_port)`, asserts it equals `System.fetch_env!("MUD_PORT")`, and binds that port only as a free-port precheck. No test file contains a port number.
 - **Core closure.** `apps/alchemy_telnet/test/telnet_registration_test.exs` already walks `alchemy_core.app` and refutes `:alchemy_telnet`. `dependency_graph_test.exs` does not name `:alchemy_telnet`.
 - **README.** Line 8 shows `config :alchemy_runtime, :plugins, []`. `### Baseline Telnet options` (line 155) says the plugin is not enabled by default, and lines 181–202 say not to put the registration key and the direct handler in the same connection because validation rejects the duplicate owners.
 
 ### Assumptions to verify
 
-- **A1 (Task 1).** `:peer` with `connection: :standard_io`, as `TestPeer` starts it, is connected to the test node. `notify: self()` captured in the test process and stored in the peer's listener env delivers `{:alchemy_telnet, :negotiated, _, _}` back to that test process. If the message does not arrive while the wire bytes are correct, fix the fixture by forwarding from a pid on the peer. Do not drop the assertion.
-- **A2 (Task 2).** `mix release` writes `:plugins` and the TcpListener connection into `_build/prod/rel/alchemy/releases/0.1.0/sys.config` as `{app, env}` tuples that `:file.consult/1` can read. The existing release test already consults `alchemy.rel` in that directory and does not need `DB_PORT`.
+- **A1 (Task 2).** `mix release` writes `:plugins` and the TcpListener connection into `_build/prod/rel/alchemy/releases/0.1.0/sys.config` as `{app, env}` tuples that `:file.consult/1` can read. The existing release test already consults `alchemy.rel` in that directory and does not need `DB_PORT`.
 
 ### Decision: the release lists `:alchemy_telnet` as `:load`
 
@@ -158,9 +159,58 @@ Rejected: putting the offer only in manifest metadata. `notify:` could not be se
 
 ### Decision: S2 re-applies the committed connection on the peer
 
-`config/test.exs` strips the plugin before any test runs, and `TestPeer` copies that env. S2 must not treat the test process's application env as the default. It asserts the snippets in `config/config.exs`, then passes the same connection (plus `port:` and `notify: self()`) as the peer override. `TestPeer` still forces `:plugins` to `[:alchemy_telnet]`, which is the committed list.
+`config/test.exs` strips the plugin before any test runs, and `TestPeer` copies that env. S2 must not treat the test process's application env as the default. It asserts the snippets in `config/config.exs`, then passes the same connection and `port:` as the peer override. The live `notify:` pid is the collector from the next decision, not `self()`. `TestPeer` still forces `:plugins` to `[:alchemy_telnet]`, which is the committed list.
 
 Rejected: booting S2 under `MIX_ENV=prod`. The QA plan names the existing peer fixture, and the runtime smoke test already boots the prod release.
+
+### Decision: live notify is a process on the peer, read back with `:peer.call`
+
+`AlchemyTelnet.Handler.negotiate/2` does `send(state.notify, {:alchemy_telnet, :negotiated, event, q_state})` on the connection's node. `init/1` does not send. The live listener runs inside the peer, and that peer has no distribution, so `notify:` has to be a pid that lives on the peer. The test reads the recorded messages back through `:peer.call/4`, which already returns ordinary terms to the parent. The parent never `send`s to the collector pid.
+
+Task 1 adds `AlchemyTelnet.NotifyCollector` in `apps/alchemy_telnet/test/support/notify_collector.ex` (compiled via the existing `elixirc_paths(:test)`, so the peer's `-pa` path can load it):
+
+```elixir
+def start do
+  spawn(fn -> loop([]) end)
+end
+
+def messages(pid) when is_pid(pid) do
+  ref = make_ref()
+  send(pid, {:snapshot, self(), ref})
+
+  receive do
+    {^ref, messages} -> messages
+  after
+    1_000 -> exit(:notify_collector_silent)
+  end
+end
+```
+
+`loop/1` treats `{:snapshot, from, ref}` as a control message and replies with the recorded list in arrival order. Every other message, including `{:alchemy_telnet, :negotiated, _, _}`, is appended. `start/0` returns the pid. That pid is the `notify:` value.
+
+`with_live_peer/2` applies overrides and starts the listener before its callback. `TcpListener.start_link/1` copies the handler opts in `prepare_connection/1` and the transport keeps that copy, so a `notify:` written after `ensure_all_started` never reaches `Handler.init/1`. Starting the collector inside the callback is too late. Task 1 adds `AlchemyTelnet.TestPeer.with_collected_peer/2` beside the existing function. It keeps `with_live_peer/2` unchanged for `telnet_live_boot_test.exs`. The new function does the same boot, with two extra steps after the caller's overrides and before `ensure_all_started`:
+
+1. `collector = :peer.call(peer, AlchemyTelnet.NotifyCollector, :start, [])`.
+2. On the peer, write `notify: collector` onto the `%{module: AlchemyTelnet.Handler}` map already in the TcpListener connection. Do that with `:peer.call`, so the pid is stored in the peer's application env and is never used as a remote target.
+
+The callback is `fn peer, result, listener, collector -> ... end`. After the wire checks, the test asserts:
+
+```elixir
+assert :peer.call(peer, AlchemyTelnet.NotifyCollector, :messages, [collector]) == [
+         {:alchemy_telnet, :negotiated, {:do, 3}, {:yes, :empty}},
+         {:alchemy_telnet, :negotiated, {:do, 0}, {:yes, :empty}}
+       ]
+```
+
+The unsolicited `WILL`s are absent from that list, because `init/1` does not notify. `:peer.stop/1` still tears the collector down with the peer.
+
+The in-process `TestPipeline` half is a different VM. It keeps `notify: self()` and `assert_receive`.
+
+Rejected: `notify: self()` from the test process. The reviewer reproduced that the peer's send succeeds and the parent mailbox stays empty.
+
+Rejected: turning the peer into a distributed node so the parent pid would work. The existing fixture uses `:standard_io` so the peer dies with the test and needs no node name.
+
+Rejected: dropping the live notification assertion and keeping only the `TestPipeline` half. That half never goes through `TcpListener`'s overlay, so it does not show that the merged `notify:` is the pid the listener actually called.
 
 ### Decision: disabling the plugin clears the list and both handler fields
 
@@ -213,7 +263,7 @@ Two waves. Task 1 writes the four failing tests. Task 2 makes them pass and upda
 **Tier:** pool
 **Wave:** 1
 **Depends on:** none
-**Files:** apps/alchemy_core/test/release_applications_test.exs, apps/alchemy_core/test/plugin_test_config_test.exs, apps/alchemy_core/test/readme_telnet_defaults_test.exs, apps/alchemy_telnet/test/telnet_default_boot_test.exs
+**Files:** apps/alchemy_core/test/release_applications_test.exs, apps/alchemy_core/test/plugin_test_config_test.exs, apps/alchemy_core/test/readme_telnet_defaults_test.exs, apps/alchemy_telnet/test/telnet_default_boot_test.exs, apps/alchemy_telnet/test/support/notify_collector.ex, apps/alchemy_telnet/test/support/test_peer.ex
 **Covers:** S1, S2, S3, S4
 
 Add tests only. Do not edit `mix.exs`, `config/**`, `README.md`, `tcp_listener.ex`, or `apps/alchemy_telnet/lib/**`.
@@ -252,9 +302,9 @@ Also assert the opening runtime bullet contains `config :alchemy_runtime, :plugi
 1. Assert `config/config.exs` contains the same three snippets as S3.
 2. Read `mud_port` with `Application.fetch_env!(:alchemy_core, :mud_port)` and assert it equals `String.to_integer(System.fetch_env!("MUD_PORT"))`. Precheck by binding and closing that port, as `telnet_live_boot_test.exs` does.
 3. In-process, `AlchemyCore.TestPipeline.open/2` with `handlers: [{AlchemyTelnet.Handler, offer: [{:will, 3}, {:will, 0}], notify: self()}]`. The first bytes are exactly `<<255, 251, 3, 255, 251, 0>>`. Then send `<<255, 253, 3>>` and assert no further bytes within 200 ms and `assert_receive {:alchemy_telnet, :negotiated, {:do, 3}, {:yes, :empty}}`. Then send `<<255, 253, 0>>` and assert the same for `{:do, 0}`.
-4. `AlchemyTelnet.TestPeer.with_live_peer/2` with the listener override `port: mud_port` and `connection: [protocol_handlers: [:telnet_baseline], handlers: [%{module: AlchemyTelnet.Handler, offer: [{:will, 3}, {:will, 0}], notify: self()}]]`. Assert `{:ok, _}` and a listener pid. Over `:gen_tcp` to `127.0.0.1` on `mud_port`, assert the same six bytes, the same silence after each client `DO`, and the same two notify messages (A1). Close the socket in an `after` inside the callback. `TestPeer` already stops the peer.
+4. `AlchemyTelnet.TestPeer.with_collected_peer/2` with the listener override `port: mud_port` and `connection: [protocol_handlers: [:telnet_baseline], handlers: [%{module: AlchemyTelnet.Handler, offer: [{:will, 3}, {:will, 0}]}]]`. The helper starts `NotifyCollector` on the peer and sets `notify:` before `ensure_all_started`, as specified in the collector decision. Do not pass `notify: self()`. Assert `{:ok, _}` and a listener pid. Over `:gen_tcp` to `127.0.0.1` on `mud_port`, assert the same six bytes and the same silence after each client `DO`. Then assert `:peer.call(peer, AlchemyTelnet.NotifyCollector, :messages, [collector])` equals `[{:alchemy_telnet, :negotiated, {:do, 3}, {:yes, :empty}}, {:alchemy_telnet, :negotiated, {:do, 0}, {:yes, :empty}}]`. Close the socket in an `after` inside the callback. The helper stops the peer, and the collector stops with it.
 
-Step 4 fails today: the listener returns `{:duplicate_option_owner, 0, AlchemyTelnet.Handler, AlchemyTelnet.Handler}` before it binds. The source assertions fail before that. The test must configure both keys. A pipeline-only test would pass against the current handler and would not cover the listener.
+Step 4 fails today: the listener returns `{:duplicate_option_owner, 0, AlchemyTelnet.Handler, AlchemyTelnet.Handler}` before it binds. The source assertions fail before that. The test must configure both keys. A pipeline-only test would pass against the current handler and would not cover the listener. `with_live_peer/2` stays as it is; `telnet_live_boot_test.exs` keeps calling it.
 
 Finish with `MIX_ENV=test mix compile --warnings-as-errors` passing and all four new tests failing on the missing release entry, the missing config, the current README, or the duplicate owner. A compile error or a typo is not the expected failure. Do not weaken `alchemy release loads alchemy_web and keeps core and runtime permanent`.
 
@@ -266,7 +316,7 @@ Finish with `MIX_ENV=test mix compile --warnings-as-errors` passing and all four
 **Files:** mix.exs, config/config.exs, config/test.exs, apps/alchemy_core/lib/alchemy_core/tcp_listener.ex, apps/alchemy_runtime/test/release_smoke_test.exs, README.md
 **Covers:** S1, S2, S3, S4
 
-Implement the decisions above. Do not edit the four test files from Task 1, `plugin_list_test.exs`, `config/runtime.exs`, `apps/alchemy_core/mix.exs`, or `apps/alchemy_telnet/lib/**`.
+Implement the decisions above. Do not edit the four test files from Task 1, `notify_collector.ex`, `test_peer.ex`, `plugin_list_test.exs`, `config/runtime.exs`, `apps/alchemy_core/mix.exs`, or `apps/alchemy_telnet/lib/**`.
 
 - **`mix.exs`:** add `alchemy_telnet: :load` to the `alchemy` release only.
 - **`config/config.exs` and `config/test.exs`:** the snippets in the config decision, including the conditional import and the comment on the map.
@@ -292,7 +342,7 @@ Gate: S1–S4 green, `plugin_list_test.exs` green, `tcp_listener_config_test.exs
 - **Duplicate owner.** Appending the direct handler instead of merging it reproduces today's `{:duplicate_option_owner, 0, ...}` and the release listener never opens.
 - **Partial opt-out.** Removing the plugin and leaving `:telnet_baseline` fails startup closed, which is safe, but the README has to say so or operators will follow a broken recipe.
 - **Port contention.** S2 binds `MUD_PORT`, as do `telnet_live_boot_test.exs` and the runtime smoke test. S2 is `async: false` and prechecks the port. The smoke test lives in another app. Do not hard-code a fallback port.
-- **Notify across the peer (A1).** The in-process pipeline half does not prove the listener merged `notify:`. The peer half does. A missing message with the right bytes is a fixture bug.
+- **Collector timing.** `prepare_connection/1` copies handler opts when the listener starts. Creating the collector inside the callback, or pointing `notify:` at the test process, records nothing. `messages/1` has to run through `:peer.call` on the peer; calling it on the parent addresses a remote pid and hits the same gap. A wrong list with the right wire bytes is a fixture bug, and the assertions stay.
 
 ## Unresolved
 
