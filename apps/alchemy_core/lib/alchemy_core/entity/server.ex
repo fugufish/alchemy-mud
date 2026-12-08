@@ -13,10 +13,22 @@ defmodule AlchemyCore.Entity.Server do
   `children/1` takes a container's ready server pid and returns
   `AlchemyCore.EntitySupervisor.children/1` for that container. It does not
   call the server, so an entity may call it on `self()` from its callbacks.
+
+  The server keeps the entity's `AlchemyCore.Entity.Index` membership. It
+  opens a pending index context before `init/1`, seeded with the keys of a
+  `%Alchemy.Entity.Components{}` passed as `attach_data.components`, so
+  spawned entities are indexed without plugin code. Component writes made
+  through `Alchemy.Entity.Components` in this process update that context.
+  When the Branch publishes it as ready, the server registers its keys and
+  its Branch parent with the index. `terminate/2` removes its rows before
+  calling the entity's `terminate/2`; a killed server is cleaned up by the
+  index's monitor.
   """
 
   use GenServer
 
+  alias Alchemy.Entity.Components
+  alias AlchemyCore.Entity.Index
   alias AlchemyCore.EventBus.{Route, Subscription}
 
   @registry AlchemyCore.Registry
@@ -43,6 +55,8 @@ defmodule AlchemyCore.Entity.Server do
   @impl true
   def init({entity_id, module, attach_data}) do
     Process.flag(:trap_exit, true)
+    :ok = Index.enter(entity_id)
+    seed_spawned_keys(attach_data)
 
     case module.init(attach_data) do
       {:ok, entity_state} ->
@@ -51,7 +65,8 @@ defmodule AlchemyCore.Entity.Server do
            id: entity_id,
            module: module,
            entity_state: entity_state,
-           seq: 0
+           seq: 0,
+           phase: :pending
          }}
 
       {:stop, reason} ->
@@ -65,7 +80,10 @@ defmodule AlchemyCore.Entity.Server do
   @impl true
   def handle_call({:publish_ready, incarnation}, _from, state) do
     {:ok, _owner} = Registry.register(@registry, {AlchemyCore.Entity, state.id}, incarnation)
-    {:reply, :ok, state}
+    :ok = Index.track_parent(branch_parent(state.id))
+    :ok = register_index(state.id)
+    :ok = Index.mark_live()
+    {:reply, :ok, %{state | phase: :live}}
   end
 
   def handle_call({:dispatch, event}, _from, state) do
@@ -80,7 +98,51 @@ defmodule AlchemyCore.Entity.Server do
   end
 
   @impl true
-  def terminate(reason, state), do: state.module.terminate(reason, state.entity_state)
+  def handle_info({:alchemy_entity_index, :reregister}, state) do
+    if state.phase == :live, do: :ok = register_index(state.id)
+    {:noreply, state}
+  end
+
+  # Mirrors the default `use GenServer` handle_info/2 (calling `super` here is
+  # deprecated), so trapped EXITs and stray messages are logged and ignored.
+  def handle_info(msg, state) do
+    :logger.error(
+      %{
+        label: {GenServer, :no_handle_info},
+        report: %{module: __MODULE__, message: msg, name: self()}
+      },
+      %{
+        domain: [:otp, :elixir],
+        error_logger: %{tag: :error_msg},
+        report_cb: &GenServer.format_report/1
+      }
+    )
+
+    {:noreply, state}
+  end
+
+  @impl true
+  def terminate(reason, state) do
+    Index.unregister_self()
+    state.module.terminate(reason, state.entity_state)
+  end
+
+  defp seed_spawned_keys(%{components: %Components{data: data}}),
+    do: Index.track_all(Map.keys(data))
+
+  defp seed_spawned_keys(_attach_data), do: :ok
+
+  defp branch_parent(id) do
+    case Registry.lookup(@registry, {AlchemyCore.Entity.Branch, id}) do
+      [{_branch, %{parent: parent}} | _] -> parent
+      [] -> nil
+    end
+  end
+
+  defp register_index(id) do
+    {keys, parent} = Index.tracked()
+    Index.register(id, parent, keys)
+  end
 
   defp handle_event(event, state) do
     seq = state.seq + 1

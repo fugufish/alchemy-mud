@@ -1,5 +1,5 @@
 defmodule AlchemyCore.Registries do
-  @moduledoc "Registry placeholder."
+  @moduledoc "The entity registry and its in-memory membership index."
 
   use Supervisor, restart: :permanent
 
@@ -10,7 +10,8 @@ defmodule AlchemyCore.Registries do
   @impl true
   def init(_opts) do
     children = [
-      {Registry, keys: :unique, name: AlchemyCore.Registry}
+      {Registry, keys: :unique, name: AlchemyCore.Registry},
+      AlchemyCore.Entity.IndexSupervisor
     ]
 
     Supervisor.init(children, strategy: :one_for_one)
