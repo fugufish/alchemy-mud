@@ -1,5 +1,5 @@
 # Plan: Entity index and queries
-**Status:** Draft
+**Status:** Approved
 **Task:** T45 Entity index and queries (#45)
 **PRD:** GitHub issue #45@db40763f48ef874f1e05d5870ae98a427cba082f
 
