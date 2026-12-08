@@ -1,5 +1,5 @@
 # QA Plan: Protocol plugin: MLSP
-**Status:** Draft
+**Status:** Approved
 **Task:** T15 Protocol plugin: MLSP (#15)
 **PRD:** GitHub issue #15@9c7103f
 
