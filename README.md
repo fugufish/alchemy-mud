@@ -444,6 +444,39 @@ and an event claimed by an earlier handler does not reach MTTS. An idle timeout
 reports the frame through `flush/1`; a client disconnect before then does not
 report it.
 
+### MSLP
+
+The `apps/alchemy_mlsp` app provides plugin id `:mlsp`, implementing MSLP
+(Mud Server Link Protocol; the app name follows issue #15's spelling,
+"MLSP"). It registers nothing and owns no Telnet option. MSLP is off by
+default; enable it with:
+
+```elixir
+config :alchemy_runtime, :plugins, [:alchemy_mlsp]
+```
+
+It needs no `protocol_handlers` entry. `AlchemyMlsp.encode/1` accepts these
+link forms:
+
+| Link | Encoded bytes |
+| --- | --- |
+| `{:link, text}` | `ESC[4m` text `ESC[24m` |
+| `{:send, text, command}` | `ESC]68;1;SEND;` command `BEL ESC[4m` text `ESC[24m` |
+| `{:prompt, text, command}` | `ESC]68;1;PROMPT;` command `BEL ESC[4m` text `ESC[24m` |
+| `{:menu, text, [{name, command}, ...]}` | `ESC]68;1;MENU;{name}{command}...` `BEL ESC[4m` text `ESC[24m` |
+
+Here `ESC` is byte 27 and `BEL` is byte 7. Fields must be non-empty
+binaries without NUL, BEL, ESC, CR or LF. Menu names and commands also cannot
+contain `{` or `}`; menus need at least one pair. Invalid links return
+`{:error, :invalid}`.
+
+Use `AlchemyMlsp.outbound/1` in `handle_frame/2` and return its
+`{:text, bytes}` term in the callback's message list. Use
+`AlchemyMlsp.send/2` outside that callback to queue a link on a connection.
+`AlchemyMlsp.supported?/1` reads the boolean `flags.mslp` from a
+`{:mtts, result}` frame (or its result map); sending is not gated on this
+check.
+
 ### MXP (option 91)
 
 The `apps/alchemy_mxp` app provides the `:mxp` plugin and protocol-handler key.
