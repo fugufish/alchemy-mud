@@ -6,10 +6,10 @@ defmodule AlchemyWeb.Supervisor do
   The web plugin's application is only loaded, never started, so its library
   applications (Phoenix, Phoenix.PubSub, Bandit and their dependencies) are
   started here, lazily, when the plugin subtree boots. A disabled plugin
-  therefore starts nothing. `:alchemy_web` itself and anything depending on
-  `:alchemy_core` are deliberately not started from here: this runs while
-  `:alchemy_core` is still starting, and doing so would deadlock the
-  application controller.
+  therefore starts no web listener. `:alchemy_web` itself and anything
+  depending on `:alchemy_core` are deliberately not started from here: this
+  runs while `:alchemy_core` is still starting, and doing so would deadlock
+  the application controller.
   """
 
   use Supervisor

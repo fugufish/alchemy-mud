@@ -355,6 +355,27 @@ duplicate plugin IDs or `{type, key}` entries, and contract mismatches stop
 startup. Plugin child workers run under a per-plugin supervisor; exhausting
 that supervisor's restart limit stops the plugin subtree without stopping core.
 
+### Web health endpoint
+
+The `:alchemy_web` plugin serves an unauthenticated `GET /health` endpoint.
+Enable it by adding the app to the runtime plugin list in
+`config/config.exs` (then rebuild the release if using one):
+
+```elixir
+config :alchemy_runtime, :plugins, [:alchemy_web]
+```
+
+With `WEB_PORT` set to a valid port, start the application and probe it with:
+
+```sh
+curl -i "http://${WEB_BIND:-127.0.0.1}:$WEB_PORT/health"
+```
+
+The response is `200 OK`, has an `application/json` content type, and contains
+`{"status":"ok"}`. `WEB_PORT` is required even in the test environment, where
+the listener binds to an OS-assigned port instead. `WEB_BIND` defaults to
+`127.0.0.1`.
+
 ## Event bus
 
 `AlchemyCore.EventBus` routes an in-memory `Alchemy.Event` envelope to sync
@@ -877,8 +898,9 @@ MIX_ENV=prod mix release
 _build/prod/rel/alchemy/bin/alchemy start
 ```
 
-The release needs `DB_PORT` in its environment and connects to `alchemy_dev`
-unless `POSTGRES_DB` is set. It also accepts `DB_HOST`, `POSTGRES_USER`, and
+The release needs `DB_PORT`, `MUD_PORT`, and `WEB_PORT` in its environment;
+`WEB_BIND` is optional and defaults to `127.0.0.1`. It connects to `alchemy_dev`
+unless `POSTGRES_DB` is set, and also accepts `DB_HOST`, `POSTGRES_USER`, and
 `POSTGRES_PASSWORD` as described above.
 
 ## Notifier queue
