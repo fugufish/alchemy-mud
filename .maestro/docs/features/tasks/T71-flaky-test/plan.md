@@ -10,7 +10,7 @@ Source of truth: `qa-plan.md`, approved at `b5b7b03` (AC1–AC3, S1–S5). There
 **Scope.** A production fix in `AlchemyCore.EventBus.route_pid/1` (`apps/alchemy_core/lib/alchemy_core/event_bus.ex`), plus one new deterministic regression test file.
 
 Out of scope:
-- any edit to `apps/alchemy_core/test/tick_scheduler_crash_isolation_test.exs`. The flaky test must pass **unmodified**, which settles S4 by construction;
+- any edit to `apps/alchemy_core/test/tick_scheduler_crash_isolation_test.exs` other than Task 1's **additive** S4 assertions. No existing line in that file, assertion or timeout, may change or be removed;
 - `AlchemyCore.EventBus.Route`, `AlchemyCore.TickScheduler`, `TickScheduler.SystemSubscription` and the documented "a failed or timed-out tick is not retried" contract;
 - entity routes (`call({:entity, id}, …)` / `cast({:entity, id}, …)`), which use `EntitySupervisor.whereis/1`, not `route_pid/1`;
 - longer timeouts, sleeps, or filtering of the `:tick_telemetry` flood (QA risk areas).
@@ -64,7 +64,7 @@ Rejected:
 - At most one `start_route/1` per `route_pid/1` call; no loops.
 - A live registered route is used as before. Ordinary dispatch adds only one `Process.alive?/1` check.
 - `{:error, {:route_down, reason}}` is still returned for a route that dies during a call, or one that cannot be started.
-- The five assertions in `tick_scheduler_crash_isolation_test.exs` "S6 a system that kills its route worker is isolated too" stay byte-for-byte unchanged (S4).
+- In `tick_scheduler_crash_isolation_test.exs` "S6 a system that kills its route worker is isolated too", every existing line, assertion and timeout stays unchanged. Task 1 only adds lines, so that the test covers every guarantee S4 lists (S4).
 
 ### Commands and setup
 
@@ -72,16 +72,16 @@ From the umbrella root, with `DB_PORT` read from `.env.worktree` (the test helpe
 
 ## Waves
 
-1. Task 1 writes the deterministic regression test, which fails on current code, and records the S1/S2/S3/S5 baseline.
+1. Task 1 writes the deterministic regression test, which fails on current code, adds the missing S4 assertions to the flaky test, and records the S1/S2/S3/S5 baseline.
 2. Task 2 applies the `route_pid/1` fix and runs every scenario green.
 
-### Task 1. Write the stale-registry regression test and record the baseline
+### Task 1. Write the stale-registry regression test, add the S4 assertions, and record the baseline
 **Role:** dev
 **Tier:** pool
 **Wave:** 1
 **Depends on:** none
-**Files:** apps/alchemy_core/test/event_bus_stale_route_test.exs
-**Covers:** S1, S2, S3, S5
+**Files:** apps/alchemy_core/test/event_bus_stale_route_test.exs, apps/alchemy_core/test/tick_scheduler_crash_isolation_test.exs
+**Covers:** S1, S2, S3, S4, S5
 
 Create `apps/alchemy_core/test/event_bus_stale_route_test.exs` (`use ExUnit.Case, async: false`). It forces the stale-registry window deterministically:
 
@@ -92,7 +92,16 @@ Create `apps/alchemy_core/test/event_bus_stale_route_test.exs` (`use ExUnit.Case
 5. Kill `old` and wait for its `:DOWN` via a monitor. Assert `Route.whereis({:topic, topic}) == old`; this precondition proves the window is open.
 6. **Test A (`dispatch/2`):** assert `{:ok, _event, [_]} = EventBus.dispatch(event 2)` and `assert_received {:handled, 2}`. Assert `Route.whereis({:topic, topic})` is a live pid other than `old`.
 7. **Test B (`emit/1`):** the same setup through `emit/1`. Assert `{:ok, _}` and `assert_receive {:handled, 2}, 1_000`.
-8. After resume, dispatch event 3 and assert it succeeds through the same new pid (`Route.whereis/1` unchanged by the late cleanup).
+8. After `:sys.resume(partition)`, call `:sys.get_state(partition)` as a barrier. It is a synchronous system message, so it returns only after the partition has handled every message queued ahead of it, including the old pid's `:EXIT`. Only then assert `Route.whereis({:topic, topic})` is still the new pid, so the late cleanup did not remove it. Then dispatch event 3 and assert it succeeds through that same pid. Without the barrier the assertion could pass merely because the cleanup has not run yet.
+
+**S4 assertions (additive only).** In `tick_scheduler_crash_isolation_test.exs`, in "S6 a system that kills its route worker is isolated too", two S4 guarantees are not asserted today: "the healthy system never fails" and "exactly one killer failure, for tick 2". Immediately after the existing `assert_receive {:tick_telemetry, _pid, @failed, %{count: 1}, %{system_id: ^killer, tick_number: 2}}`, and before the existing `assert Process.alive?(scheduler)`, insert:
+
+```elixir
+refute_received {:tick_telemetry, _pid, @failed, _, %{system_id: ^healthy}}
+assert Sched.drain_system_events(@failed, killer) == []
+```
+
+This mirrors the sibling test "S6 a raising system …". `drain_system_events/2` (`test/support/tick_clock.ex:303`) collects only already-delivered events, with `after 0`. Every tick has already been through `await_completion`, so all failure telemetry for ticks 1–5 is in the mailbox by then. Change nothing else in the file: no existing assertion, timeout, loop bound or helper call. `git diff` on that file must show only `+` lines. The additions pass on current code whenever the race is not hit, and they must stay green after Task 2.
 
 On current code, Test A fails with `{:error, {:route_down, :noproc}}` and Test B fails on the missing `{:handled, 2}`. Confirm both fail for exactly those reasons.
 
@@ -119,13 +128,17 @@ Verify, in order:
 2. S1 and S2 pass at the stated counts with zero failures.
 3. S3: 20 full-suite repetitions with zero failures.
 4. S5: `mix test` exits `0`.
-5. S4: `git diff 07b36a1 -- apps/alchemy_core/test/tick_scheduler_crash_isolation_test.exs` is empty.
+5. S4: `git diff 07b36a1 -- apps/alchemy_core/test/tick_scheduler_crash_isolation_test.exs` shows additions only. It must contain exactly Task 1's `refute_received` and `drain_system_events` lines and no `-` lines. Re-read the test and confirm it asserts every S4 guarantee:
+   - exactly one killer `[:system, :failed]`, with `tick_number: 2`;
+   - no healthy failure;
+   - the scheduler stays alive;
+   - killer ticks 3–5 are received.
 
 Record each command's result in the task note.
 
 ## Risks
 
-- **A suspended Registry partition in a test affects the whole app.** `Registry.register/3` and `lookup/2` do not call the partition, so other registrations keep working while it is suspended, and queued `:EXIT`s are processed on resume. The `try … after` resume and `async: false` are mandatory.
+- **A suspended Registry partition in a test affects the whole app.** `Registry.register/3` and `lookup/2` do not call the partition, so other registrations keep working while it is suspended, and queued `:EXIT`s are processed on resume. The `try … after` resume, the `:sys.get_state/1` barrier after it, and `async: false` are mandatory.
 - **Stale-dead check, not a liveness guarantee.** A route can still die between the check and the call. That is reported as `route_down`, as before; it is a genuine mid-dispatch failure, not this bug.
 - **Flakiness is load-dependent.** S1–S3 raise confidence; the deterministic regression test is the proof that the specific window is closed. If #71 recurs after this lands, re-open rather than assume a new cause (QA risk areas).
 
