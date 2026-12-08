@@ -246,11 +246,32 @@ result of `new/0` in handler state, use `request/4` for local offers and
 `inbound/3` for peer verbs, and use `timeout/3` for core timeout events. The
 helper tracks each `{side, option}` independently and implements RFC 1143's
 `:no`, `:yes`, `:wantno`, and `:wantyes` states plus the `:empty`/`:opposite`
-queue. Core has no persistent `:wantno` state: after a callback produces
-`:wantno`, settle it in that same callback by feeding `DONT` for `:us` or
-`WONT` for `:him` through `inbound/3`. Do this after a disable request and when
-a crossed offer transitions to `:wantno`; a queued opposite enable is emitted
-by that transition.
+queue. When a handler emits `WONT` or `DONT` for a side that was `:yes` at the
+start of its output batch, core also enters `:wantno` and forwards the peer's
+real `DONT` or `WONT` to the owner. Pass that event to `inbound/3`; do not feed
+a synthetic confirmation. A queued opposite enable is emitted then. Other code
+can ask an option's owner to negotiate with
+`AlchemyCore.Connection.request_option/3`, which delivers
+`{:request, verb, option}` to the owner's `negotiate/2`.
+
+### ECHO option
+
+`apps/alchemy_echo` registers `:echo` (option 1) as an opt-in protocol plugin.
+Add `:alchemy_echo` to `config :alchemy_runtime, :plugins` and `:echo` to
+`connection: [protocol_handlers: [:telnet_baseline, :echo]]`.
+
+For a password or login prompt, a session returns `AlchemyEcho.suppress()`
+ahead of the prompt, as in `[AlchemyEcho.suppress(), {:prompt, "Password: "}]`,
+to stop client local echo, then returns `[AlchemyEcho.restore(), ...]` once the
+secret is read. Session callbacks run inside the connection, so they use these
+message forms, which are queued in order with the messages around them. Code
+outside the connection calls `AlchemyEcho.suppress/1` and
+`AlchemyEcho.restore/1` with a connection pid; they return `:ok | {:error,
+:invalid_request | :unowned_option | :slow_client | :closed | :in_connection}`
+(`:ok` means the request was applied, not that the peer agreed;
+`:in_connection` means the caller is the connection itself). ECHO state is per
+connection and disappears on close; restore stays pending (`:wantno`) until the
+client confirms, and no input is logged.
 
 Outbound base NVT text encoding sends a bare carriage return as `CR NUL`,
 keeps an existing `CR LF` pair unchanged, converts a bare line feed to
@@ -458,6 +479,39 @@ sees after `quiet_ms` expires. Negotiation verbs do not close the quiet window,
 and an event claimed by an earlier handler does not reach MTTS. An idle timeout
 reports the frame through `flush/1`; a client disconnect before then does not
 report it.
+
+### MSLP
+
+The `apps/alchemy_mlsp` app provides plugin id `:mlsp`, implementing MSLP
+(Mud Server Link Protocol; the app name follows issue #15's spelling,
+"MLSP"). It registers nothing and owns no Telnet option. MSLP is off by
+default; enable it with:
+
+```elixir
+config :alchemy_runtime, :plugins, [:alchemy_mlsp]
+```
+
+It needs no `protocol_handlers` entry. `AlchemyMlsp.encode/1` accepts these
+link forms:
+
+| Link | Encoded bytes |
+| --- | --- |
+| `{:link, text}` | `ESC[4m` text `ESC[24m` |
+| `{:send, text, command}` | `ESC]68;1;SEND;` command `BEL ESC[4m` text `ESC[24m` |
+| `{:prompt, text, command}` | `ESC]68;1;PROMPT;` command `BEL ESC[4m` text `ESC[24m` |
+| `{:menu, text, [{name, command}, ...]}` | `ESC]68;1;MENU;{name}{command}...` `BEL ESC[4m` text `ESC[24m` |
+
+Here `ESC` is byte 27 and `BEL` is byte 7. Fields must be non-empty
+binaries without NUL, BEL, ESC, CR or LF. Menu names and commands also cannot
+contain `{` or `}`; menus need at least one pair. Invalid links return
+`{:error, :invalid}`.
+
+Use `AlchemyMlsp.outbound/1` in `handle_frame/2` and return its
+`{:text, bytes}` term in the callback's message list. Use
+`AlchemyMlsp.send/2` outside that callback to queue a link on a connection.
+`AlchemyMlsp.supported?/1` reads the boolean `flags.mslp` from a
+`{:mtts, result}` frame (or its result map); sending is not gated on this
+check.
 
 ### MXP (option 91)
 
