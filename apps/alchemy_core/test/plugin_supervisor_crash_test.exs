@@ -40,4 +40,23 @@ defmodule AlchemyCore.PluginSupervisorCrashTest do
       assert listener == nil
     end)
   end
+
+  # S8: AlchemyWeb.Supervisor itself (not a grandchild) is killed more than
+  # three times within five seconds, exhausting the unchanged outer
+  # PluginWorkerSupervisor restart budget (max_restarts: 3, max_seconds: 5).
+  # That shuts the temporary web subtree down and drops it from
+  # AlchemyCore.PluginSupervisor's children, while core TCP stays alive.
+  test "S8: repeated kills of AlchemyWeb.Supervisor itself exhaust the plugin worker budget" do
+    TestPluginStartup.with_web_peer([], fn peer, result ->
+      assert {:ok, _started} = result
+
+      observation =
+        :peer.call(peer, TestPluginStartup, :observe_web_supervisor_crash, [4], 15_000)
+
+      assert observation.down == {:down, :shutdown}
+      assert observation.children == []
+      assert observation.listener_alive
+      assert observation.tcp_connect
+    end)
+  end
 end

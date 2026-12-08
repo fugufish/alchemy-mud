@@ -1,11 +1,25 @@
 defmodule AlchemyWeb.NoSocketTest do
-  # S2: with alchemy_core already started, starting alchemy_web opens no listener.
+  # S11: with the committed `config :alchemy_runtime, :plugins, []` left
+  # unmodified, the ordinary (non-peer) suite boot starts no plugin child,
+  # no AlchemyWeb.Supervisor, and opens no listening socket for WEB_PORT.
   use ExUnit.Case, async: false
 
   setup do
-    on_exit(fn -> Application.stop(:alchemy_web) end)
+    started_phoenix? = :phoenix in started_apps()
+    started_bandit? = :bandit in started_apps()
+    started_jason? = :jason in started_apps()
+
+    on_exit(fn ->
+      Application.stop(:alchemy_web)
+      unless started_jason?, do: Application.stop(:jason)
+      unless started_bandit?, do: Application.stop(:bandit)
+      unless started_phoenix?, do: Application.stop(:phoenix)
+    end)
+
     :ok
   end
+
+  defp started_apps, do: Enum.map(Application.started_applications(), &elem(&1, 0))
 
   test "starting alchemy_web opens no listening socket" do
     assert {:ok, _} = Application.ensure_all_started(:alchemy_core)
@@ -23,6 +37,20 @@ defmodule AlchemyWeb.NoSocketTest do
     before only: #{inspect(MapSet.to_list(only_before))}
     after only: #{inspect(MapSet.to_list(only_after))}
     """
+  end
+
+  test "S11: the suite's own plugin supervisor has no children and no named web supervisor" do
+    assert {:ok, _} = Application.ensure_all_started(:alchemy_core)
+
+    assert Supervisor.which_children(AlchemyCore.PluginSupervisor) == []
+    assert Process.whereis(Module.concat(["AlchemyWeb", "Supervisor"])) == nil
+
+    before = listening_sockets()
+    assert {:ok, _} = Application.ensure_all_started(:alchemy_web)
+    after_set = listening_sockets()
+
+    assert MapSet.equal?(before, after_set),
+           "expected no new listening socket from starting :alchemy_web under the suite's committed empty plugin list"
   end
 
   defp listening_sockets do
