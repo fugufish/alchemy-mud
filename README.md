@@ -218,6 +218,86 @@ keeps an existing `CR LF` pair unchanged, converts a bare line feed to
 `AlchemyCore.Telnet.Encoder.escape/1`; it applies to text output independently
 of negotiation state.
 
+### End of Record (EOR)
+
+The `apps/alchemy_eor` app is the `:eor` plugin. It registers the `:eor`
+protocol handler, which owns END-OF-RECORD (option 25). It is not enabled by
+default. Add the plugin app to the runtime plugin list and its registration key
+to the listener's protocol handlers:
+
+```elixir
+config :alchemy_runtime, :plugins, [:alchemy_eor]
+
+config :alchemy_core, AlchemyCore.TcpListener,
+  connection: [protocol_handlers: [:eor]]
+```
+
+`:alchemy_eor` depends on `:alchemy_telnet`, and `:alchemy_telnet` must be on
+the code path because the handler tracks option 25 with
+`AlchemyTelnet.QMethod`. Core does not depend on `:alchemy_eor`. The listener
+port still comes from `MUD_PORT`.
+
+When a connection starts, the server offers `WILL 25`. A client's `DO 25`
+accepts the offer, and a duplicate `DO 25` gets no reply. Once option 25 is
+accepted, `DONT 25` disables it and gets one `WONT 25`. A `DONT 25` that
+refuses the pending offer gets no reply. The server never asks the client to
+enable EOR: it refuses an unsolicited `WILL 25` with `DONT 25`, and ignores
+`WONT 25` while the client's side is already off. An unanswered offer times out
+after `negotiation_timeout_ms` and leaves the option off.
+
+Sessions mark prompts by returning `{:prompt, iodata}`. Without a claiming
+handler, a prompt gets the same NVT encoding as `{:text, iodata}`. When the
+server's side of option 25 is enabled, the EOR handler claims the prompt and
+appends `IAC EOR` (`255, 239`) after that encoding. A prompt sent before the
+client accepts, or after it disables the option, gets no marker. `{:text, _}`
+output never gets one. The first handler to claim a message wins, so a handler
+listed before `:eor` that claims `{:prompt, _}` prevents the marker.
+
+`AlchemyEor.Handler.request_offer/1` returns `{:will, 25}` as negotiation
+output after a refusal or disable; it returns no output while the option is on
+or an offer is pending. A caller with the negotiation state can emit that
+output with `AlchemyCore.Connection.Negotiation.emit/2`. The running connection
+has no renegotiation entry point. An inbound `IAC EOR` from the client stays a
+core `{:command, 239}` event and does not change the state of option 25.
+
+### NAWS (option 31)
+
+The `apps/alchemy_naws` app provides the `:naws` plugin, which registers the
+`:naws` protocol handler for option 31 (NAWS) only. It is off by default. Add
+the app to the runtime plugin list and its registration key to the listener's
+protocol handlers; it can sit beside `:telnet_baseline`:
+
+```elixir
+config :alchemy_runtime, :plugins, [:alchemy_naws, :alchemy_telnet]
+
+config :alchemy_core, AlchemyCore.TcpListener,
+  connection: [protocol_handlers: [:naws, :telnet_baseline]]
+```
+
+At connection startup, the handler sends `IAC DO 31` to ask the client to
+enable NAWS. It accepts `WILL 31`; a repeated `WILL 31` gets no additional
+reply. `WONT 31` leaves the option off and produces no window frame. A client
+`DO 31` is refused with `WONT 31`, since the server has no window to report.
+
+After the client enables NAWS, it can send `IAC SB 31`, four dimension bytes,
+and `IAC SE`. Width and height are unsigned 16-bit values in network byte
+order. The core Telnet parser removes doubled `IAC` bytes from the body before
+the plugin receives it; the handler does not unescape them again. Each valid
+body becomes one session frame:
+
+```elixir
+{:naws, %{width: width, height: height}}
+```
+
+A zero dimension is reported as `:unknown`; nonzero dimensions remain in
+`1..65535`. A short or long body, an aborted subnegotiation, or a body received
+before `WILL 31` produces no frame and leaves the connection open.
+
+For direct handler configuration, `notify: pid` sends
+`{:alchemy_naws, :negotiated, event, {state, queue}}` after an owned
+negotiation event. The plugin uses `AlchemyTelnet.QMethod` for negotiation and
+does not change core Telnet parsing.
+
 ## Plugins
 
 Configure plugins as an explicit list of OTP application atoms. Each

@@ -50,6 +50,9 @@ defmodule AlchemyCore.Connection do
   @doc """
   Encodes `message` and queues it for the client.
 
+  An unclaimed `{:text, iodata}` or `{:prompt, iodata}` is NVT-encoded. Any
+  other unclaimed message is dropped.
+
   Returns `{:error, :slow_client}` when this push overflowed the output queue
   (the connection then stops), or `{:error, :closed}` when the connection is
   gone.
@@ -376,6 +379,9 @@ defmodule AlchemyCore.Connection do
          %{state | handlers: List.replace_at(state.handlers, index, {module, handler_state})}}
 
       {nil, {:text, text}} ->
+        {Encoder.escape(text), state}
+
+      {nil, {:prompt, text}} ->
         {Encoder.escape(text), state}
 
       {nil, _} ->
