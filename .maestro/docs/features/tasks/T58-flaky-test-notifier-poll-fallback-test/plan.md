@@ -1,5 +1,5 @@
 # Plan: Deterministic notifier poll fallback test
-**Status:** Draft
+**Status:** Approved
 **Task:** T58 flaky-test-notifier-poll-fallback-test (#58)
 **PRD:** GitHub issue #58 (task brief and acceptance criteria)@07b36a1
 
