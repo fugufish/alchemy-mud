@@ -138,6 +138,10 @@ config :alchemy_core, AlchemyCore.TcpListener,
   connection: [protocol_handlers: [:telnet]]
 ```
 
+This replaces the `protocol_handlers` list only. The default `handlers:` entry
+stays, so `AlchemyTelnet.Handler` is still appended and claims options 0, 3,
+and 6. The custom handler must not claim those options.
+
 Each handler owns the option codes returned by `options/0`; codes must be
 unique among active handlers. `init/1` and `negotiate/2` return negotiation
 output. An offer arms an independent `negotiation_timeout_ms` timer (5 seconds
@@ -488,7 +492,7 @@ The `apps/alchemy_mlsp` app provides plugin id `:mlsp`, implementing MSLP
 default; enable it with:
 
 ```elixir
-config :alchemy_runtime, :plugins, [:alchemy_mlsp]
+config :alchemy_runtime, :plugins, [:alchemy_mlsp, :alchemy_telnet]
 ```
 
 It needs no `protocol_handlers` entry. `AlchemyMlsp.encode/1` accepts these
