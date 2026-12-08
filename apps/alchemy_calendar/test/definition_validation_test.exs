@@ -148,12 +148,35 @@ defmodule AlchemyCalendar.DefinitionValidationTest do
     assert get(" w-pad ", 1).id == padded.id
     assert get("w-pad", 1) == nil
 
-    for invalid <- ["   ", String.duplicate("x", 256), <<0xFF>>] do
+    for invalid <- ["   ", String.duplicate("x", 256), <<0xFF>>, <<0>>, "w" <> <<0>> <> "x"] do
       assert {:error, %Ecto.Changeset{} = changeset} = create(invalid, attrs)
       assert Map.has_key?(CalendarFixtures.errors_on(changeset), :world_id)
     end
 
+    assert get(<<0>>, 1) == nil
+    assert get("w" <> <<0>> <> "x", 1) == nil
     assert CalendarFixtures.revision_count() == 1
+  end
+
+  test "rejects names PostgreSQL text cannot store (NUL byte, invalid UTF-8) as changeset errors" do
+    attrs = CalendarFixtures.valid_attrs()
+
+    for bad <- ["Fr" <> <<0>> <> "ost", <<0xFF>>] do
+      cases = [
+        {:months, 0, %{attrs | months: [{bad, 3}, {"Thaw", 2}, {"Sun", 4}]}},
+        {:weekdays, 1, %{attrs | weekdays: ["One", bad, "Three", "Four"]}},
+        {:seasons, 0, %{attrs | seasons: [{bad, 1, 3}, {"Warm", 4, 7}, {"Cold", 8, 9}]}},
+        {:holidays, 0, %{attrs | holidays: [{bad, 3, 2}]}}
+      ]
+
+      for {field, index, invalid_attrs} <- cases do
+        assert {:error, %Ecto.Changeset{} = changeset} = create("w-bad-text", invalid_attrs)
+        assert {"is invalid", opts} = changeset.errors[field]
+        assert opts[:index] == index
+      end
+    end
+
+    assert CalendarFixtures.revision_count() == 0
   end
 
   test "a concurrent duplicate revision is a changeset error from the unique index" do

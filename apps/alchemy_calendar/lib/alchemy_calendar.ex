@@ -146,7 +146,7 @@ defmodule AlchemyCalendar do
   """
   @spec get_revision(term(), term()) :: Definition.t() | nil
   def get_revision(world_id, revision) when is_binary(world_id) and is_integer(revision) do
-    if String.valid?(world_id) do
+    if storable_text?(world_id) do
       Definition
       |> where([d], d.world_id == ^world_id and d.revision == ^revision)
       |> Repo.one()
@@ -197,7 +197,7 @@ defmodule AlchemyCalendar do
 
   defp put_world_id(changeset, world_id) do
     cond do
-      not is_binary(world_id) or not String.valid?(world_id) ->
+      not storable_text?(world_id) ->
         add_error(changeset, :world_id, "is invalid")
 
       byte_size(world_id) > 255 ->
@@ -288,6 +288,9 @@ defmodule AlchemyCalendar do
   defp validate_month_values(changeset, months) do
     Enum.reduce(Enum.with_index(months), changeset, fn {month, index}, changeset ->
       cond do
+        not storable_text?(month.name) ->
+          add_error(changeset, :months, "is invalid", index: index, field: :name)
+
         blank?(month.name) ->
           add_error(changeset, :months, "can't be blank", index: index, field: :name)
 
@@ -338,7 +341,7 @@ defmodule AlchemyCalendar do
     {names, errors} =
       Enum.reduce(Enum.with_index(weekdays), {[], []}, fn {name, index}, {names, errors} ->
         cond do
-          not is_binary(name) ->
+          not storable_text?(name) ->
             {names, [{index, "is invalid"} | errors]}
 
           blank?(name) ->
@@ -634,10 +637,17 @@ defmodule AlchemyCalendar do
 
   defp validate_names(changeset, entries, field, name_field) do
     Enum.reduce(Enum.with_index(entries), changeset, fn {entry, index}, changeset ->
-      if blank?(Map.get(entry, name_field)) do
-        add_error(changeset, field, "can't be blank", index: index, field: name_field)
-      else
-        changeset
+      name = Map.get(entry, name_field)
+
+      cond do
+        not storable_text?(name) ->
+          add_error(changeset, field, "is invalid", index: index, field: name_field)
+
+        blank?(name) ->
+          add_error(changeset, field, "can't be blank", index: index, field: name_field)
+
+        true ->
+          changeset
       end
     end)
   end
@@ -782,7 +792,13 @@ defmodule AlchemyCalendar do
   defp error?(changeset, field), do: Keyword.has_key?(changeset.errors, field)
 
   defp blank?(value) when is_binary(value), do: String.trim(value) == ""
-  defp blank?(_value), do: true
+
+  # PostgreSQL `text` rejects invalid UTF-8 and the NUL byte, so both must be
+  # changeset errors rather than database exceptions.
+  defp storable_text?(value) when is_binary(value),
+    do: String.valid?(value) and not String.contains?(value, <<0>>)
+
+  defp storable_text?(_value), do: false
 
   defp hydrate_row(nil), do: nil
   defp hydrate_row(row), do: Definition.hydrate(row)
