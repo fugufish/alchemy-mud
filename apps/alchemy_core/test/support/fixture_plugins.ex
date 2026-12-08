@@ -44,6 +44,7 @@ defmodule AlchemyCore.TestFixtures do
     entity_bad_name: AlchemyCore.TestFixtures.EntityBadName,
     entity_wrong_owner: AlchemyCore.TestFixtures.EntityWrongOwner,
     entity_no_callbacks: AlchemyCore.TestFixtures.EntityNoCallbacks,
+    entity_non_atom_module: AlchemyCore.TestFixtures.EntityNonAtomModule,
     entity_missing_terminate: AlchemyCore.TestFixtures.EntityMissingTerminate,
     entity_bad_metadata: AlchemyCore.TestFixtures.EntityBadMetadata,
     entity_bad_persistence: AlchemyCore.TestFixtures.EntityBadPersistence,
@@ -55,6 +56,7 @@ defmodule AlchemyCore.TestFixtures do
     entity_cross_ref: AlchemyCore.TestFixtures.EntityCrossRef,
     component_provider: AlchemyCore.TestFixtures.ComponentProvider,
     component_no_callbacks: AlchemyCore.TestFixtures.ComponentNoCallbacks,
+    component_non_atom_module: AlchemyCore.TestFixtures.ComponentNonAtomModule,
     component_key_mismatch: AlchemyCore.TestFixtures.ComponentKeyMismatch,
     component_raising: AlchemyCore.TestFixtures.ComponentRaising,
     component_dup_a: AlchemyCore.TestFixtures.ComponentDupA,
@@ -689,6 +691,17 @@ defmodule AlchemyCore.TestFixtures do
         )
   end
 
+  defmodule EntityNonAtomModule do
+    def manifest,
+      do:
+        AlchemyCore.TestFixtures.entity_type_plugin(
+          :entity_non_atom_module,
+          {:entity_non_atom_module, :thing},
+          "not_a_module",
+          %{persistence: :transient}
+        )
+  end
+
   defmodule EntityMissingTerminate do
     def manifest,
       do:
@@ -812,6 +825,20 @@ defmodule AlchemyCore.TestFixtures do
               :component_no_callbacks,
               :hollow,
               AlchemyCore.FixtureEntities.MissingAll
+            )
+          ]
+        )
+  end
+
+  defmodule ComponentNonAtomModule do
+    def manifest,
+      do:
+        AlchemyCore.TestFixtures.manifest(:component_non_atom_module,
+          registrations: [
+            AlchemyCore.TestFixtures.component_registration(
+              :component_non_atom_module,
+              :hollow,
+              "not_a_module"
             )
           ]
         )

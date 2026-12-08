@@ -35,6 +35,11 @@ defmodule AlchemyCore.ComponentRegistrationTest do
     end)
   end
 
+  test "a component with a non-atom module reports its plugin and key" do
+    assert {:invalid_module, "not_a_module"} =
+             assert_invalid_component(:component_non_atom_module, :hollow)
+  end
+
   test "S9 a component key must equal its module's key/0" do
     assert_invalid_component(:component_key_mismatch, :not_health)
   end

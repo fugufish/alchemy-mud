@@ -374,6 +374,22 @@ defmodule AlchemyCore.PluginLoader do
            nil
          )}
 
+      registration.type == :entity_types and not valid_id?(registration.module) ->
+        {:error,
+         error(
+           {:invalid_entity_type, {:invalid_module, registration.module}},
+           [manifest.id],
+           registration.key
+         )}
+
+      registration.type == :components and not valid_id?(registration.module) ->
+        {:error,
+         error(
+           {:invalid_component, {:invalid_module, registration.module}},
+           [manifest.id],
+           registration.key
+         )}
+
       not valid_id?(registration.module) ->
         {:error, error({:malformed_registration, :module}, [manifest.id], nil)}
 

@@ -76,6 +76,16 @@ defmodule AlchemyCore.EntityTypeRegistrationTest do
              assert_invalid_entity_type(:entity_missing_terminate, key)
   end
 
+  test "an entity type with a non-atom module reports its plugin and key" do
+    key = {:entity_non_atom_module, :thing}
+
+    assert {:invalid_module, "not_a_module"} =
+             assert_invalid_entity_type(:entity_non_atom_module, key)
+
+    assert {:error, error} = load([:entity_non_atom_module])
+    assert Exception.message(error) =~ inspect(key)
+  end
+
   test "S4 entity type metadata with an unknown key is rejected" do
     key = {:entity_bad_metadata, :thing}
 
