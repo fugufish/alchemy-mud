@@ -55,7 +55,7 @@ defmodule AlchemyMxp.Handler do
   @impl true
   def encode({:mxp, mode, segments}, %{q: q} = state)
       when mode in [:open, :secure, :locked, :reset] and is_list(segments) do
-    if Enum.all?(segments, &valid_segment?/1) do
+    if proper_list?(segments) and Enum.all?(segments, &valid_segment?/1) do
       active? = match?({:yes, _}, QMethod.state(q, :us, @option))
       bytes = Output.render(mode, segments, active?)
       {:ok, Encoder.escape(bytes), state}
@@ -65,6 +65,10 @@ defmodule AlchemyMxp.Handler do
   end
 
   def encode(_message, _state), do: :pass
+
+  defp proper_list?([]), do: true
+  defp proper_list?([_head | tail]), do: proper_list?(tail)
+  defp proper_list?(_term), do: false
 
   defp valid_segment?({kind, value}) when kind in [:markup, :text] and is_binary(value),
     do: true

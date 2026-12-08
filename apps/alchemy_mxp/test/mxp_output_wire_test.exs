@@ -102,6 +102,7 @@ defmodule AlchemyMxp.OutputWireTest do
     assert {:ok, _iodata, ^state} = Handler.encode({:mxp, :open, [{:text, "a"}]}, state)
     assert :pass = Handler.encode({:mxp, :bogus, []}, state)
     assert :pass = Handler.encode({:mxp, :open, "segments"}, state)
+    assert :pass = Handler.encode({:mxp, :open, [{:text, "a"} | :x]}, state)
     assert :pass = Handler.encode({:mxp, :open, [{:nope, "x"}]}, state)
     assert :pass = Handler.encode({:mxp, :open, [{:text, :not_binary}]}, state)
     assert :pass = Handler.encode({:text, "a"}, state)

@@ -10,7 +10,7 @@ defmodule AlchemyMxp.SessionStateTest do
 
     offered = wantyes()
 
-    assert {:ok, offered, [{:subnegotiation, 91, <<>>}], [{:mxp, :active}]} =
+    assert {:ok, _offered, [{:subnegotiation, 91, <<>>}], [{:mxp, :active}]} =
              Handler.negotiate({:do, 91}, offered)
 
     refused = wantyes()
@@ -23,7 +23,7 @@ defmodule AlchemyMxp.SessionStateTest do
 
     enabled = yes()
 
-    assert {:ok, enabled, [{:wont, 91}], [{:mxp, :inactive}]} =
+    assert {:ok, _enabled, [{:wont, 91}], [{:mxp, :inactive}]} =
              Handler.negotiate({:dont, 91}, enabled)
 
     assert {:ok, reenabled, outs, [{:mxp, :active}]} =
