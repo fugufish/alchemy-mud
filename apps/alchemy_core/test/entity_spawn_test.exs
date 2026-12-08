@@ -187,4 +187,59 @@ defmodule AlchemyCore.EntitySpawnTest do
                spawn_entity(type_key, nil, %{}, opts)
              end)
   end
+
+  test "a durable child rejects a live transient container before writing a row", %{opts: opts} do
+    parent_id = AlchemyCore.Entity.Id.generate()
+
+    assert {:ok, _pid} =
+             EntitySupervisor.attach(
+               parent_id,
+               AlchemyCore.FixtureEntities.SpawnEntity,
+               %{id: parent_id, parent: nil, components: Components.new()},
+               container: true
+             )
+
+    on_exit(fn -> EntitySupervisor.detach(parent_id) end)
+
+    entities = count("entities")
+    branches = DynamicSupervisor.which_children(EntitySupervisor)
+
+    assert {:error, {:parent_not_persisted, ^parent_id}} =
+             spawn_entity(@valid.durable_key(), parent_id, %{health: %{hp: 10}}, opts)
+
+    assert count("entities") == entities
+    assert DynamicSupervisor.which_children(EntitySupervisor) == branches
+    assert {:ok, []} = EntitySupervisor.children(parent_id)
+  end
+
+  test "a durable child is persisted and attached under a durable container", %{opts: opts} do
+    assert {:ok, parent_id} = spawn_entity(@valid.durable_container_key(), nil, %{}, opts)
+
+    assert {:ok, child_id} =
+             spawn_entity(@valid.durable_key(), parent_id, %{health: %{hp: 10}}, opts)
+
+    assert [[^parent_id]] =
+             rows("SELECT parent_id::text FROM entities WHERE id = $1::text::uuid", child_id)
+
+    assert {:ok, [^child_id]} = EntitySupervisor.children(parent_id)
+  end
+
+  test "a transient child can attach under a transient container", %{opts: opts} do
+    parent_id = AlchemyCore.Entity.Id.generate()
+
+    assert {:ok, _pid} =
+             EntitySupervisor.attach(
+               parent_id,
+               AlchemyCore.FixtureEntities.SpawnEntity,
+               %{id: parent_id, parent: nil, components: Components.new()},
+               container: true
+             )
+
+    on_exit(fn -> EntitySupervisor.detach(parent_id) end)
+    entities = count("entities")
+
+    assert {:ok, child_id} = spawn_entity(@valid.transient_key(), parent_id, %{}, opts)
+    assert {:ok, [^child_id]} = EntitySupervisor.children(parent_id)
+    assert count("entities") == entities
+  end
 end

@@ -634,10 +634,15 @@ defmodule AlchemyCore.TestFixtures do
 
     def durable_key, do: {:entity_valid, :durable_thing}
     def transient_key, do: {:entity_valid, :transient_thing}
+    def durable_container_key, do: {:entity_valid, :durable_container}
     def durable_metadata, do: @durable
 
     def manifest do
       F.entity_type_plugin(:entity_valid, durable_key(), SpawnEntity, @durable, [
+        F.registration(:entity_types, durable_container_key(), :entity_valid, SpawnEntity, %{
+          container: true,
+          persistence: :durable
+        }),
         F.registration(:entity_types, transient_key(), :entity_valid, SpawnEntity, %{
           persistence: :transient
         }),

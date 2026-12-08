@@ -37,6 +37,11 @@ defmodule Alchemy.Entity.Spawn do
 
   A `:durable` type runs `AlchemyCore.Entity.Store.insert/2` and then
   `AlchemyCore.Entity.Store.save/2` inside one outer `repo.transaction/1`.
+  A non-nil parent must already have an `entities` row. If it does not,
+  spawn returns `{:error, {:parent_not_persisted, parent}}` before inserting
+  a row or attaching a branch. Transient spawns do not query the database for
+  their parent; they pass it directly to attach.
+
   The snapshot's components are the already-cast
   `%Alchemy.Entity.Components{}`. `save/2` writes only dirty durable
   components. If `save/2` or `AlchemyCore.EntitySupervisor.attach/4` returns
@@ -72,6 +77,7 @@ defmodule Alchemy.Entity.Spawn do
           {:unknown_entity_type, term()}
           | {:unknown_component, term(), atom()}
           | {:component_cast, atom(), term()}
+          | {:parent_not_persisted, term()}
           | term()
 
   @doc """
@@ -159,7 +165,8 @@ defmodule Alchemy.Entity.Spawn do
 
     try do
       case repo.transaction(fn ->
-             with {:ok, snapshot} <- Store.insert(repo, attrs),
+             with :ok <- ensure_persisted_parent(repo, parent),
+                  {:ok, snapshot} <- Store.insert(repo, attrs),
                   snapshot = %{snapshot | components: cast_state},
                   {:ok, _saved} <- Store.save(repo, snapshot),
                   {:ok, _pid} <- attach(snapshot.id, registration, type_key, parent, cast_state) do
@@ -178,6 +185,16 @@ defmodule Alchemy.Entity.Spawn do
       end
     after
       detach_attached(attached)
+    end
+  end
+
+  defp ensure_persisted_parent(_repo, nil), do: :ok
+
+  defp ensure_persisted_parent(repo, parent) do
+    case repo.query("SELECT 1 FROM entities WHERE id = $1::text::uuid", [parent]) do
+      {:ok, %{rows: [[1]]}} -> :ok
+      {:ok, %{rows: []}} -> {:error, {:parent_not_persisted, parent}}
+      {:error, error} -> {:error, {:db, error}}
     end
   end
 
