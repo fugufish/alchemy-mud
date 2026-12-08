@@ -30,11 +30,31 @@ Core starts one `:one_for_one` supervisor in this order:
 Implement `Alchemy.Entity` (`init/1`, `handle_event/2`, and `terminate/2`),
 then call `attach/4`; it validates the callbacks and returns only when the
 entity is ready. Those required callbacks run in the entity server. Optional
-`child_specs/1` runs in the Branch process during attach and restart to define
-the entity's supporting processes; it should not rely on `self()` or
-process-local state. Use `detach/1`, `status/1`, and `whereis/1` to manage and
-inspect attachments. The entity's first initialization and child starts
-should be fast because they block other operations on the shared entity root.
+`child_specs/1` runs in the Branch process during attach to define the entity's
+supporting processes; it should not rely on `self()` or process-local state.
+For non-container entities (root or parented), it runs again on each subtree
+restart. Containers reuse their initial specs for internal restarts. Use
+`detach/1`, `status/1`, and
+`whereis/1` to manage and inspect attachments. A root entity's first
+initialization and child starts block other operations on the shared entity
+root; a parented child's first start blocks operations on its container's
+Contents.
+
+An entity can opt into container behavior with the optional `container?/0`
+callback or `container: true` at attach time. Attach a child with
+`parent: container_id`; it gets its own entity address and Branch under the
+container's `Contents` supervisor. `EntitySupervisor.children/1` (or
+`Entity.Server.children/1` from a ready server) lists its live child IDs.
+Containers use `:rest_for_one`: a failed helper restarts it and later
+processes, a Contents failure restarts Contents and the server, and a server
+failure restarts only the server. Child give-up sends a `:child_failed` event
+to the container; parented-child restarts and give-ups also emit
+`[:alchemy, :entity, :child, :restarted]` and
+`[:alchemy, :entity, :child, :gave_up]` telemetry events. See
+[`AlchemyCore.EntitySupervisor`](apps/alchemy_core/lib/alchemy_core/entity_supervisor.ex)
+for parent attach errors and listing results, and
+[`AlchemyCore.Entity.Branch`](apps/alchemy_core/lib/alchemy_core/entity/branch.ex)
+for restart behavior and telemetry metadata.
 
 Dispatch to an entity with an event whose target is `{:entity, id}` and whose
 topic is unset. `dispatch/1,2` waits for `handle_event/2` and returns its reply
