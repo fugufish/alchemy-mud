@@ -6,6 +6,7 @@ defmodule AlchemyCore.PluginLoaderUnlistedTest do
   @types [
     :protocol_handlers,
     :entity_types,
+    :components,
     :commands,
     :rulesets,
     :event_handlers,
@@ -15,6 +16,10 @@ defmodule AlchemyCore.PluginLoaderUnlistedTest do
   test "S8 loaded but unconfigured plugin stays absent from every registry" do
     TestFixtures.load([:unlisted])
     assert Code.ensure_loaded?(TestFixtures.module(:unlisted))
+    keys = TestFixtures.module(:unlisted).keys()
+
+    # The fixture covers every registration type.
+    assert Enum.sort(Keyword.keys(keys)) == Enum.sort(@types)
     assert {:ok, snapshot} = apply(AlchemyCore.PluginLoader, :load, [[]])
     assert snapshot.ids == []
 
@@ -24,7 +29,8 @@ defmodule AlchemyCore.PluginLoaderUnlistedTest do
       assert :peer.call(peer, Code, :ensure_loaded?, [TestFixtures.module(:unlisted)])
 
       for type <- @types do
-        assert :error = :peer.call(peer, AlchemyCore.PluginRegistry, :fetch, [type, :unlisted])
+        key = Keyword.fetch!(keys, type)
+        assert :error = :peer.call(peer, AlchemyCore.PluginRegistry, :fetch, [type, key])
       end
     end)
   end

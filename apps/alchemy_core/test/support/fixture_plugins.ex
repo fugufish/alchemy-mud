@@ -37,7 +37,30 @@ defmodule AlchemyCore.TestFixtures do
     same_name_b: AlchemyCore.TestFixtures.SameNameB,
     scheduled: AlchemyCore.TestFixtures.Scheduled,
     bad_scheduled: AlchemyCore.TestFixtures.BadScheduled,
-    scheduled_no_handler: AlchemyCore.TestFixtures.ScheduledNoHandler
+    scheduled_no_handler: AlchemyCore.TestFixtures.ScheduledNoHandler,
+    old_version: AlchemyCore.TestFixtures.OldVersion,
+    entity_valid: AlchemyCore.TestFixtures.EntityValid,
+    entity_bad_key: AlchemyCore.TestFixtures.EntityBadKey,
+    entity_bad_name: AlchemyCore.TestFixtures.EntityBadName,
+    entity_wrong_owner: AlchemyCore.TestFixtures.EntityWrongOwner,
+    entity_no_callbacks: AlchemyCore.TestFixtures.EntityNoCallbacks,
+    entity_non_atom_module: AlchemyCore.TestFixtures.EntityNonAtomModule,
+    entity_missing_terminate: AlchemyCore.TestFixtures.EntityMissingTerminate,
+    entity_bad_metadata: AlchemyCore.TestFixtures.EntityBadMetadata,
+    entity_bad_persistence: AlchemyCore.TestFixtures.EntityBadPersistence,
+    entity_no_persistence: AlchemyCore.TestFixtures.EntityNoPersistence,
+    entity_bad_restart_negative: AlchemyCore.TestFixtures.EntityBadRestartNegative,
+    entity_bad_restart_atoms: AlchemyCore.TestFixtures.EntityBadRestartAtoms,
+    entity_bad_restart_integer: AlchemyCore.TestFixtures.EntityBadRestartInteger,
+    entity_unknown_component: AlchemyCore.TestFixtures.EntityUnknownComponent,
+    entity_cross_ref: AlchemyCore.TestFixtures.EntityCrossRef,
+    component_provider: AlchemyCore.TestFixtures.ComponentProvider,
+    component_no_callbacks: AlchemyCore.TestFixtures.ComponentNoCallbacks,
+    component_non_atom_module: AlchemyCore.TestFixtures.ComponentNonAtomModule,
+    component_key_mismatch: AlchemyCore.TestFixtures.ComponentKeyMismatch,
+    component_raising: AlchemyCore.TestFixtures.ComponentRaising,
+    component_dup_a: AlchemyCore.TestFixtures.ComponentDupA,
+    component_dup_b: AlchemyCore.TestFixtures.ComponentDupB
   }
 
   def app(name), do: :"alchemy_fixture_#{name}"
@@ -106,6 +129,14 @@ defmodule AlchemyCore.TestFixtures do
     registration(:event_handlers, key, owner, __MODULE__.EventHandler, metadata)
   end
 
+  # A plugin with one :entity_types registration plus any extra registrations.
+  def entity_type_plugin(id, key, module, metadata, extra \\ []) do
+    manifest(id, registrations: [registration(:entity_types, key, id, module, metadata) | extra])
+  end
+
+  def component_registration(owner, key, module),
+    do: registration(:components, key, owner, module)
+
   defmodule A do
     def manifest,
       do:
@@ -164,6 +195,8 @@ defmodule AlchemyCore.TestFixtures do
   end
 
   defmodule AllTypes do
+    # One module serves every registration type, so it implements both the
+    # Alchemy.Entity and the Alchemy.Component callbacks.
     def manifest do
       registrations = [
         AlchemyCore.TestFixtures.registration(
@@ -172,7 +205,14 @@ defmodule AlchemyCore.TestFixtures do
           :all_types,
           __MODULE__
         ),
-        AlchemyCore.TestFixtures.registration(:entity_types, :entity, :all_types, __MODULE__),
+        AlchemyCore.TestFixtures.registration(
+          :entity_types,
+          {:all_types, :entity},
+          :all_types,
+          __MODULE__,
+          %{container: false, components: [:all_types], persistence: :durable, restart: {3, 5}}
+        ),
+        AlchemyCore.TestFixtures.registration(:components, :all_types, :all_types, __MODULE__),
         AlchemyCore.TestFixtures.registration(:commands, :command, :all_types, __MODULE__, %{
           aliases: [:shortcut]
         }),
@@ -193,23 +233,38 @@ defmodule AlchemyCore.TestFixtures do
       AlchemyCore.TestFixtures.manifest(:all_types, registrations: registrations)
     end
 
+    def init(data), do: {:ok, data}
     def handle_event(_event, _config), do: :ok
+    def terminate(_reason, _state), do: :ok
+
+    def key, do: :all_types
+    def schema_version, do: 1
+    def persistence, do: :durable
+    def cast(data) when is_map(data), do: {:ok, data}
+    def cast(_data), do: {:error, :invalid}
+    def upgrade(_from, _data), do: {:error, :not_versioned}
   end
 
   defmodule Unlisted do
     def manifest do
       registrations =
-        for type <- [
-              :protocol_handlers,
-              :entity_types,
-              :commands,
-              :rulesets,
-              :event_handlers,
-              :scheduled_systems
-            ],
-            do: AlchemyCore.TestFixtures.registration(type, :unlisted, :unlisted, __MODULE__)
+        for {type, key} <- keys(),
+            do: AlchemyCore.TestFixtures.registration(type, key, :unlisted, __MODULE__)
 
       AlchemyCore.TestFixtures.manifest(:unlisted, registrations: registrations)
+    end
+
+    # The registry key this fixture uses for each registration type.
+    def keys do
+      [
+        protocol_handlers: :unlisted,
+        entity_types: {:unlisted, :unlisted},
+        components: :unlisted,
+        commands: :unlisted,
+        rulesets: :unlisted,
+        event_handlers: :unlisted,
+        scheduled_systems: :unlisted
+      ]
     end
   end
 
@@ -562,6 +617,292 @@ defmodule AlchemyCore.TestFixtures do
         do: {:reply, list, state},
         else: {:noreply, %{state | waiters: [{from, sink, count} | state.waiters]}}
     end
+  end
+
+  defmodule OldVersion do
+    # The contract version published before :components existed. A literal,
+    # never derived from Alchemy.Plugin.contract_version/0.
+    def manifest, do: AlchemyCore.TestFixtures.manifest(:old_version, contract_version: 1)
+  end
+
+  defmodule EntityValid do
+    alias AlchemyCore.ComponentFixtures.{Aura, Health}
+    alias AlchemyCore.FixtureEntities.SpawnEntity
+    alias AlchemyCore.TestFixtures, as: F
+
+    @durable %{container: false, components: [:health], persistence: :durable, restart: {3, 5}}
+
+    def durable_key, do: {:entity_valid, :durable_thing}
+    def transient_key, do: {:entity_valid, :transient_thing}
+    def durable_container_key, do: {:entity_valid, :durable_container}
+    def durable_metadata, do: @durable
+
+    def manifest do
+      F.entity_type_plugin(:entity_valid, durable_key(), SpawnEntity, @durable, [
+        F.registration(:entity_types, durable_container_key(), :entity_valid, SpawnEntity, %{
+          container: true,
+          persistence: :durable
+        }),
+        F.registration(:entity_types, transient_key(), :entity_valid, SpawnEntity, %{
+          persistence: :transient
+        }),
+        F.component_registration(:entity_valid, :health, Health),
+        F.component_registration(:entity_valid, :aura, Aura)
+      ])
+    end
+  end
+
+  defmodule EntityBadKey do
+    def manifest,
+      do:
+        AlchemyCore.TestFixtures.entity_type_plugin(
+          :entity_bad_key,
+          :goblin,
+          AlchemyCore.FixtureEntities.SpawnEntity,
+          %{persistence: :transient}
+        )
+  end
+
+  defmodule EntityBadName do
+    def manifest,
+      do:
+        AlchemyCore.TestFixtures.entity_type_plugin(
+          :entity_bad_name,
+          {:entity_bad_name, "goblin"},
+          AlchemyCore.FixtureEntities.SpawnEntity,
+          %{persistence: :transient}
+        )
+  end
+
+  defmodule EntityWrongOwner do
+    def manifest,
+      do:
+        AlchemyCore.TestFixtures.entity_type_plugin(
+          :entity_wrong_owner,
+          {:someone_else, :goblin},
+          AlchemyCore.FixtureEntities.SpawnEntity,
+          %{persistence: :transient}
+        )
+  end
+
+  defmodule EntityNoCallbacks do
+    def manifest,
+      do:
+        AlchemyCore.TestFixtures.entity_type_plugin(
+          :entity_no_callbacks,
+          {:entity_no_callbacks, :hollow},
+          AlchemyCore.FixtureEntities.MissingAll,
+          %{persistence: :transient}
+        )
+  end
+
+  defmodule EntityNonAtomModule do
+    def manifest,
+      do:
+        AlchemyCore.TestFixtures.entity_type_plugin(
+          :entity_non_atom_module,
+          {:entity_non_atom_module, :thing},
+          "not_a_module",
+          %{persistence: :transient}
+        )
+  end
+
+  defmodule EntityMissingTerminate do
+    def manifest,
+      do:
+        AlchemyCore.TestFixtures.entity_type_plugin(
+          :entity_missing_terminate,
+          {:entity_missing_terminate, :partial},
+          AlchemyCore.FixtureEntities.MissingTerminate,
+          %{persistence: :transient}
+        )
+  end
+
+  defmodule EntityBadMetadata do
+    def manifest,
+      do:
+        AlchemyCore.TestFixtures.entity_type_plugin(
+          :entity_bad_metadata,
+          {:entity_bad_metadata, :thing},
+          AlchemyCore.FixtureEntities.SpawnEntity,
+          %{persistence: :durable, bogus: true}
+        )
+  end
+
+  defmodule EntityBadPersistence do
+    def manifest,
+      do:
+        AlchemyCore.TestFixtures.entity_type_plugin(
+          :entity_bad_persistence,
+          {:entity_bad_persistence, :thing},
+          AlchemyCore.FixtureEntities.SpawnEntity,
+          %{persistence: :forever}
+        )
+  end
+
+  defmodule EntityNoPersistence do
+    def manifest,
+      do:
+        AlchemyCore.TestFixtures.entity_type_plugin(
+          :entity_no_persistence,
+          {:entity_no_persistence, :thing},
+          AlchemyCore.FixtureEntities.SpawnEntity,
+          %{container: false}
+        )
+  end
+
+  defmodule EntityBadRestartNegative do
+    def manifest,
+      do:
+        AlchemyCore.TestFixtures.entity_type_plugin(
+          :entity_bad_restart_negative,
+          {:entity_bad_restart_negative, :thing},
+          AlchemyCore.FixtureEntities.SpawnEntity,
+          %{persistence: :transient, restart: {3, -1}}
+        )
+  end
+
+  defmodule EntityBadRestartAtoms do
+    def manifest,
+      do:
+        AlchemyCore.TestFixtures.entity_type_plugin(
+          :entity_bad_restart_atoms,
+          {:entity_bad_restart_atoms, :thing},
+          AlchemyCore.FixtureEntities.SpawnEntity,
+          %{persistence: :transient, restart: {:a, :b}}
+        )
+  end
+
+  defmodule EntityBadRestartInteger do
+    def manifest,
+      do:
+        AlchemyCore.TestFixtures.entity_type_plugin(
+          :entity_bad_restart_integer,
+          {:entity_bad_restart_integer, :thing},
+          AlchemyCore.FixtureEntities.SpawnEntity,
+          %{persistence: :transient, restart: 3}
+        )
+  end
+
+  defmodule EntityUnknownComponent do
+    def manifest,
+      do:
+        AlchemyCore.TestFixtures.entity_type_plugin(
+          :entity_unknown_component,
+          {:entity_unknown_component, :thing},
+          AlchemyCore.FixtureEntities.SpawnEntity,
+          %{persistence: :durable, components: [:unregistered_component]}
+        )
+  end
+
+  defmodule EntityCrossRef do
+    # Defaults to a component another plugin registers, without requiring it.
+    def manifest,
+      do:
+        AlchemyCore.TestFixtures.entity_type_plugin(
+          :entity_cross_ref,
+          {:entity_cross_ref, :thing},
+          AlchemyCore.FixtureEntities.SpawnEntity,
+          %{persistence: :durable, components: [:focus]}
+        )
+  end
+
+  defmodule ComponentProvider do
+    def manifest,
+      do:
+        AlchemyCore.TestFixtures.manifest(:component_provider,
+          registrations: [
+            AlchemyCore.TestFixtures.component_registration(
+              :component_provider,
+              :focus,
+              AlchemyCore.ComponentFixtures.Focus
+            )
+          ]
+        )
+  end
+
+  defmodule ComponentNoCallbacks do
+    def manifest,
+      do:
+        AlchemyCore.TestFixtures.manifest(:component_no_callbacks,
+          registrations: [
+            AlchemyCore.TestFixtures.component_registration(
+              :component_no_callbacks,
+              :hollow,
+              AlchemyCore.FixtureEntities.MissingAll
+            )
+          ]
+        )
+  end
+
+  defmodule ComponentNonAtomModule do
+    def manifest,
+      do:
+        AlchemyCore.TestFixtures.manifest(:component_non_atom_module,
+          registrations: [
+            AlchemyCore.TestFixtures.component_registration(
+              :component_non_atom_module,
+              :hollow,
+              "not_a_module"
+            )
+          ]
+        )
+  end
+
+  defmodule ComponentKeyMismatch do
+    def manifest,
+      do:
+        AlchemyCore.TestFixtures.manifest(:component_key_mismatch,
+          registrations: [
+            AlchemyCore.TestFixtures.component_registration(
+              :component_key_mismatch,
+              :not_health,
+              AlchemyCore.ComponentFixtures.Health
+            )
+          ]
+        )
+  end
+
+  defmodule ComponentRaising do
+    def manifest,
+      do:
+        AlchemyCore.TestFixtures.manifest(:component_raising,
+          registrations: [
+            AlchemyCore.TestFixtures.component_registration(
+              :component_raising,
+              :raising,
+              AlchemyCore.FixtureEntities.RaisingComponent
+            )
+          ]
+        )
+  end
+
+  defmodule ComponentDupA do
+    def manifest,
+      do:
+        AlchemyCore.TestFixtures.manifest(:component_dup_a,
+          registrations: [
+            AlchemyCore.TestFixtures.component_registration(
+              :component_dup_a,
+              :health,
+              AlchemyCore.ComponentFixtures.Health
+            )
+          ]
+        )
+  end
+
+  defmodule ComponentDupB do
+    def manifest,
+      do:
+        AlchemyCore.TestFixtures.manifest(:component_dup_b,
+          registrations: [
+            AlchemyCore.TestFixtures.component_registration(
+              :component_dup_b,
+              :health,
+              AlchemyCore.ComponentFixtures.Health
+            )
+          ]
+        )
   end
 
   defmodule MigA do
