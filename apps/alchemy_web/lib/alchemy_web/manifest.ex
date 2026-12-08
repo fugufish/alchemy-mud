@@ -1,5 +1,8 @@
 defmodule AlchemyWeb.Manifest do
-  @moduledoc "Web plugin shell. This application starts no listener."
+  @moduledoc """
+  Web plugin manifest. Its sole child, `AlchemyWeb.Supervisor`, owns the
+  Bandit-backed HTTP listener that serves `GET /health`.
+  """
 
   @behaviour Alchemy.Plugin
 
@@ -11,7 +14,7 @@ defmodule AlchemyWeb.Manifest do
       contract_version: Alchemy.Plugin.contract_version(),
       requires: [],
       registrations: [],
-      children: [],
+      children: [AlchemyWeb.Supervisor],
       migrations: nil
     }
   end
