@@ -260,6 +260,44 @@ output with `AlchemyCore.Connection.Negotiation.emit/2`. The running connection
 has no renegotiation entry point. An inbound `IAC EOR` from the client stays a
 core `{:command, 239}` event and does not change the state of option 25.
 
+### NAWS (option 31)
+
+The `apps/alchemy_naws` app provides the `:naws` plugin, which registers the
+`:naws` protocol handler for option 31 (NAWS) only. It is off by default. Add
+the app to the runtime plugin list and its registration key to the listener's
+protocol handlers; it can sit beside `:telnet_baseline`:
+
+```elixir
+config :alchemy_runtime, :plugins, [:alchemy_naws, :alchemy_telnet]
+
+config :alchemy_core, AlchemyCore.TcpListener,
+  connection: [protocol_handlers: [:naws, :telnet_baseline]]
+```
+
+At connection startup, the handler sends `IAC DO 31` to ask the client to
+enable NAWS. It accepts `WILL 31`; a repeated `WILL 31` gets no additional
+reply. `WONT 31` leaves the option off and produces no window frame. A client
+`DO 31` is refused with `WONT 31`, since the server has no window to report.
+
+After the client enables NAWS, it can send `IAC SB 31`, four dimension bytes,
+and `IAC SE`. Width and height are unsigned 16-bit values in network byte
+order. The core Telnet parser removes doubled `IAC` bytes from the body before
+the plugin receives it; the handler does not unescape them again. Each valid
+body becomes one session frame:
+
+```elixir
+{:naws, %{width: width, height: height}}
+```
+
+A zero dimension is reported as `:unknown`; nonzero dimensions remain in
+`1..65535`. A short or long body, an aborted subnegotiation, or a body received
+before `WILL 31` produces no frame and leaves the connection open.
+
+For direct handler configuration, `notify: pid` sends
+`{:alchemy_naws, :negotiated, event, {state, queue}}` after an owned
+negotiation event. The plugin uses `AlchemyTelnet.QMethod` for negotiation and
+does not change core Telnet parsing.
+
 ## Plugins
 
 Configure plugins as an explicit list of OTP application atoms. Each
