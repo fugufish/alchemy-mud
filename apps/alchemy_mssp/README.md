@@ -50,8 +50,8 @@ In a normal boot that precedence does not come into play. `AlchemyCore.TcpListen
 resolves a registered handler as `{module, registration.metadata}`, and this
 plugin's registration has `metadata: []`, so `AlchemyMssp.Handler.init/1`
 receives no options and only the application env has any effect. Handler options
-apply only when a handler is listed directly with options, as
-`{AlchemyMssp.Handler, opts}`, for example in tests.
+apply only through a direct `handlers:` entry, which overlays the `:mssp`
+registration; repeat the Telnet handler map when you set `handlers:`.
 
 | Setting | Handler opt | App env | Default |
 |---|---|---|---|

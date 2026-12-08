@@ -375,12 +375,13 @@ config :alchemy_core, AlchemyCore.TcpListener,
   connection: [protocol_handlers: [:gmcp, :telnet_baseline]]
 ```
 
-The handler uses `AlchemyTelnet.QMethod` for negotiation; `:alchemy_telnet`
-does not need to be listed in `:plugins`. The server offers `IAC WILL 201`,
-accepts the client's `IAC DO 201`, and refuses `IAC WILL 201` with
-`IAC DONT 201`. It claims every `IAC SB 201` subnegotiation, but delivers no
-session frame until the local side of option 201 is enabled (`:yes`). Invalid
-GMCP bodies are also claimed without producing a frame.
+The handler uses `AlchemyTelnet.QMethod` for negotiation; keep
+`:alchemy_telnet` in `:plugins` so `:telnet_baseline` stays registered. The
+server offers `IAC WILL 201`, accepts the client's `IAC DO 201`, and refuses
+`IAC WILL 201` with `IAC DONT 201`. It claims every `IAC SB 201`
+subnegotiation, but delivers no session frame until the local side of option
+201 is enabled (`:yes`). Invalid GMCP bodies are also claimed without producing
+a frame.
 
 A delivered message reaches `Alchemy.Session.handle_frame/2` as
 `{:gmcp, %{message: message, data: data, supports: supports, supported: supported, core: core}}`.
@@ -411,9 +412,9 @@ The plugin assigns no default port.
 ### MTTS
 
 The `apps/alchemy_mtts` app provides the `:mtts` plugin and protocol-handler
-key. It uses `AlchemyTelnet.QMethod` as a library; `:alchemy_telnet` does not
-need to be enabled as a plugin. MTTS is off by default. Enable the app and its
-handler key in the runtime and listener configuration:
+key. It uses `AlchemyTelnet.QMethod` as a library; keep `:alchemy_telnet` in
+`:plugins` so `:telnet_baseline` stays registered. MTTS is off by default.
+Enable the app and its handler key in the runtime and listener configuration:
 
 ```elixir
 config :alchemy_runtime, :plugins, [:alchemy_mtts, :alchemy_telnet]
@@ -453,19 +454,27 @@ twelve recognized flag bits are:
 | 2048 | `:ssl` |
 
 Registering by key passes the registration's empty metadata, so the handler
-uses its defaults. To set handler options, list `AlchemyMtts.Handler` directly
-instead of using `:mtts`:
+uses its defaults. To set handler options, keep the `:mtts` key and add a direct
+map entry that overlays it:
 
 ```elixir
 config :alchemy_core, AlchemyCore.TcpListener,
-  connection: [handlers: [{AlchemyMtts.Handler, quiet_ms: 3_000}]]
+  connection: [
+    protocol_handlers: [:mtts, :telnet_baseline],
+    handlers: [
+      %{module: AlchemyTelnet.Handler, offer: [{:will, 3}, {:will, 0}]},
+      %{module: AlchemyMtts.Handler, quiet_ms: 3_000}
+    ]
+  ]
 ```
+
+The direct entry merges into the `:mtts` registration. Setting `handlers:`
+replaces its default list, so repeat the Telnet handler map to keep its SGA and
+BINARY offers.
 
 The handler accepts `quiet_ms` (positive milliseconds, default `5_000`) and
 `notify` (a pid, default `nil`). `notify` only applies when handler specs are
-built at runtime, such as in tests. Do not configure the `:mtts` key and the
-direct handler together: both own option 24, so listener validation rejects
-the duplicate owner.
+built at runtime, such as in tests.
 
 With `notify` set, it sends `{:alchemy_mtts, :negotiated, event, q_state}`
 after negotiation, `{:alchemy_mtts, :captured, raw}` after each distinct
@@ -530,11 +539,12 @@ config :alchemy_core, AlchemyCore.TcpListener,
   connection: [protocol_handlers: [:mxp, :telnet_baseline]]
 ```
 
-`:alchemy_mxp` depends on `:alchemy_telnet` for `AlchemyTelnet.QMethod`; the
-Telnet library does not need to be enabled as a plugin. The handler initially
-offers `WILL 91`. A client `DO 91` accepts MXP; the server then sends the MXP
-start subnegotiation `IAC SB 91 IAC SE` (`255, 250, 91, 255, 240`) and delivers
-`{:mxp, :active}` to the session. When MXP becomes inactive, the session gets
+`:alchemy_mxp` depends on `:alchemy_telnet` for `AlchemyTelnet.QMethod`; keep
+`:alchemy_telnet` in `:plugins` so `:telnet_baseline` stays registered. The
+handler initially offers `WILL 91`. A client `DO 91` accepts MXP; the server
+then sends the MXP start subnegotiation `IAC SB 91 IAC SE`
+(`255, 250, 91, 255, 240`) and delivers `{:mxp, :active}` to the session. When
+MXP becomes inactive, the session gets
 `{:mxp, :inactive}`. These frames are returned through the four-tuple
 `negotiate/2` hook, after negotiation output is queued. After a disable, the
 client can send `DO 91` again on the same connection; the server replies
@@ -567,10 +577,10 @@ default. Add the plugin app to the runtime plugin list and its registration
 key to the listener's protocol handlers:
 
 ```elixir
-config :alchemy_runtime, :plugins, [:alchemy_mccp]
+config :alchemy_runtime, :plugins, [:alchemy_mccp, :alchemy_telnet]
 
 config :alchemy_core, AlchemyCore.TcpListener,
-  connection: [protocol_handlers: [:mccp]]
+  connection: [protocol_handlers: [:mccp, :telnet_baseline]]
 ```
 
 `:alchemy_mccp` depends on `:alchemy_telnet`, and `:alchemy_telnet` must be on
@@ -580,15 +590,23 @@ publishes no port of its own.
 
 The handler option `offer` defaults to `true`. Registering `:mccp` passes the
 registration's empty metadata, so a connection offers `WILL 86` at startup.
-To leave the offer off, list the handler directly instead of the key:
+To leave the MCCP offer off, keep the `:mccp` key and add a direct entry that
+overlays it:
 
 ```elixir
 config :alchemy_core, AlchemyCore.TcpListener,
-  connection: [handlers: [{AlchemyMccp.Handler, offer: false}]]
+  connection: [
+    protocol_handlers: [:mccp, :telnet_baseline],
+    handlers: [
+      %{module: AlchemyTelnet.Handler, offer: [{:will, 3}, {:will, 0}]},
+      %{module: AlchemyMccp.Handler, offer: false}
+    ]
+  ]
 ```
 
-Do not configure the `:mccp` key and `AlchemyMccp.Handler` together: both own
-option 86, and listener validation rejects the duplicate owner.
+The direct entry merges into the `:mccp` registration. Setting `handlers:`
+replaces its default list, so repeat the Telnet handler map to keep its SGA and
+BINARY offers.
 
 With that default offer, the client's `DO 86` accepts it and the server sends
 only the raw start marker `IAC SB 86 IAC SE` (`255, 250, 86, 255, 240`). Core
