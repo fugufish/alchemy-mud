@@ -530,7 +530,8 @@ config :alchemy_runtime, :plugins, [:my_plugin]
 ```
 
 `Alchemy.Plugin.Registration` supports `:protocol_handlers`, `:entity_types`,
-`:commands`, `:rulesets`, `:event_handlers`, and `:scheduled_systems`. Look up
+`:components`, `:commands`, `:rulesets`, `:event_handlers`, and
+`:scheduled_systems`. Look up
 an entry with `AlchemyCore.PluginRegistry.fetch(type, key)`; it returns
 `{:ok, registration}` or `:error`. Startup validates dependencies and
 contracts before the listener stage. Missing dependencies, dependency cycles,
