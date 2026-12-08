@@ -223,7 +223,6 @@ defmodule AlchemyCore.EntityIndexTest do
   end
 
   @tag :requires_t44
-  @tag skip: "PR #75 has not merged"
   test "S1 spawned component is indexed without plugin tracking" do
     {table, type_key} = spawn_registry()
 
@@ -241,7 +240,6 @@ defmodule AlchemyCore.EntityIndexTest do
   end
 
   @tag :requires_t44
-  @tag skip: "PR #75 has not merged"
   test "S1 init deletion overrides seeded spawned component" do
     {table, type_key} = spawn_registry()
     registration = :ets.lookup_element(table, {:entity_types, type_key}, 2)
