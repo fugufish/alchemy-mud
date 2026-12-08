@@ -245,13 +245,18 @@ can ask an option's owner to negotiate with
 Add `:alchemy_echo` to `config :alchemy_runtime, :plugins` and `:echo` to
 `connection: [protocol_handlers: [:telnet_baseline, :echo]]`.
 
-For a password or login prompt, call `AlchemyEcho.suppress/1` before the prompt
-to stop client local echo, then call `AlchemyEcho.restore/1` after the secret
-is read. Both take a connection pid and return `:ok | {:error,
-:invalid_request | :unowned_option | :slow_client | :closed}` (`:ok` means the
-request was applied, not that the peer agreed). ECHO state is per connection and
-disappears on close; restore stays pending (`:wantno`) until the client
-confirms, and no input is logged.
+For a password or login prompt, a session returns `AlchemyEcho.suppress()`
+ahead of the prompt, as in `[AlchemyEcho.suppress(), {:prompt, "Password: "}]`,
+to stop client local echo, then returns `[AlchemyEcho.restore(), ...]` once the
+secret is read. Session callbacks run inside the connection, so they use these
+message forms, which are queued in order with the messages around them. Code
+outside the connection calls `AlchemyEcho.suppress/1` and
+`AlchemyEcho.restore/1` with a connection pid; they return `:ok | {:error,
+:invalid_request | :unowned_option | :slow_client | :closed | :in_connection}`
+(`:ok` means the request was applied, not that the peer agreed;
+`:in_connection` means the caller is the connection itself). ECHO state is per
+connection and disappears on close; restore stays pending (`:wantno`) until the
+client confirms, and no input is logged.
 
 Outbound base NVT text encoding sends a bare carriage return as `CR NUL`,
 keeps an existing `CR LF` pair unchanged, converts a bare line feed to

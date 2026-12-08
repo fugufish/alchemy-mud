@@ -78,18 +78,27 @@ defmodule AlchemyCore.Connection do
   lists the option. `{:error, :slow_client}` means the output queue
   overflowed and the connection stops. `{:error, :closed}` means the
   connection is gone or already closing, or the handler's frames made the
-  session stop it.
+  session stop it. `{:error, :in_connection}` means the caller is the
+  connection process itself, such as a session callback; nothing is called.
+
+  Session callbacks run inside the connection, so they negotiate by returning
+  `{:request_option, verb, option}` in their messages list instead. Its
+  negotiation bytes are queued in order with the surrounding messages, so
+  `[{:request_option, :will, 1}, {:prompt, "Password: "}]` sends
+  `IAC WILL ECHO` before the prompt. An unowned option is skipped, and an
+  invalid verb or option raises `ArgumentError`.
 
   A handler with no `negotiate/2` clause for the request crashes only this
   connection.
   """
   @spec request_option(GenServer.server(), atom(), integer()) ::
-          :ok | {:error, :invalid_request | :unowned_option | :slow_client | :closed}
+          :ok
+          | {:error, :invalid_request | :unowned_option | :slow_client | :closed | :in_connection}
   def request_option(conn, verb, option) do
-    if valid_request?(verb, option) do
-      GenServer.call(conn, {:request_option, verb, option})
-    else
-      {:error, :invalid_request}
+    cond do
+      not valid_request?(verb, option) -> {:error, :invalid_request}
+      GenServer.whereis(conn) == self() -> {:error, :in_connection}
+      true -> GenServer.call(conn, {:request_option, verb, option})
     end
   catch
     :exit, _ -> {:error, :closed}
@@ -242,21 +251,18 @@ defmodule AlchemyCore.Connection do
       do: {:reply, {:error, :closed}, state}
 
   def handle_call({:request_option, verb, option}, _from, state) do
-    case Negotiation.request(state.negotiation, state.handlers, verb, option) do
+    case request(state, verb, option) do
       {:error, :unowned_option} ->
         {:reply, {:error, :unowned_option}, state}
 
-      {:ok, negotiation, handlers, ops} ->
-        case apply_ops(%{state | negotiation: negotiation, handlers: handlers}, ops) do
-          {:ok, state} ->
-            {:reply, :ok, state}
+      {:ok, state} ->
+        {:reply, :ok, state}
 
-          {:stop, {:shutdown, :slow_client} = reason, state} ->
-            {:stop, reason, {:error, :slow_client}, state}
+      {:stop, {:shutdown, :slow_client} = reason, state} ->
+        {:stop, reason, {:error, :slow_client}, state}
 
-          {:stop, reason, state} ->
-            {:stop, reason, {:error, :closed}, state}
-        end
+      {:stop, reason, state} ->
+        {:stop, reason, {:error, :closed}, state}
     end
   end
 
@@ -440,13 +446,38 @@ defmodule AlchemyCore.Connection do
 
   # Outbound pipeline
 
+  # A session's `{:request_option, verb, option}` message negotiates in place,
+  # so its bytes stay in order with the messages around it.
   defp enqueue_messages(state, messages) do
-    Enum.reduce_while(messages, {:ok, state}, fn message, {:ok, state} ->
-      case encode(message, state) do
-        {nil, state} -> {:cont, {:ok, state}}
-        {bytes, state} -> state |> enqueue(bytes) |> halt_unless_ok()
-      end
+    Enum.reduce_while(messages, {:ok, state}, fn
+      {:request_option, verb, option}, {:ok, state} ->
+        unless valid_request?(verb, option) do
+          raise ArgumentError,
+                "invalid {:request_option, verb, option} message: " <>
+                  inspect({:request_option, verb, option})
+        end
+
+        case request(state, verb, option) do
+          {:error, :unowned_option} -> {:cont, {:ok, state}}
+          other -> halt_unless_ok(other)
+        end
+
+      message, {:ok, state} ->
+        case encode(message, state) do
+          {nil, state} -> {:cont, {:ok, state}}
+          {bytes, state} -> state |> enqueue(bytes) |> halt_unless_ok()
+        end
     end)
+  end
+
+  defp request(state, verb, option) do
+    case Negotiation.request(state.negotiation, state.handlers, verb, option) do
+      {:ok, negotiation, handlers, ops} ->
+        apply_ops(%{state | negotiation: negotiation, handlers: handlers}, ops)
+
+      {:error, :unowned_option} = error ->
+        error
+    end
   end
 
   defp encode(message, state) do

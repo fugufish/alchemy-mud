@@ -23,16 +23,32 @@ handler owns option 1 only and can be listed in either order with
 
 ## Password/login flow
 
-For a password or login prompt, call `AlchemyEcho.suppress/1` before sending
-the prompt to stop client local echo, then call `AlchemyEcho.restore/1` after
-the secret line is read to resume it. Both take one connection pid and affect
-only that connection.
+For a password or login prompt, the session returns `AlchemyEcho.suppress()`
+ahead of the prompt to stop client local echo, then returns
+`AlchemyEcho.restore()` with its next messages once the secret line is read
+to resume it. Session callbacks run inside the connection process, so they
+use these message forms; `AlchemyEcho.suppress/1` and `AlchemyEcho.restore/1`
+take a connection pid and are for code outside the connection (called from
+inside it they return `{:error, :in_connection}`). Each affects only its own
+connection.
+
+```elixir
+def init(_context, _opts),
+  do: {:ok, :awaiting_password, [AlchemyEcho.suppress(), {:prompt, "Password: "}]}
+
+def handle_frame({:line, _secret}, :awaiting_password),
+  do: {:ok, :ready, [AlchemyEcho.restore(), {:text, "Welcome.\r\n"}]}
+```
 
 ## Return values and negotiation
 
-`suppress/1` sends `IAC WILL ECHO` (`request_option(conn, :will, 1)`) and
-`restore/1` sends `IAC WONT ECHO` (`request_option(conn, :wont, 1)`). Both
-return the `AlchemyCore.Connection.request_option/3` result unchanged:
+`suppress/0,1` sends `IAC WILL ECHO` (`{:request_option, :will, 1}`) and
+`restore/0,1` sends `IAC WONT ECHO` (`{:request_option, :wont, 1}`). The
+message forms are queued in order with the session's other messages, so
+`IAC WILL ECHO` reaches the client before the prompt.
+
+`suppress/1` and `restore/1` return the
+`AlchemyCore.Connection.request_option/3` result unchanged:
 
 - `:ok` — the owning handler was called and its negotiation output was
   applied. `:ok` does not mean the peer agreed.
@@ -41,8 +57,10 @@ return the `AlchemyCore.Connection.request_option/3` result unchanged:
 - `{:error, :slow_client}` — the output queue overflowed; the connection is
   closed.
 - `{:error, :closed}` — the connection is gone or already closing.
+- `{:error, :in_connection}` — called from the connection process itself,
+  such as a session callback; use `suppress/0` or `restore/0` there.
 
-After `restore/1`, negotiation stays pending at `:wantno` until the client
+After a restore, negotiation stays pending at `:wantno` until the client
 confirms with `DONT ECHO`; a re-suppress requested while restore is pending is
 queued and sent after that confirmation.
 
