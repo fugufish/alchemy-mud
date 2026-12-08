@@ -26,17 +26,22 @@ defmodule AlchemyTelnet.QMethod do
 
   ## Calling this from a sibling handler
 
-  Core already drops a repeated `WILL`, `WONT`, `DO`, or `DONT`. It has no
-  `:wantno` state. Every outbound `WONT` or `DONT` is settled at once: core
-  moves that side to `:no` when it sends the verb, drops the peer's
-  confirming `DONT` or `WONT` without calling the handler, and never starts
-  a timer for a disable.
+  Core already drops a repeated `WILL`, `WONT`, `DO`, or `DONT`. When a
+  handler emits `WONT` or `DONT` for a side that was `:yes` at the start of
+  that output batch, core also enters `:wantno` and waits for the peer's
+  real `DONT` or `WONT`. It has no timer for a disable. When that
+  confirmation arrives, core settles the side and passes the verb to the
+  owning handler. A refusal from `:no` and a `WILL`/`WONT` pair sent in one
+  batch (TIMING-MARK) still settle to `:no` at once.
 
-  Settle `:wantno` in the same callback that produced it. Call `inbound/3`
-  with `DONT` for `:us` or `WONT` for `:him`. Do this after
-  `request(q, side, option, :disable)`, and after `inbound/3` turns
-  `{:wantyes, :opposite}` into `:wantno` on a positive verb. When the queue
-  is `:opposite`, that same call sends the queued enable.
+  So pass every inbound verb, including that confirmation, to `inbound/3`.
+  Do not feed a synthetic `DONT` or `WONT` after a disable: the helper
+  would leave `:wantno` before the peer answers, and an enable requested
+  in the meantime would be lost. While the side waits at `:wantno`, a later
+  `request(q, side, option, :enable)` queues `:opposite` and sends nothing.
+  The real confirmation then sends the queued enable. Core also records
+  requests for that side made through
+  `AlchemyCore.Connection.request_option/3`, so the two stay in step.
 
   `{:timeout, option}` does not name a side, and `timeout/3` leaves `:yes`
   and `:no` unchanged, so a handler can call it once per side. Calling it
@@ -51,32 +56,15 @@ defmodule AlchemyTelnet.QMethod do
         {:ok, q, us ++ him}
       end
 
-      def negotiate({verb, _option} = event, q) when verb in [:will, :wont, :do, :dont] do
-        {q, outs} = AlchemyTelnet.QMethod.inbound(q, event, fn _option -> true end)
-        {q, outs} = finish_wantno(q, event, outs)
+      def negotiate({:request, verb, option}, q) when verb in [:will, :wont] do
+        action = if verb == :will, do: :enable, else: :disable
+        {q, outs} = AlchemyTelnet.QMethod.request(q, :us, option, action)
         {:ok, q, outs}
       end
 
-      def request_disable(q, side, option) do
-        {q, outs} = AlchemyTelnet.QMethod.request(q, side, option, :disable)
-        finish_wantno(q, side, option, outs)
-      end
-
-      defp finish_wantno(q, {verb, option}, outs) do
-        side = if verb in [:do, :dont], do: :us, else: :him
-        finish_wantno(q, side, option, outs)
-      end
-
-      defp finish_wantno(q, side, option, outs) do
-        case AlchemyTelnet.QMethod.state(q, side, option) do
-          {:wantno, _queue} ->
-            confirm = if(side == :us, do: :dont, else: :wont)
-            {q, more} = AlchemyTelnet.QMethod.inbound(q, {confirm, option}, true)
-            {q, outs ++ more}
-
-          _state ->
-            {q, outs}
-        end
+      def negotiate({verb, _option} = event, q) when verb in [:will, :wont, :do, :dont] do
+        {q, outs} = AlchemyTelnet.QMethod.inbound(q, event, fn _option -> true end)
+        {:ok, q, outs}
       end
   """
 

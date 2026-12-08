@@ -5,10 +5,17 @@ defmodule AlchemyCore.Connection.Negotiation do
   Each option has a local side (we send `WILL`/`WONT`, the client answers
   `DO`/`DONT`) and a remote side (we send `DO`/`DONT`, the client answers
   `WILL`/`WONT`). Each side is `:no`, `:yes`, `:wantyes` (we offered and are
-  waiting) or `:requested` (the client asked and the owning handler is
-  deciding). Following RFC 1143, a verb that would not change the state is
-  never sent and an inbound verb that confirms the current state is ignored,
-  so negotiation cannot loop.
+  waiting), `:wantno` (we sent a disable from an already-`:yes` side and are
+  waiting for the peer's confirmation) or `:requested` (the client asked and
+  the owning handler is deciding). A handler `WONT` or `DONT` enters
+  `:wantno` only when that side was `:yes` at the start of the output batch.
+  A disable reached inside the batch, including TIMING-MARK's `WILL` then
+  `WONT`, still settles to `:no` at once. `:wantno` has no timer. While it
+  is outstanding, an internal queue of `:empty` or `:opposite` records a
+  later request for the other outcome. `options/1` exposes the state atom
+  only. Following RFC 1143, a verb that would not change the state is never
+  sent and an inbound verb that confirms the current state is ignored, so
+  negotiation cannot loop.
 
   Every offer arms its own timer of `timeout_ms`. A reply cancels it; inbound
   data never touches it. When it fires the option is refused and the owning
@@ -33,6 +40,7 @@ defmodule AlchemyCore.Connection.Negotiation do
   defstruct owners: %{},
             local: %{},
             remote: %{},
+            queues: %{},
             timers: %{},
             timeout_ms: nil,
             transform_owner: nil
@@ -59,8 +67,35 @@ defmodule AlchemyCore.Connection.Negotiation do
   @doc "Emits the negotiation output a handler returned from `init/1`."
   @spec emit(t(), [Alchemy.Protocol.Handler.negotiation_out()]) :: {t(), [op()]}
   def emit(neg, outs) do
-    {neg, ops} = Enum.reduce(outs, {neg, []}, &emit_one/2)
+    # One snapshot for the whole batch. A `:yes` reached by an earlier verb
+    # in this batch must not turn a following disable into `:wantno`.
+    snapshot = %{local: neg.local, remote: neg.remote}
+    {neg, ops} = Enum.reduce(outs, {neg, []}, &emit_one(&1, &2, snapshot))
     {neg, Enum.reverse(ops)}
+  end
+
+  @doc """
+  Delivers `{:request, verb, option}` to the first handler that owns `option`
+  and applies that handler's negotiation output.
+
+  When that side is `:wantno`, a positive verb records the internal
+  `:opposite` queue and a negative verb clears it, both before the handler
+  runs. The handler may record the same request and return no verb, so the
+  queue cannot be inferred from output. Returns `{:error, :unowned_option}`
+  when no handler lists `option`.
+  """
+  @spec request(t(), handlers(), :will | :wont | :do | :dont, byte()) ::
+          {:ok, t(), handlers(), [op()]} | {:error, :unowned_option}
+  def request(neg, handlers, verb, option) when verb in [:will, :wont, :do, :dont] do
+    case Map.fetch(neg.owners, option) do
+      :error ->
+        {:error, :unowned_option}
+
+      {:ok, index} ->
+        neg = remember_request(neg, side_of(verb), option, verb)
+        {neg, handlers, ops} = call(neg, handlers, index, {:request, verb, option}, [])
+        {:ok, neg, handlers, ops}
+    end
   end
 
   @doc "Handles an inbound `WILL`/`WONT`/`DO`/`DONT` from the client."
@@ -116,6 +151,10 @@ defmodule AlchemyCore.Connection.Negotiation do
         neg = neg |> cancel_timer(side, option) |> put(side, option, :yes)
         call(neg, handlers, index, event, [])
 
+      :wantno ->
+        next = if queue(neg, side, option) == :opposite, do: :yes, else: :no
+        call(leave_wantno(neg, side, option, next), handlers, index, event, [])
+
       :no ->
         neg = put(neg, side, option, :requested)
         {neg, handlers, ops} = call(neg, handlers, index, event, [])
@@ -140,6 +179,9 @@ defmodule AlchemyCore.Connection.Negotiation do
       :wantyes ->
         neg = neg |> cancel_timer(side, option) |> put(side, option, :no)
         call(neg, handlers, index, event, [])
+
+      :wantno ->
+        call(leave_wantno(neg, side, option, :no), handlers, index, event, [])
 
       :yes ->
         neg = put(neg, side, option, :no)
@@ -189,14 +231,15 @@ defmodule AlchemyCore.Connection.Negotiation do
     sends ++ [op | transforms]
   end
 
-  defp emit_one({:subnegotiation, option, payload}, {neg, ops}),
+  defp emit_one({:subnegotiation, option, payload}, {neg, ops}, _snapshot),
     do: {neg, [{:send, Encoder.command(:subnegotiation, {option, payload})} | ops]}
 
-  defp emit_one({verb, option}, {neg, ops}) when verb in [:will, :wont, :do, :dont] do
-    side = if verb in [:will, :wont], do: :local, else: :remote
+  defp emit_one({verb, option}, {neg, ops}, snapshot) when verb in [:will, :wont, :do, :dont] do
+    side = side_of(verb)
     send = {:send, Encoder.command(verb, option)}
+    positive? = verb in [:will, :do]
 
-    case {verb in [:will, :do], get(neg, side, option)} do
+    case {positive?, get(neg, side, option)} do
       {true, state} when state in [:yes, :wantyes] ->
         {neg, ops}
 
@@ -206,12 +249,57 @@ defmodule AlchemyCore.Connection.Negotiation do
       {true, :no} ->
         {neg |> put(side, option, :wantyes) |> arm_timer(side, option), [send | ops]}
 
+      {true, :wantno} ->
+        {put_queue(neg, side, option), ops}
+
+      {false, :wantno} ->
+        {clear_queue(neg, side, option), ops}
+
       {false, :no} ->
         {neg, ops}
+
+      # A pre-existing `:yes` waits at `:wantno`. A `:yes` this batch just
+      # reached, as in TIMING-MARK, still settles to `:no`.
+      {false, :yes} ->
+        if snapshot_state(snapshot, side, option) == :yes do
+          {enter_wantno(neg, side, option), [send | ops]}
+        else
+          {neg |> cancel_timer(side, option) |> put(side, option, :no), [send | ops]}
+        end
 
       {false, _state} ->
         {neg |> cancel_timer(side, option) |> put(side, option, :no), [send | ops]}
     end
+  end
+
+  defp remember_request(neg, side, option, verb) do
+    if get(neg, side, option) == :wantno do
+      if verb in [:will, :do],
+        do: put_queue(neg, side, option),
+        else: clear_queue(neg, side, option)
+    else
+      neg
+    end
+  end
+
+  defp enter_wantno(neg, side, option) do
+    neg
+    |> cancel_timer(side, option)
+    |> put(side, option, :wantno)
+    |> clear_queue(side, option)
+  end
+
+  defp leave_wantno(neg, side, option, next) do
+    neg
+    |> put(side, option, next)
+    |> clear_queue(side, option)
+  end
+
+  defp side_of(verb) when verb in [:will, :wont], do: :local
+  defp side_of(verb) when verb in [:do, :dont], do: :remote
+
+  defp snapshot_state(snapshot, side, option) do
+    snapshot |> Map.fetch!(side) |> Map.get(option, :no)
   end
 
   defp arm_timer(neg, side, option) do
@@ -234,6 +322,16 @@ defmodule AlchemyCore.Connection.Negotiation do
 
   defp negative(:local), do: :wont
   defp negative(:remote), do: :dont
+
+  defp queue(neg, side, option), do: Map.get(neg.queues, {side, option}, :empty)
+
+  defp put_queue(neg, side, option) do
+    %{neg | queues: Map.put(neg.queues, {side, option}, :opposite)}
+  end
+
+  defp clear_queue(neg, side, option) do
+    %{neg | queues: Map.delete(neg.queues, {side, option})}
+  end
 
   defp get(neg, side, option), do: neg |> Map.fetch!(side) |> Map.get(option, :no)
 
