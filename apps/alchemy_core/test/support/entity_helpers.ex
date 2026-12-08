@@ -98,4 +98,46 @@ defmodule AlchemyCore.EntityHelpers do
   def child_pid(branch, child_id) do
     branch |> branch_children() |> Keyword.fetch!(child_id)
   end
+
+  def contents_pid(branch), do: child_pid(branch, AlchemyCore.Entity.Contents)
+
+  def contents_children(contents),
+    do: apply(AlchemyCore.Entity.Contents, :children, [contents])
+
+  def await_new_server(id, old_pid, timeout \\ 5_000) do
+    deadline = System.monotonic_time(:millisecond) + timeout
+    do_await_new_server(id, old_pid, deadline)
+  end
+
+  defp do_await_new_server(id, old_pid, deadline) do
+    case apply(EntitySupervisor, :whereis, [id]) do
+      pid when is_pid(pid) and pid != old_pid ->
+        pid
+
+      _ ->
+        if System.monotonic_time(:millisecond) >= deadline do
+          raise "entity #{inspect(id)} did not replace its server"
+        end
+
+        receive do
+        after
+          10 -> do_await_new_server(id, old_pid, deadline)
+        end
+    end
+  end
+
+  def attach_child_telemetry(test_pid, entity_id) do
+    handler_id = {__MODULE__, :child, make_ref()}
+
+    :ok =
+      :telemetry.attach_many(
+        handler_id,
+        [[:alchemy, :entity, :child, :restarted], [:alchemy, :entity, :child, :gave_up]],
+        &__MODULE__.forward_telemetry/4,
+        {test_pid, entity_id}
+      )
+
+    ExUnit.Callbacks.on_exit(fn -> :telemetry.detach(handler_id) end)
+    handler_id
+  end
 end
