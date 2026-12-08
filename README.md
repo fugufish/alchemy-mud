@@ -419,6 +419,48 @@ and an event claimed by an earlier handler does not reach MTTS. An idle timeout
 reports the frame through `flush/1`; a client disconnect before then does not
 report it.
 
+### MXP (option 91)
+
+The `apps/alchemy_mxp` app provides the `:mxp` plugin and protocol-handler key.
+MXP is off by default. Enable the app and its handler key in the runtime and
+listener configuration:
+
+```elixir
+config :alchemy_runtime, :plugins, [:alchemy_mxp]
+
+config :alchemy_core, AlchemyCore.TcpListener,
+  connection: [protocol_handlers: [:mxp]]
+```
+
+`:alchemy_mxp` depends on `:alchemy_telnet` for `AlchemyTelnet.QMethod`; the
+Telnet library does not need to be enabled as a plugin. The handler initially
+offers `WILL 91`. A client `DO 91` accepts MXP; the server then sends the MXP
+start subnegotiation `IAC SB 91 IAC SE` (`255, 250, 91, 255, 240`) and delivers
+`{:mxp, :active}` to the session. When MXP becomes inactive, the session gets
+`{:mxp, :inactive}`. These frames are returned through the four-tuple
+`negotiate/2` hook, after negotiation output is queued. After a disable, the
+client can send `DO 91` again on the same connection; the server replies
+`WILL 91`, sends the start subnegotiation, and delivers a new active frame.
+
+To send MXP output, return or push `{:mxp, mode, segments}` where `mode` is
+`:open`, `:secure`, `:locked`, or `:reset`, and `segments` is an ordered list of
+`{:markup, binary}` (trusted authored MXP) and `{:text, binary}` (literal text).
+For example, `{:mxp, :secure, [{:markup, "<B>"}, {:text, player_name},
+{:markup, "</B>"}]}`. Always put user-provided text in a `{:text, _}` segment:
+the formatter removes ESC and escapes `&`, `<`, `>`, `"`, and `'` in open,
+secure, and reset modes (`'` becomes `&apos;`).
+Do not send user text as `{:markup, _}`. Plain `{:text, text}` output bypasses
+this MXP escaping and can be interpreted by a client in open mode. When MXP is
+inactive, tagged output has no mode bytes: markup is stripped to plain text and
+text is passed through with ESC removed. Invalid MXP messages are not encoded.
+
+Active output begins with `ESC[0z` for open, `ESC[1z` for secure, `ESC[2z` for
+locked, or `ESC[3z` for reset. Modes 0, 1, and 2 last for the current line;
+newline returns to the default, which starts open. Locked output reapplies
+`ESC[2z` after each newline. `{:mxp, ...}` is its own output shape, not a
+`{:prompt, ...}`; it does not receive an EOR marker. The listener port is
+assigned through `MUD_PORT` as described above.
+
 ## Plugins
 
 Configure plugins as an explicit list of OTP application atoms. Each
