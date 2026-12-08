@@ -1,5 +1,5 @@
 # Plan: Protocol plugin: MCCP
-**Status:** Draft
+**Status:** Approved
 **Task:** T8 Protocol plugin: MCCP (#8)
 **PRD:** GitHub issue #8@4fadaf8
 
