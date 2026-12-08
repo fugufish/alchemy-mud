@@ -85,7 +85,12 @@ Sources: issue #45 is the product source of truth. The approved `qa-plan.md` @ `
 - Do not edit `lib/alchemy/entity.ex`, `lib/alchemy/entity/spawn.ex`, `plugin.ex`, `plugin/registration.ex`, `plugin_loader.ex`, `test/support/fixture_entities.ex` or `test/support/fixture_plugins.ex`. The new fixtures go in a new `test/support/index_fixtures.ex`.
 - The only shared file is `README.md`. T45 adds a new subsection under `## Entities` (lines ~27–70). T44 edits line ~486, so expect at most a trivial merge.
 - T44's `Spawn` calls `Components.put/3` outside any entity context, so those writes are pure there. The server seeds membership from `attach_data.components` (Decision 3), so no change to `spawn.ex`, `SpawnEntity` or plugin code is needed.
-- **Spawn test step.** Task 1 adds one extra S1 case: an entity spawned with `:health` through `Alchemy.Entity.spawn/3` appears in `Index.with_component(:health)`. Use a transient type to avoid needing a database, or `EntityStoreCase` for a durable one. This case is not a new qa-plan row: it is an extra S1 case because a spawned entity is a live entity. If the controller wants it tracked as its own scenario, the qa-plan needs a matching row (proposed S11). Write it only once T44 is on main. Until then, tag it `@tag :requires_t44` and skip it with a reason that names PR #75.
+- **Spawn test steps.** Task 1 adds two extra S1 cases, both spawning a transient type with `:health`.
+  - The first asserts that a spawned entity appears in `Index.with_component(:health)`.
+  - The second uses a type whose `init/1` deletes the seeded `:health` key through `Components.delete/2`. It asserts the entity is not indexed for `:health` once it is running, which proves that a delete during `init/1` is applied before registration.
+  - Both call `Alchemy.Entity.Spawn.spawn/4` with an injected `registry:` and `repo: Alchemy.Repo`, as T44's `entity_spawn_test.exs` does. The registry is a private ETS table that the test process owns, filled from the `:entity_valid` fixture snapshot. Do not use `Alchemy.Entity.spawn/3`: it reads the production `PluginRegistry`, which does not contain the fixture types, so it returns `{:error, {:unknown_entity_type, _}}`.
+  - These cases are not new qa-plan rows; they extend S1, because a spawned entity is a live entity. If the controller wants them tracked as their own scenario, the qa-plan needs a matching row (proposed S11).
+  - Until T44 is on main, tag both `@tag :requires_t44` and `@tag skip: "PR #75 has not merged"`. `test_helper.exs` excludes no tags, so the `:requires_t44` tag alone would not skip them. Remove the `skip:` tag after the rebase.
 
 **Known gap (from the qa-plan risk list):**
 
@@ -129,19 +134,27 @@ Do not edit `fixture_entities.ex` or `fixture_plugins.ex` (T44 conflict).
 - S4: use `parent:` children, `detach/1` one child, and assert `children_of(container)` equals exactly the remaining child.
 - S5: assert that both the component query and `children_of` exclude the entity right after `detach/1` returns.
 - S6: attach with `max_restarts: 0`. If attach validation rejects `0`, use `max_restarts: 1` and crash twice. First confirm the rows exist (a query includes the id) so a vacuous pass is ruled out. Then crash the entity with a raising `handle_event` and poll `status/1` until it returns `:not_found`; with no restart budget it stays that way. Assert `Index.owner(id) == nil` and that the rows are absent. Then attach the same id again, wait for `:running`, and assert the rows are back. A second case keeps the default budget: crash once, `await_running/1` the new incarnation, and assert its rows are present and `owner(id)` is the new pid.
-- S9: 50 entities, all attached with `max_restarts: 0`, so a kill is final and an id never comes back under a new incarnation. A task attaches entities, detaches a subset and kills a subset (`Process.exit(server, :kill)` to exercise the `DOWN` path). Meanwhile a sampler task records query results with a monotonic timestamp. A confirmer records the time at which each detached or killed id first has `Index.owner(id) == nil`; that is its "confirmed exited" time. Assert that no sample taken after an id's confirmed time contains that id. After everything settles, build the expected set from the ids whose `EntitySupervisor.status/1` returns `:running`, and assert that the final query equals that set exactly. Do not ban an id merely because `owner(id)` changed: with a restart budget a new incarnation may legitimately own it, which is why this scenario uses a budget of 0.
+- S9: 50 entities, all attached with `max_restarts: 0`, so a kill is final and an id never comes back under a new incarnation. A task attaches entities, detaches a subset and kills a subset (`Process.exit(server, :kill)` to exercise the `DOWN` path). Meanwhile a sampler task records query results with a monotonic timestamp. A confirmer starts watching an id only after both of these hold: it has observed a non-nil `Index.owner(id)` for that id once the id is running, and the detach or kill for that id has been issued. From that point it records the first time `Index.owner(id) == nil`; that is the id's "confirmed exited" time. A `nil` owner before attach or before registration does not count. Assert that no sample taken after an id's confirmed time contains that id. After everything settles, build the expected set from the ids whose `EntitySupervisor.status/1` returns `:running`, and assert that the final query equals that set exactly. Do not ban an id merely because `owner(id)` changed: with a restart budget a new incarnation may legitimately own it, which is why this scenario uses a budget of 0.
 - S10: assert the results are plain ids. Read `:ets.tab2list(Index.membership_table())` and assert that every row is a 1-tuple whose key matches the Decision 2 shapes and contains no `hp` value.
 
 **`entity_index_fallback_test.exs` (S7).** Use `AlchemyCore.EntityStoreCase` and the T42 store's `insert/2` and `save/2` with `Health` and without attaching. Call `AlchemyCore.Entity.Store.Query.with_component(repo, :health)` through the same test repo, plus the `with_components/2` and `children_of/2` variants. Assert the id is present there and absent from `Index.with_component(:health)`.
 
-**`entity_query_system_test.exs` (S8).** Subscribe the fixture system on the virtual clock (`AlchemyCore.TestTickClock` and `TickSchedulerHelpers`). Attach two `RegenEntity` with `GuardedHealth` and one without it. Drive one eligible tick with `tick/1`, then call `await_completion(ctx, system_id, 1)` so the handler, and therefore every `emit/1`, has finished. Only then do the `:read` checks. Each check is a `dispatch` to the same `{:entity, id}` route; the bus orders events per target route, so the check is queued behind the emitted `:regen`. Assert the following:
+**`entity_query_system_test.exs` (S8).** In `setup`, call `TickSchedulerHelpers.attach_telemetry/0`, or `/1`, before starting the scheduler; without it, `await_completion/3` never receives the completion-lag telemetry and times out. Subscribe the fixture system on the virtual clock (`AlchemyCore.TestTickClock` and `TickSchedulerHelpers`). Attach two `RegenEntity` with `GuardedHealth` and one without it. Drive one eligible tick with `tick/1`, then call `await_completion(ctx, system_id, 1)` so the handler, and therefore every `emit/1`, has finished. Only then do the `:read` checks. Each check is a `dispatch` to the same `{:entity, id}` route; the bus orders events per target route, so the check is queued behind the emitted `:regen`. Assert the following:
 
 - Both matching entities' `:read` round trips show the change.
 - The non-matching entity is unchanged.
 - No `{:foreign_write, _}` message arrives.
 - The helper returned `{:ok, ids}` without `:nested_dispatch`.
 
-**Spawn test step (extra S1 case).** Add the spawned-entity case from the T44 notes to `entity_index_test.exs`. Register a fixture entity type and component through a test plugin the way T44's `entity_spawn_test.exs` does. Put any new fixture plugin in `index_fixtures.ex`, not `fixture_plugins.ex`. Skip it with `@tag :requires_t44` if T44 is not yet on main.
+**Spawn test steps (extra S1 cases).** Add the two spawned-entity cases from the T44 notes to `entity_index_test.exs`. Build the setup the way T44's `entity_spawn_test.exs` does:
+
+1. Check out the `Alchemy.Repo` sandbox.
+2. Load the `:entity_valid` fixture plugin with `TestFixtures.load/1`.
+3. Pass it to `PluginLoader.load/1`, through `apply/3`.
+4. Insert its registrations into a private named public ETS table that the test process owns.
+5. Call `Alchemy.Entity.Spawn.spawn/4`, through `apply/3`, with `type_key = TestFixtures.module(:entity_valid).transient_key()`, components `%{health: %{hp: 10}}` and opts `[registry: table, repo: Alchemy.Repo]`.
+
+Steps 2 and 3 reuse T44's fixture plugin unchanged; do not edit `fixture_plugins.ex`. For the second case, add a `DroppingSpawnEntity` fixture to `index_fixtures.ex`. Its `init/1` takes the attach data's `%Components{}`, calls `Components.delete(components, Health)` and keeps the result. Insert a copy of the transient type's registration into the private table under a new key, with `module: DroppingSpawnEntity`. Spawn that type, wait for `status/1 == :running`, and assert the id is absent from `Index.with_component(:health)`. Detach spawned ids in `on_exit`. Until T44 is on main, tag both cases `@tag :requires_t44` and `@tag skip: "PR #75 has not merged"`.
 
 Every new assertion must fail on main before the runtime tasks begin.
 
@@ -199,7 +212,7 @@ Do not edit `store.ex`.
 **Files:** apps/alchemy_core/lib/alchemy_core/entity/server.ex, apps/alchemy_core/lib/alchemy/entity/components.ex
 **Covers:** S1, S2, S3, S4, S5, S6, S9, S10
 
-**Rebase first.** Before editing `server.ex`, make sure the branch is rebased onto a main that contains T44 (PR #75); if it is not, rebase it now. T44 does not edit `server.ex` or `components.ex`, but the spawn auto-tracking and the extra S1 spawn case need T44's attach-data shape and `Alchemy.Entity.spawn/3`. Then un-skip the `@tag :requires_t44` case.
+**Rebase first.** Before editing `server.ex`, make sure the branch is rebased onto a main that contains T44 (PR #75); if it is not, rebase it now. T44 does not edit `server.ex` or `components.ex`, but the spawn auto-tracking and the extra S1 spawn cases need T44's attach-data shape, `Alchemy.Entity.Spawn.spawn/4` (called with an injected `registry:` and `repo: Alchemy.Repo`) and its `:entity_valid` fixture plugin. After the rebase, remove the `@tag skip: "PR #75 has not merged"` lines from both `:requires_t44` cases.
 
 **Server.**
 
@@ -262,7 +275,7 @@ Run the three new test files, then `mix test`, `mix compile --warnings-as-errors
 
 - `supervision_order_test.exs`, `entity_components_test.exs`, `entity_store_test.exs`, T44's `entity_spawn_test.exs` and the T43 container tests pass unchanged.
 - The branch is rebased onto a main that contains T44, and no T44-owned file appears in `git diff main`.
-- The spawn case in `entity_index_test.exs` runs and is not skipped.
+- Both spawn cases in `entity_index_test.exs`, indexed and deleted-in-`init/1`, run and pass. No `skip:` tag remains.
 - After an `Index` restart, a parented entity's `children_of/1` membership is restored (manual probe: `Process.exit(Process.whereis(AlchemyCore.Entity.Index), :kill)` in an IEx or test session). Record the result as follow-up evidence, because no scenario covers it.
 - The membership rows match the Decision 2 shapes.
 - `Alchemy.Systems` calls only `EventBus.emit/1`.
