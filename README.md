@@ -466,10 +466,10 @@ MXP is off by default. Enable the app and its handler key in the runtime and
 listener configuration:
 
 ```elixir
-config :alchemy_runtime, :plugins, [:alchemy_mxp]
+config :alchemy_runtime, :plugins, [:alchemy_mxp, :alchemy_telnet]
 
 config :alchemy_core, AlchemyCore.TcpListener,
-  connection: [protocol_handlers: [:mxp]]
+  connection: [protocol_handlers: [:mxp, :telnet_baseline]]
 ```
 
 `:alchemy_mxp` depends on `:alchemy_telnet` for `AlchemyTelnet.QMethod`; the
@@ -559,11 +559,11 @@ that supervisor's restart limit stops the plugin subtree without stopping core.
 ### Web health endpoint
 
 The `:alchemy_web` plugin serves an unauthenticated `GET /health` endpoint.
-Enable it by adding the app to the runtime plugin list in
-`config/config.exs` (then rebuild the release if using one):
+Enable it by adding the app alongside `:alchemy_telnet` in the explicit runtime
+plugin list in `config/config.exs` (then rebuild the release if using one):
 
 ```elixir
-config :alchemy_runtime, :plugins, [:alchemy_web]
+config :alchemy_runtime, :plugins, [:alchemy_web, :alchemy_telnet]
 ```
 
 With `WEB_PORT` set to a valid port, start the application and probe it with:
