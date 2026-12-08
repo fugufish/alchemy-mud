@@ -540,6 +540,95 @@ newline returns to the default, which starts open. Locked output reapplies
 `{:prompt, ...}`; it does not receive an EOR marker. The listener port is
 assigned through `MUD_PORT` as described above.
 
+### Mud Client Compression Protocol (MCCP)
+
+The `apps/alchemy_mccp` app is the `:mccp` plugin. It registers the `:mccp`
+protocol handler, which owns MCCP2 (COMPRESS2, option 86) only. It is off by
+default. Add the plugin app to the runtime plugin list and its registration
+key to the listener's protocol handlers:
+
+```elixir
+config :alchemy_runtime, :plugins, [:alchemy_mccp]
+
+config :alchemy_core, AlchemyCore.TcpListener,
+  connection: [protocol_handlers: [:mccp]]
+```
+
+`:alchemy_mccp` depends on `:alchemy_telnet`, and `:alchemy_telnet` must be on
+the code path because the handler calls `AlchemyTelnet.QMethod`. Core does not
+depend on `:alchemy_mccp`. The listener port comes from `MUD_PORT`. The plugin
+publishes no port of its own.
+
+The handler option `offer` defaults to `true`. Registering `:mccp` passes the
+registration's empty metadata, so a connection offers `WILL 86` at startup.
+To leave the offer off, list the handler directly instead of the key:
+
+```elixir
+config :alchemy_core, AlchemyCore.TcpListener,
+  connection: [handlers: [{AlchemyMccp.Handler, offer: false}]]
+```
+
+Do not configure the `:mccp` key and `AlchemyMccp.Handler` together: both own
+option 86, and listener validation rejects the duplicate owner.
+
+With that default offer, the client's `DO 86` accepts it and the server sends
+only the raw start marker `IAC SB 86 IAC SE` (`255, 250, 86, 255, 240`). Core
+queues the marker before it installs the transform, so the marker and every
+earlier byte stay raw. A duplicate `DO 86` gets no reply. When the server's
+side is off (`offer: false`, a refused or timed-out offer, or compression
+already ended), a client `DO 86` is answered with `WILL 86` and then a new raw
+marker, and a new zlib stream starts.
+
+An unsolicited `WILL 86` is refused with `DONT 86` on every request. `WONT 86`
+is ignored while the client's side is already off. A `DONT 86` that refuses
+the pending offer sends nothing. An unanswered offer times out after
+`negotiation_timeout_ms` and leaves the option off. Those paths do not open a
+zlib stream.
+
+Accepting `DO 86` opens one zlib stream on the connection process with
+`:zlib.deflateInit/1` (the zlib wrapper). Each later non-empty write is
+sync-flushed (`:zlib.deflate/3` with `:sync`) on that same stream, so a client
+can inflate each chunk while the stream remains open. Core NVT-encodes text
+and prompts before the transform. Negotiation and subnegotiation sent while
+compression is on, including a `DONT 86` that refuses `WILL 86` and replies
+from sibling handlers, travel on that stream. Inbound bytes stay on the normal
+Telnet parser: `decode/2` and `encode/2` pass, and the plugin does not inflate
+client data.
+
+`DONT 86` while compression is on finishes the stream. The client receives the
+zlib finish trailer raw, then one raw `WONT 86`, then raw output. The server
+sends no new `WILL 86` by itself. The next `DO 86` is answered with `WILL 86`,
+a new raw marker, and a new stream.
+
+A graceful session stop delivers the trailer as well. Final session output is
+written on the open stream first. Once the queue is idle, the connection
+finishes the transform, writes the trailer, and closes the socket after that
+write is sent. That finish clears the transform, so the following `terminate/2`
+does not finish it again. Idle timeout, an oversized frame under the
+`:disconnect` policy, output overflow, a peer close, and a transport error
+call `OutputQueue.release_transform/1` from `terminate/2` and write no trailer.
+Bytes already sync-flushed still inflate. Completing the zlib stream takes the
+trailer. `AlchemyMccp.Deflate.finish/1` deflates with `:finish`, then calls
+`:zlib.deflateEnd/1` and `:zlib.close/1`. A second call with `%{z: nil}`
+returns an empty trailer and does not call zlib.
+
+`finish/1` is an optional `Alchemy.Protocol.Transform` callback for any
+outbound transform. It receives the last state and returns
+`{trailer, new_state}`. `OutputQueue.set_transform/2` calls it once, on the
+connection process, when removing or replacing an installed transform that
+exports it. The trailer is written untransformed, ahead of later bytes. An
+empty trailer writes nothing. A trailer larger than `:max_output_queue_bytes`
+leaves the transform cleared, writes nothing, and the connection stops as a
+slow client. `OutputQueue.release_transform/1` is that same finish with the
+trailer discarded, and it does nothing when no transform is installed. A
+module without `finish/1` is cleared with no trailer. Both connection
+`terminate/2` clauses release the transform, including when the session
+`terminate/2` raises.
+
+Options 85 (MCCP1) and 87 (MCCP3) are unowned. Core answers every `DO` with
+`WONT` and every `WILL` with `DONT`, and it records no state. While MCCP2 is
+on, those refusals are part of the compressed stream.
+
 ## Plugins
 
 Configure plugins as an explicit list of OTP application atoms. Each
