@@ -16,6 +16,8 @@ defmodule AlchemyCore.Connection do
 
   use GenServer, restart: :temporary
 
+  @behaviour Alchemy.Outbound
+
   require Logger
 
   alias AlchemyCore.Connection.{Negotiation, OutputQueue}
@@ -48,10 +50,14 @@ defmodule AlchemyCore.Connection do
   @doc """
   Encodes `message` and queues it for the client.
 
+  An unclaimed `{:text, iodata}` or `{:prompt, iodata}` is NVT-encoded. Any
+  other unclaimed message is dropped.
+
   Returns `{:error, :slow_client}` when this push overflowed the output queue
   (the connection then stops), or `{:error, :closed}` when the connection is
   gone.
   """
+  @impl Alchemy.Outbound
   @spec push(GenServer.server(), term()) :: :ok | {:error, :slow_client | :closed}
   def push(conn, message) do
     GenServer.call(conn, {:push, message})
@@ -270,7 +276,16 @@ defmodule AlchemyCore.Connection do
     |> reply()
   end
 
+  # Handlers that export `flush/1` report their last frames before the close,
+  # unless the session has already asked to stop. The stop is `:normal`
+  # whatever the session does with them.
   def handle_info({:alchemy_idle_timeout, token}, %{idle: {_timer, token}} = state) do
+    state =
+      case flush_handlers(state) do
+        [] -> state
+        frames -> frames |> handle_frames(state) |> result_state()
+      end
+
     close_transport(state)
     {:stop, :normal, state}
   end
@@ -348,30 +363,49 @@ defmodule AlchemyCore.Connection do
     apply_ops(%{state | negotiation: negotiation, handlers: handlers}, ops)
   end
 
+  # A handler's decode outs are applied before any frame reaches the session,
+  # and before the next parser event is processed.
   defp run_event(event, state) do
-    {frames, state} = decode(event, state)
-    handle_frames(frames, state)
+    {frames, outs, state} = decode(event, state)
+    {negotiation, ops} = Negotiation.emit(state.negotiation, outs)
+
+    case apply_ops(%{state | negotiation: negotiation}, ops) do
+      {:ok, state} -> handle_frames(frames, state)
+      other -> other
+    end
   end
 
+  # `{:pass, frames, outs, state}` never claims the event: its frames and outs
+  # accumulate in handler order ahead of whatever the event finally yields.
   defp decode(event, state) do
     result =
       state.handlers
       |> Enum.with_index()
-      |> Enum.reduce_while({:pass, state.handlers}, fn {{module, handler_state}, index},
-                                                       {:pass, handlers} ->
+      |> Enum.reduce_while({:pass, state.handlers, [], []}, fn {{module, handler_state}, index},
+                                                               {:pass, handlers, pre, outs} ->
         case module.decode(event, handler_state) do
           {:frames, frames, handler_state} ->
-            {:halt, {:frames, frames, List.replace_at(handlers, index, {module, handler_state})}}
+            handlers = List.replace_at(handlers, index, {module, handler_state})
+            {:halt, {:frames, handlers, pre ++ frames, outs}}
 
           {:pass, handler_state} ->
-            {:cont, {:pass, List.replace_at(handlers, index, {module, handler_state})}}
+            {:cont, {:pass, List.replace_at(handlers, index, {module, handler_state}), pre, outs}}
+
+          {:pass, frames, more_outs, handler_state} ->
+            handlers = List.replace_at(handlers, index, {module, handler_state})
+            {:cont, {:pass, handlers, pre ++ frames, outs ++ more_outs}}
         end
       end)
 
     case {result, event} do
-      {{:frames, frames, handlers}, _} -> {frames, %{state | handlers: handlers}}
-      {{:pass, handlers}, {:line, line}} -> {[{:line, line}], %{state | handlers: handlers}}
-      {{:pass, handlers}, _} -> {[], %{state | handlers: handlers}}
+      {{:frames, handlers, frames, outs}, _} ->
+        {frames, outs, %{state | handlers: handlers}}
+
+      {{:pass, handlers, pre, outs}, {:line, line}} ->
+        {pre ++ [{:line, line}], outs, %{state | handlers: handlers}}
+
+      {{:pass, handlers, pre, outs}, _} ->
+        {pre, outs, %{state | handlers: handlers}}
     end
   end
 
@@ -427,6 +461,9 @@ defmodule AlchemyCore.Connection do
       {nil, {:text, text}} ->
         {Encoder.escape(text), state}
 
+      {nil, {:prompt, text}} ->
+        {Encoder.escape(text), state}
+
       {nil, _} ->
         Logger.warning("dropping output no protocol handler encodes: #{inspect(message)}")
         {nil, state}
@@ -440,6 +477,9 @@ defmodule AlchemyCore.Connection do
 
       {:transform, transform}, {:ok, state} ->
         {:cont, {:ok, %{state | queue: OutputQueue.set_transform(state.queue, transform)}}}
+
+      {:frames, frames}, {:ok, state} ->
+        frames |> handle_frames(state) |> halt_unless_ok()
     end)
   end
 
@@ -473,6 +513,19 @@ defmodule AlchemyCore.Connection do
   defp stop_reason(reason) when reason in [:normal, :shutdown], do: reason
   defp stop_reason({:shutdown, _} = reason), do: reason
   defp stop_reason(reason), do: {:shutdown, reason}
+
+  defp flush_handlers(%{closing: closing}) when closing != nil, do: []
+
+  defp flush_handlers(state) do
+    Enum.flat_map(state.handlers, fn {module, handler_state} ->
+      if Code.ensure_loaded?(module) and function_exported?(module, :flush, 1),
+        do: module.flush(handler_state),
+        else: []
+    end)
+  end
+
+  defp result_state({:ok, state}), do: state
+  defp result_state({:stop, _reason, state}), do: state
 
   defp ack(%{handle: %Handle{adapter: adapter} = handle}), do: :ok = adapter.ack(handle)
 
