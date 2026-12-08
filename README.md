@@ -206,11 +206,27 @@ result of `new/0` in handler state, use `request/4` for local offers and
 `inbound/3` for peer verbs, and use `timeout/3` for core timeout events. The
 helper tracks each `{side, option}` independently and implements RFC 1143's
 `:no`, `:yes`, `:wantno`, and `:wantyes` states plus the `:empty`/`:opposite`
-queue. Core has no persistent `:wantno` state: after a callback produces
-`:wantno`, settle it in that same callback by feeding `DONT` for `:us` or
-`WONT` for `:him` through `inbound/3`. Do this after a disable request and when
-a crossed offer transitions to `:wantno`; a queued opposite enable is emitted
-by that transition.
+queue. When a handler emits `WONT` or `DONT` for a side that was `:yes` at the
+start of its output batch, core also enters `:wantno` and forwards the peer's
+real `DONT` or `WONT` to the owner. Pass that event to `inbound/3`; do not feed
+a synthetic confirmation. A queued opposite enable is emitted then. Other code
+can ask an option's owner to negotiate with
+`AlchemyCore.Connection.request_option/3`, which delivers
+`{:request, verb, option}` to the owner's `negotiate/2`.
+
+### ECHO option
+
+`apps/alchemy_echo` registers `:echo` (option 1) as an opt-in protocol plugin.
+Add `:alchemy_echo` to `config :alchemy_runtime, :plugins` and `:echo` to
+`connection: [protocol_handlers: [:telnet_baseline, :echo]]`.
+
+For a password or login prompt, call `AlchemyEcho.suppress/1` before the prompt
+to stop client local echo, then call `AlchemyEcho.restore/1` after the secret
+is read. Both take a connection pid and return `:ok | {:error,
+:invalid_request | :unowned_option | :slow_client | :closed}` (`:ok` means the
+request was applied, not that the peer agreed). ECHO state is per connection and
+disappears on close; restore stays pending (`:wantno`) until the client
+confirms, and no input is logged.
 
 Outbound base NVT text encoding sends a bare carriage return as `CR NUL`,
 keeps an existing `CR LF` pair unchanged, converts a bare line feed to
