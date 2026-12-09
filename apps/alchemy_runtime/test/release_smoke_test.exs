@@ -91,6 +91,8 @@ defmodule AlchemyRuntime.ReleaseSmokeTest do
       # Unset an inherited POSTGRES_DB so the release uses the default
       # alchemy_dev database that bin/setup provisions.
       {"POSTGRES_DB", nil},
+      # The web plugin refuses to start without a 64-byte-or-longer secret.
+      {"SECRET_KEY_BASE", Base.encode64(:crypto.strong_rand_bytes(48))},
       # Unique node name so concurrent worktrees do not collide.
       {"RELEASE_NODE", "alchemy_smoke_#{db_port || "none"}"}
     ]

@@ -7,9 +7,14 @@ defmodule AlchemyCore.PluginWorkerSupervisor do
   within `max_seconds`, this supervisor exits with `:shutdown`.
   `AlchemyCore.PluginSupervisor` starts it as a temporary child, so the
   subtree stays down and the rest of core keeps running.
+
+  A worker's tagged `{:plugin_unavailable, reason}` startup refusal skips
+  this plugin subtree. Other startup errors still abort core startup.
   """
 
   use Supervisor
+
+  require Logger
 
   @max_restarts 3
   @max_seconds 5
@@ -30,7 +35,14 @@ defmodule AlchemyCore.PluginWorkerSupervisor do
   end
 
   def start_link({plugin_id, specs}) do
-    Supervisor.start_link(__MODULE__, {plugin_id, specs})
+    case Supervisor.start_link(__MODULE__, {plugin_id, specs}) do
+      {:error, {:shutdown, {:failed_to_start_child, _id, {:plugin_unavailable, reason}}}} ->
+        Logger.warning("plugin #{inspect(plugin_id)} unavailable: #{inspect(reason)}")
+        :ignore
+
+      result ->
+        result
+    end
   end
 
   @impl true

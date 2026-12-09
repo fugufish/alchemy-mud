@@ -10,6 +10,10 @@ defmodule AlchemyWeb.Supervisor do
   depending on `:alchemy_core` are deliberately not started from here: this
   runs while `:alchemy_core` is still starting, and doing so would deadlock
   the application controller.
+
+  Before starting those libraries or the endpoint, the web plugin requires
+  `SECRET_KEY_BASE` from the OS environment to be at least 64 bytes. A missing
+  or short value refuses startup with a tagged `:plugin_unavailable` error.
   """
 
   use Supervisor
@@ -17,8 +21,16 @@ defmodule AlchemyWeb.Supervisor do
   @library_apps [:phoenix_pubsub, :phoenix, :bandit]
 
   def start_link(arg) do
-    with :ok <- start_library_apps() do
+    with :ok <- validate_secret_key_base(),
+         :ok <- start_library_apps() do
       Supervisor.start_link(__MODULE__, arg, name: __MODULE__)
+    end
+  end
+
+  defp validate_secret_key_base do
+    case System.get_env("SECRET_KEY_BASE") do
+      secret when is_binary(secret) and byte_size(secret) >= 64 -> :ok
+      _ -> {:error, {:plugin_unavailable, :invalid_secret_key_base}}
     end
   end
 

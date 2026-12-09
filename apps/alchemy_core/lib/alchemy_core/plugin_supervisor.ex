@@ -30,6 +30,10 @@ defmodule AlchemyCore.PluginSupervisor do
   declares children. The table is created even when no plugins are
   configured. The `:table` start option selects the table name; the default
   is `AlchemyCore.PluginRegistry.table_name/0`.
+
+  A plugin worker's tagged `:plugin_unavailable` startup refusal leaves only
+  that plugin subtree absent; other plugin workers and core continue to start.
+  Other worker startup errors still abort core startup.
   """
 
   use Supervisor, restart: :permanent
