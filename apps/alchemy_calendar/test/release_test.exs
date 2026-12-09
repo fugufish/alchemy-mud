@@ -7,6 +7,7 @@ defmodule AlchemyCalendar.ReleaseTest do
   @database "alchemy_calendar_release"
   @core_baseline 20_261_204_000_000
   @calendar_version 20_261_207_004_600
+  @world_clock_version 20_261_209_004_800
 
   @eval_expr """
   Application.load(:alchemy_runtime)
@@ -28,7 +29,7 @@ defmodule AlchemyCalendar.ReleaseTest do
   IO.puts("CALENDAR:" <> Base.encode64(:erlang.term_to_binary(result)))
   """
 
-  test "release ships and migrates calendar with no calendar processes" do
+  test "release ships and migrates calendar and world clocks with no calendar processes" do
     release = Module.concat(["Alchemy", "Release"])
     assert Code.ensure_loaded?(release)
 
@@ -64,9 +65,12 @@ defmodule AlchemyCalendar.ReleaseTest do
     assert [_, encoded] = Regex.run(~r/CALENDAR:(\S+)/, eval_output), eval_output
     result = encoded |> Base.decode64!() |> :erlang.binary_to_term()
 
+    clock_supervisor = Module.concat(["AlchemyCalendar", "WorldClock", "Supervisor"])
+
     assert {:ok, snapshot} = result.loader
     assert :calendar in snapshot.ids
-    assert %{id: :calendar, specs: []} in snapshot.children
+    assert %{id: :calendar, specs: [spec]} = Enum.find(snapshot.children, &(&1.id == :calendar))
+    assert %{start: {^clock_supervisor, :start_link, [_opts]}, type: :supervisor} = spec
     refute Enum.any?(snapshot.registrations, &(&1.owner == :calendar))
 
     assert {:ok, sources} = result.sources
@@ -90,6 +94,11 @@ defmodule AlchemyCalendar.ReleaseTest do
              &(&1.version == @calendar_version and &1.owner == :calendar and &1.status == :up)
            )
 
+    assert Enum.any?(
+             migrations,
+             &(&1.version == @world_clock_version and &1.owner == :calendar and &1.status == :up)
+           )
+
     assert result.mod == []
     assert result.repo == nil
     assert result.calendar_processes == []
@@ -106,6 +115,11 @@ defmodule AlchemyCalendar.ReleaseTest do
                Postgrex.query!(conn, "SELECT to_regclass('calendar_revisions')::text", [])
 
       assert table == "calendar_revisions"
+
+      assert %{rows: [[clocks]]} =
+               Postgrex.query!(conn, "SELECT to_regclass('world_clocks')::text", [])
+
+      assert clocks == "world_clocks"
     after
       GenServer.stop(conn)
     end
