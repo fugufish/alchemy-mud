@@ -1356,8 +1356,8 @@ trimmed and order is preserved. The parsed list replaces the committed list at
 boot, so the release does not need a rebuild:
 
 ```sh
-ALCHEMY_PLUGINS=alchemy_web bin/alchemy start
-ALCHEMY_PLUGINS=alchemy_web,alchemy_telnet bin/alchemy start
+ALCHEMY_PLUGINS=alchemy_web _build/prod/rel/alchemy/bin/alchemy start
+ALCHEMY_PLUGINS=alchemy_web,alchemy_telnet _build/prod/rel/alchemy/bin/alchemy start
 ```
 
 The first example runs the web plugin only. The second runs the web plugin and
