@@ -1,5 +1,5 @@
 # QA Plan: W1 — Transport-neutral data term and package registry
-**Status:** Draft
+**Status:** Approved
 **Task:** T125 W1 — Transport-neutral data term and package registry (#125)
 **PRD:** GitHub issue #125@2dc05ff
 
