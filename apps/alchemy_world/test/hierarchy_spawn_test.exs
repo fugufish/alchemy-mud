@@ -68,13 +68,16 @@ defmodule AlchemyWorld.HierarchySpawnTest do
        } do
     {:ok, world} = H.spawn(:world, nil, H.payload("root"), opts)
 
-    for components <- [
-          %{description: %{name: "Missing"}},
-          %{slug: %{value: ""}},
-          %{slug: %{value: 42}},
-          %{slug: %{value: <<255>>}}
+    for {components, reason} <- [
+          {%{description: %{name: "Missing"}}, :missing},
+          {%{slug: %{value: ""}}, :blank},
+          {%{slug: %{value: 42}}, :not_a_string},
+          {%{slug: %{value: <<255>>}}, :not_storable}
         ] do
-      assert_slug_error(H.rejected_call(world, fn -> H.spawn(:area, world, components, opts) end))
+      assert_slug_error(
+        H.rejected_call(world, fn -> H.spawn(:area, world, components, opts) end),
+        reason
+      )
     end
 
     {:ok, area} = H.spawn(:area, world, H.payload("stable-area"), opts)
@@ -104,8 +107,41 @@ defmodule AlchemyWorld.HierarchySpawnTest do
     {:ok, world} = H.spawn(:world, nil, H.payload("root"), opts)
 
     for components <- [nil, "bare-slug", %{slug: "bare-slug"}] do
-      assert_slug_error(H.rejected_call(world, fn -> H.spawn(:area, world, components, opts) end))
+      assert_slug_error(
+        H.rejected_call(world, fn -> H.spawn(:area, world, components, opts) end),
+        :not_a_map
+      )
     end
+  end
+
+  test "components not registered on the type are rejected without writes", %{opts: opts} do
+    %{zone: zone} = H.chain(opts)
+    region_meta = %{scope: "nowhere", tags: %{}}
+
+    assert {:error, {:unknown_component, {:world, :world}, :region_meta}} =
+             H.rejected_call(nil, fn ->
+               H.spawn(
+                 :world,
+                 nil,
+                 Map.put(H.payload("meta-world"), :region_meta, region_meta),
+                 opts
+               )
+             end)
+
+    assert {:error, {:unknown_component, {:world, :room}, :region_meta}} =
+             H.rejected_call(zone, fn ->
+               H.spawn(
+                 :room,
+                 zone,
+                 Map.put(H.payload("meta-room"), :region_meta, region_meta),
+                 opts
+               )
+             end)
+
+    assert {:error, {:unknown_component, {:world, :world}, "slug"}} =
+             H.rejected_call(nil, fn ->
+               H.spawn(:world, nil, %{"slug" => %{value: "string-key"}}, opts)
+             end)
   end
 
   test "an uppercase parent id is canonicalised before core spawn", %{opts: opts} do
@@ -115,10 +151,10 @@ defmodule AlchemyWorld.HierarchySpawnTest do
     assert H.stored(area, modules).parent_id == world
   end
 
-  defp assert_slug_error({:error, {:component_cast, :slug, _reason}}), do: :ok
-  defp assert_slug_error({:error, {:invalid_slug, _reason}}), do: :ok
+  defp assert_slug_error({:error, {:component_cast, :slug, {:invalid_slug, reason}}}, reason),
+    do: :ok
 
-  defp assert_slug_error(other) do
-    flunk("expected a structured slug error, got: #{inspect(other)}")
+  defp assert_slug_error(other, reason) do
+    flunk("expected a #{inspect(reason)} slug error, got: #{inspect(other)}")
   end
 end

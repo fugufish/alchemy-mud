@@ -2,7 +2,7 @@ defmodule AlchemyWorld.Hierarchy do
   @moduledoc """
   Strict `world -> area -> zone -> room` parent rules.
 
-  `check_parent/3` reads the parent's persisted `owner_plugin` and `type`
+  `check_parent/3` (internal) reads the parent's persisted `owner_plugin` and `type`
   from the `entities` row. It never infers a type from a live process or
   from container metadata. A world must have no parent. Every other type
   needs a persisted parent of the exact type above it.
@@ -32,23 +32,18 @@ defmodule AlchemyWorld.Hierarchy do
   @spec type?(term()) :: boolean()
   def type?(type), do: type in @types
 
-  @doc "Returns the required parent type for `type`, or `nil` for a world."
-  @spec expected_parent(atom()) :: atom() | nil
-  def expected_parent(type), do: Map.fetch!(@parent_types, type)
-
-  @doc """
-  Checks that `parent` is a legal parent for `type` using `repo`.
-
-  Returns `{:ok, parent}` with the parent id in canonical lowercase form
-  (`nil` for a world), an `{:invalid_parent, ...}` error described on this
-  module, or `{:error, {:db, error}}` when the read fails. Pass the returned
-  id on, because core matches live parents by exact string.
-  """
+  # Internal to `AlchemyWorld.spawn/4`, which validates `type` first; any
+  # type outside `types/0` raises `KeyError`. Returns `{:ok, parent}` with
+  # the id in canonical lowercase form (`nil` for a world), an
+  # `{:invalid_parent, ...}` error described on this module, or
+  # `{:error, {:db, error}}` when the read fails. Pass the returned id on,
+  # because core matches live parents by exact string.
+  @doc false
   @spec check_parent(module(), atom(), term()) :: {:ok, String.t() | nil} | {:error, term()}
   def check_parent(_repo, :world, nil), do: {:ok, nil}
 
   def check_parent(repo, type, parent) do
-    expected = expected_parent(type)
+    expected = Map.fetch!(@parent_types, type)
 
     with {:ok, id, actual} <- parent_type(repo, parent) do
       if expected != nil and actual == expected do
