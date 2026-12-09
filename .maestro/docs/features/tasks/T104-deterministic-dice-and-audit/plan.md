@@ -1,5 +1,5 @@
 # Plan: Deterministic dice and audit
-**Status:** Draft
+**Status:** Approved
 **Task:** T104 Deterministic dice and audit (#104)
 **PRD:** GitHub issue #104@047a8f6
 
