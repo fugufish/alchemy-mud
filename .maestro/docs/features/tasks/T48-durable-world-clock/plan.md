@@ -1,5 +1,5 @@
 # Plan: Durable world clock
-**Status:** Draft
+**Status:** Approved
 **Task:** T48 Durable world clock (#48)
 **PRD:** none — source of truth is issue #48@04ad524; approved `qa-plan.md`@75b0094
 **User-visible:** no — plugin API and admin operations only; S1–S14 are automated
