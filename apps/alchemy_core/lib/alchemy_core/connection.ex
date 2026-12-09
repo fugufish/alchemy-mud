@@ -410,6 +410,10 @@ defmodule AlchemyCore.Connection do
             handlers = List.replace_at(handlers, index, {module, handler_state})
             {:halt, {:frames, handlers, pre ++ frames, outs}}
 
+          {:frames, frames, more_outs, handler_state} ->
+            handlers = List.replace_at(handlers, index, {module, handler_state})
+            {:halt, {:frames, handlers, pre ++ frames, outs ++ more_outs}}
+
           {:pass, handler_state} ->
             {:cont, {:pass, List.replace_at(handlers, index, {module, handler_state}), pre, outs}}
 

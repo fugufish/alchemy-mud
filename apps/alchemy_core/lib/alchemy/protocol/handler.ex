@@ -26,6 +26,8 @@ defmodule Alchemy.Protocol.Handler do
       emitted as negotiation output before any frame reaches the session and
       before the next event is processed. `outs` do not consult
       `output_transform/1`.
+    * `{:frames, frames, outs, state}` - claims the event like the three-tuple
+      form and emits `outs` in the same order as the pass form.
 
   When every handler passes, a line event yields `{:line, line}` and any
   other event yields no frame.
@@ -54,6 +56,7 @@ defmodule Alchemy.Protocol.Handler do
               term()
             ) ::
               {:frames, [term()], term()}
+              | {:frames, [term()], [negotiation_out()], term()}
               | {:pass, term()}
               | {:pass, [term()], [negotiation_out()], term()}
   @callback encode(term(), term()) :: {:ok, iodata(), term()} | :pass

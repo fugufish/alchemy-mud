@@ -1386,3 +1386,81 @@ and `failure_count` sum persisted values over all retained rows;
 `dead_letter_count` counts rows currently in `dead_letter`. A failed scrape
 returns `{:error, :database_unavailable}` without a snapshot event. Retention
 of acknowledged rows is outside this queue's current scope.
+
+### CHARSET (option 42)
+
+`apps/alchemy_charset` provides Telnet CHARSET (RFC 2066), option 42 only. Its
+plugin id and protocol-handler registration key are both `:charset`. It uses
+`AlchemyTelnet.QMethod` as a library; keep `:alchemy_telnet` in `:plugins` so
+`:telnet_baseline` stays registered. CHARSET is off by default. Enable the app
+and its handler key in the runtime and listener configuration:
+
+```elixir
+config :alchemy_runtime, :plugins, [:alchemy_charset, :alchemy_telnet]
+
+config :alchemy_core, AlchemyCore.TcpListener,
+  connection: [protocol_handlers: [:charset, :telnet_baseline]]
+```
+
+On connection, the handler offers `WILL 42` and then `DO 42`. When the peer
+answers our `WILL` with `DO`, the server sends one CHARSET `REQUEST` listing
+`UTF-8` then `US-ASCII`, separated by a space. It does not wait for the peer's
+`WILL`; a `DONT` or a `WONT` before that `DO` means no request is sent. A
+`WONT` after our `REQUEST` does not cancel it, and repeated positive
+negotiation verbs are silent. Once the peer's `WILL` has been answered by our
+`DO`, a peer `REQUEST` is handled even if our `WILL` is not yet enabled. If
+both sides have a `REQUEST` outstanding, the server replies `REJECTED` to the
+peer's request.
+
+Completed exchanges produce session frames:
+
+```elixir
+{:charset, %{status: :agreed, name: "UTF-8"}}
+{:charset, %{status: :rejected, name: nil}}
+```
+
+An agreed name is `"UTF-8"` or `"US-ASCII"`. Unknown means no `:agreed` frame
+has arrived; no frame is emitted just to announce unknown, and a `:rejected`
+frame leaves the last agreed name unchanged. When choosing from a peer's
+`REQUEST`, names are compared without regard to case, the first supported
+choice in the peer's list wins, and `ACCEPTED` echoes that token's spelling.
+An inbound `ACCEPTED` for the server's request must match `"UTF-8"` or
+`"US-ASCII"` byte for byte.
+
+A leading `[TTABLE ]` marker (with its trailing space, case-insensitive) and
+the version byte after it in a peer `REQUEST` indicate
+willingness to receive a translation table; the charset list after them is
+still processed normally. The handler answers `TTABLE-IS` with
+`TTABLE-REJECTED`; if its own request is outstanding, this ends that exchange
+with a `:rejected` frame and a later `ACCEPTED` is ignored. Unsolicited
+`TTABLE-ACK`, `TTABLE-NAK`, and `TTABLE-REJECTED` receive no reply. Malformed
+CHARSET bodies and unsolicited `ACCEPTED` or `REJECTED` produce no frame and
+do not close the connection. The handler does not transcode session text.
+Core's Telnet parser has already unescaped `IAC IAC` in a subnegotiation
+before the plugin receives it.
+
+Registering by key passes the registration's empty metadata, so the handler
+sends no notifications. To set handler options, keep the `:charset` key and add
+a direct map entry that overlays it:
+
+```elixir
+config :alchemy_core, AlchemyCore.TcpListener,
+  connection: [
+    protocol_handlers: [:charset, :telnet_baseline],
+    handlers: [
+      %{module: AlchemyTelnet.Handler, offer: [{:will, 3}, {:will, 0}]},
+      %{module: AlchemyCharset.Handler, notify: pid}
+    ]
+  ]
+```
+
+The direct entry merges into the `:charset` registration. Setting `handlers:`
+replaces its default list, so repeat the Telnet handler map to keep its SGA and
+BINARY offers.
+
+The handler accepts `notify` (a pid, default `nil`). `notify` only applies when
+handler specs are built at runtime, such as in tests. With `notify` set, the
+process receives `{:alchemy_charset, :negotiated, event, %{us: state, him:
+state}}` after each option-42 negotiation verb that core forwards to the
+handler, and after a negotiation timeout. Core does not forward a repeated
+verb that would leave that side's state unchanged.
