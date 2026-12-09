@@ -1,5 +1,5 @@
 # QA Plan: Prod composition and smoke
-**Status:** Draft
+**Status:** Approved
 **Task:** T53 Prod composition and smoke (#53)
 **PRD:** GitHub issue #53@04ad524
 
