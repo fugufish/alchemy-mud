@@ -36,6 +36,13 @@ defmodule AlchemyAccounts.AccountFixtures do
   end
 
   @doc """
+  Fails with `message` unless `condition` is `true`. Unlike `assert`, it never
+  renders operands or call arguments, which may hold a password.
+  """
+  def check!(true, _message), do: :ok
+  def check!(_condition, message), do: ExUnit.Assertions.flunk(message)
+
+  @doc """
   Calls `fun`. If it raises or throws, fails with the exception module only,
   so neither the message nor stacktrace arguments (which may hold a password)
   are printed.

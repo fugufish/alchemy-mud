@@ -2,13 +2,15 @@ defmodule AlchemyAccounts.AuthTest do
   use ExUnit.Case, async: true
 
   import AlchemyAccounts.AccountFixtures,
-    only: [assert_safe: 2, assert_safe: 3, call_safely: 2]
+    only: [assert_safe: 2, assert_safe: 3, call_safely: 2, check!: 2]
 
   alias AlchemyAccounts.AccountFixtures
 
-  # Assertions that could render a password-bearing value (Auth results,
-  # changesets, telemetry metadata) use assert_safe or a boolean with a fixed
-  # message, so a failure never prints a fixture password.
+  # Checks on anything that could hold a password (Auth results and their
+  # fields, stored rows, changesets, telemetry metadata, exceptions) use
+  # assert_safe or check!, which fail with a fixed message and never render
+  # values. Plain assert is kept for counts, byte sizes and other values that
+  # cannot carry a secret.
 
   @peer {127, 0, 0, 1}
   @hash_params "m=32768,t=2,p=1"
@@ -106,7 +108,7 @@ defmodule AlchemyAccounts.AuthTest do
             "register(#{inspect(name)}) did not return {:ok, _}"
           )
 
-        assert account.name == String.downcase(name)
+        check!(account.name == String.downcase(name), "account name is not canonical")
         assert account_count() == count + 1
         count + 1
       end)
@@ -116,7 +118,7 @@ defmodule AlchemyAccounts.AuthTest do
   describe "unknown-name hasher ordering (S3)" do
     test "unknown authenticate and availability call no_user_verify and store nothing" do
       dummy = "Canary-Pw-" <> AccountFixtures.unique_name()
-      assert String.match?(dummy, ~r/\A[[:ascii:]]+\z/), "dummy password is not ASCII"
+      check!(String.match?(dummy, ~r/\A[[:ascii:]]+\z/), "dummy password is not ASCII")
       assert byte_size(dummy) in 8..128
 
       unknown = "nobody_" <> String.slice(AccountFixtures.unique_name(), 1, 8)
@@ -189,7 +191,10 @@ defmodule AlchemyAccounts.AuthTest do
       {:ok, account} =
         assert_safe({:ok, _}, register(%{name: name, password: password}, @peer))
 
-      refute String.contains?(inspect(account), password), "inspect(account) shows the password"
+      check!(
+        not String.contains?(inspect(account), password),
+        "inspect(account) shows the password"
+      )
 
       account_module = Module.concat([AlchemyAccounts, Account])
 
@@ -202,8 +207,8 @@ defmodule AlchemyAccounts.AuthTest do
         end)
 
       inspected = inspect(changeset)
-      refute String.contains?(inspected, password), "inspect(changeset) shows the password"
-      assert String.contains?(inspected, "**redacted**"), "inspect(changeset) is not redacted"
+      check!(not String.contains?(inspected, password), "inspect(changeset) shows the password")
+      check!(String.contains?(inspected, "**redacted**"), "inspect(changeset) is not redacted")
     end
   end
 
@@ -220,8 +225,8 @@ defmodule AlchemyAccounts.AuthTest do
         register(%{name: explicit_nil, password: password, email: nil}, @peer)
       )
 
-      assert email_for(omitted) == nil
-      assert email_for(explicit_nil) == nil
+      check!(is_nil(email_for(omitted)), "omitted email was not stored as NULL")
+      check!(is_nil(email_for(explicit_nil)), "nil email was not stored as NULL")
       assert account_count() == 2
 
       email = "a@example.test"
@@ -267,16 +272,16 @@ defmodule AlchemyAccounts.AuthTest do
 
       assert_safe({:ok, _}, register(%{name: name, password: password}, ipv4))
       register_meta = received_event!(:register, password)
-      assert register_meta.peer == ipv4
-      assert register_meta.outcome == :ok
+      check!(register_meta.peer == ipv4, "register metadata peer is not the IPv4 peer")
+      check!(register_meta.outcome == :ok, "register metadata outcome is not :ok")
 
       assert_safe({:ok, _}, authenticate(String.upcase(name), password, ipv6))
       auth_meta = received_event!(:authenticate, password)
-      assert auth_meta.peer == ipv6
+      check!(auth_meta.peer == ipv6, "authenticate metadata peer is not the IPv6 peer")
 
       assert_safe(:taken, availability(name, nil))
       availability_meta = received_event!(:availability, password)
-      assert availability_meta.peer == nil
+      check!(is_nil(availability_meta.peer), "availability metadata peer is not nil")
     end
 
     test "a string peer raises from validate_peer! without exposing the password" do
@@ -292,14 +297,15 @@ defmodule AlchemyAccounts.AuthTest do
         exception in FunctionClauseError ->
           assert exception.function == :validate_peer!
 
-          refute String.contains?(inspect(exception.args), password),
-                 "FunctionClauseError args contain the password"
+          check!(
+            not String.contains?(inspect(exception.args), password),
+            "FunctionClauseError args contain the password"
+          )
 
-          refute String.contains?(
-                   Exception.format(:error, exception, __STACKTRACE__),
-                   password
-                 ),
-                 "formatted FunctionClauseError contains the password"
+          check!(
+            not String.contains?(Exception.format(:error, exception, __STACKTRACE__), password),
+            "formatted FunctionClauseError contains the password"
+          )
 
         exception in ExUnit.AssertionError ->
           reraise exception, __STACKTRACE__
@@ -316,14 +322,21 @@ defmodule AlchemyAccounts.AuthTest do
     {:ok, account} =
       assert_safe({:ok, _}, register(%{name: "Mixed_Case1", password: password}, @peer))
 
-    assert account.name == "mixed_case1"
-    assert is_nil(account.password), "returned account retains the password"
+    check!(account.name == "mixed_case1", "returned account name is not canonical")
+    check!(is_nil(account.password), "returned account retains the password")
     assert account_count() == 1
 
-    assert %{rows: [["mixed_case1", hash]]} =
-             Alchemy.Repo.query!("SELECT name, password_hash FROM accounts", [])
+    %{rows: [[_, hash]]} =
+      assert_safe(
+        %{rows: [["mixed_case1", _]]},
+        Alchemy.Repo.query!("SELECT name, password_hash FROM accounts", []),
+        "stored row does not have the canonical name and a hash"
+      )
 
-    refute String.contains?(hash, password), "stored hash contains the password"
+    check!(is_binary(hash), "stored password_hash is not a string")
+    check!(not String.contains?(hash, password), "stored hash contains the password")
+
+    # The hash holds no password (checked above), so it can be printed from here on.
     assert ["", "argon2id", "v=19", params, _salt, _digest] = String.split(hash, "$")
     assert params == @hash_params
 

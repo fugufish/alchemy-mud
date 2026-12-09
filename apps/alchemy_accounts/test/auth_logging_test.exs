@@ -3,7 +3,9 @@ defmodule AlchemyAccounts.AuthLoggingTest do
   use ExUnit.Case, async: false
 
   import ExUnit.CaptureLog
-  import AlchemyAccounts.AccountFixtures, only: [assert_safe: 2, assert_safe: 3, call_safely: 2]
+
+  import AlchemyAccounts.AccountFixtures,
+    only: [assert_safe: 2, assert_safe: 3, call_safely: 2, check!: 2]
 
   alias AlchemyAccounts.AccountFixtures
 
@@ -45,12 +47,12 @@ defmodule AlchemyAccounts.AuthLoggingTest do
       end)
 
     # Secret checks come first. No assertion below prints the log.
-    refute String.contains?(log, dummy), "log contains the unknown-name password"
-    refute String.contains?(log, password), "log contains the registered password"
+    check!(not String.contains?(log, dummy), "log contains the unknown-name password")
+    check!(not String.contains?(log, password), "log contains the registered password")
 
-    assert String.contains?(log, "FROM \"accounts\""), "log is missing the SELECT query"
-    assert String.contains?(log, "INSERT INTO \"accounts\""), "log is missing the INSERT query"
-    assert String.contains?(log, unknown), "log is missing the canonical unknown name"
+    check!(String.contains?(log, "FROM \"accounts\""), "log is missing the SELECT query")
+    check!(String.contains?(log, "INSERT INTO \"accounts\""), "log is missing the INSERT query")
+    check!(String.contains?(log, unknown), "log is missing the canonical unknown name")
   end
 
   defp register(attrs, peer), do: auth(:register, [attrs, peer])
