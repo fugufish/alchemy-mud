@@ -25,13 +25,18 @@ defmodule AlchemyCore.Entity.Branch do
   is reserved for every entity. A helper that uses a reserved id is rejected
   on the existing invalid-spec path as `{:duplicate_id, id}`.
 
-  The default `:one_for_all` strategy, used for a root entity, treats any
-  subtree exit, `:normal` included, as a failure of the whole subtree. The
+  The default `:one_for_all` strategy is used for non-container entities,
+  including non-container roots. It treats any subtree exit, `:normal`
+  included, as a failure of the whole subtree. Containers, including root
+  containers such as the configured world, use `:rest_for_one`. The
   Branch ignores each child spec's `restart` field, emits
   `[:alchemy, :entity, :failed]`, tears the rest down in reverse start order
-  honouring each `shutdown`, and starts a fresh subtree, calling
-  `child_specs/1` again with the original `attach_data`. Only this strategy
-  reruns `child_specs/1`.
+  honouring each `shutdown`, and starts a fresh subtree. For a durable entity,
+  the Branch first reloads the current stored snapshot and updates
+  `attach_data.components`; `child_specs/1` and the restarted Server's
+  `init/1` receive that refreshed attach data. A transient entity uses the
+  original `attach_data`.
+  Only this strategy reruns `child_specs/1`.
 
   `:rest_for_one` restarts the failed child and the ones started after it,
   and keeps the earlier processes and their pids. A server exit restarts only
@@ -70,7 +75,8 @@ defmodule AlchemyCore.Entity.Branch do
 
   use GenServer, restart: :temporary, shutdown: :infinity
 
-  alias AlchemyCore.Entity.{Contents, Server}
+  alias AlchemyCore.Entity.{Contents, Server, Store}
+  alias AlchemyCore.PluginRegistry
 
   @registry AlchemyCore.Registry
   @publish_timeout 5_000
@@ -108,6 +114,7 @@ defmodule AlchemyCore.Entity.Branch do
       id: entity_id,
       module: module,
       attach_data: attach_data,
+      opts: opts,
       specs: [],
       max_restarts: Keyword.get(opts, :max_restarts, 3),
       max_seconds: Keyword.get(opts, :max_seconds, 5),
@@ -215,7 +222,8 @@ defmodule AlchemyCore.Entity.Branch do
 
   defp restart(%{strategy: :rest_for_one} = state, from_id) do
     prefix = state.children
-    state = %{state | incarnation: state.incarnation + 1}
+    specs = Enum.map(state.specs, &restart_server_spec/1)
+    state = %{state | incarnation: state.incarnation + 1, specs: specs}
 
     case start_specs(%{state | children: []}, specs_from(state.specs, from_id)) do
       {:ok, started} ->
@@ -279,14 +287,45 @@ defmodule AlchemyCore.Entity.Branch do
   # down and `{:error, child_id, reason, state}` is returned, where `reason`
   # is `{:start_failed, reason}` for a start function failure.
   defp bring_up(state) do
-    state = %{state | incarnation: state.incarnation + 1, children: []}
+    case prepare_attach(state) do
+      {:ok, state} ->
+        state = %{state | incarnation: state.incarnation + 1, children: []}
 
-    case build_specs(state) do
-      {:ok, specs} ->
-        start_specs(%{state | specs: specs})
+        case build_specs(state) do
+          {:ok, specs} ->
+            start_specs(%{state | specs: specs})
+
+          {:error, reason} ->
+            {:error, {:invalid_child_specs, reason}, %{state | specs: [server_spec(state)]}}
+        end
 
       {:error, reason} ->
-        {:error, {:invalid_child_specs, reason}, %{state | specs: [server_spec(state)]}}
+        {:error, Server, {:start_failed, reason}, state}
+    end
+  end
+
+  defp prepare_attach(%{incarnation: 0} = state), do: {:ok, state}
+
+  defp prepare_attach(state) do
+    if Keyword.get(state.opts, :durable, false) do
+      repo = Keyword.get(state.opts, :repo, Alchemy.Repo)
+      registry = Keyword.get(state.opts, :registry, PluginRegistry.table_name())
+      modules = Enum.map(PluginRegistry.all(:components, registry), & &1.module)
+
+      case Store.load(repo, state.id, modules) do
+        {:ok, snapshot} ->
+          {:ok,
+           %{
+             state
+             | attach_data: %{state.attach_data | components: snapshot.components},
+               opts: Keyword.merge(state.opts, origin: :stored, snapshot: snapshot)
+           }}
+
+        error ->
+          error
+      end
+    else
+      {:ok, state}
     end
   end
 
@@ -423,10 +462,25 @@ defmodule AlchemyCore.Entity.Branch do
   defp server_spec(state) do
     %{
       id: Server,
-      start: {Server, :start_link, [{state.id, state.module, state.attach_data}]},
+      start: {Server, :start_link, [{state.id, state.module, state.attach_data, state.opts}]},
       shutdown: 5_000
     }
   end
+
+  defp restart_server_spec(
+         %{id: Server, start: {Server, :start_link, [{id, module, data, opts}]}} = spec
+       ) do
+    if Keyword.get(opts, :durable, false) do
+      %{
+        spec
+        | start: {Server, :start_link, [{id, module, data, Keyword.put(opts, :origin, :restart)}]}
+      }
+    else
+      spec
+    end
+  end
+
+  defp restart_server_spec(spec), do: spec
 
   # The server spec is last, so an extra child using its id, or the reserved
   # Contents id, is a duplicate.

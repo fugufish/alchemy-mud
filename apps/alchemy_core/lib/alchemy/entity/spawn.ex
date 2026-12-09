@@ -105,7 +105,7 @@ defmodule Alchemy.Entity.Spawn do
     with {:ok, registration} <- fetch_type(registry, type_key),
          {:ok, cast_state} <- cast_components(registry, type_key, registration, components) do
       case registration.metadata.persistence do
-        :durable -> persist_and_attach(repo, registration, type_key, parent, cast_state)
+        :durable -> persist_and_attach(repo, registry, registration, type_key, parent, cast_state)
         :transient -> start_transient(registration, type_key, parent, cast_state)
       end
     end
@@ -150,7 +150,7 @@ defmodule Alchemy.Entity.Spawn do
     end)
   end
 
-  defp persist_and_attach(repo, registration, type_key, parent, cast_state) do
+  defp persist_and_attach(repo, registry, registration, type_key, parent, cast_state) do
     {owner, name} = type_key
 
     attrs = %{
@@ -168,8 +168,15 @@ defmodule Alchemy.Entity.Spawn do
              with :ok <- ensure_persisted_parent(repo, parent),
                   {:ok, snapshot} <- Store.insert(repo, attrs),
                   snapshot = %{snapshot | components: cast_state},
-                  {:ok, _saved} <- Store.save(repo, snapshot),
-                  {:ok, _pid} <- attach(snapshot.id, registration, type_key, parent, cast_state) do
+                  {:ok, saved} <- Store.save(repo, snapshot),
+                  {:ok, _pid} <-
+                    attach(saved.id, registration, type_key, parent, saved.components,
+                      durable: true,
+                      repo: repo,
+                      registry: registry,
+                      origin: :spawn_first,
+                      snapshot: saved
+                    ) do
                Process.put(attached, snapshot.id)
                snapshot.id
              else
@@ -207,7 +214,7 @@ defmodule Alchemy.Entity.Spawn do
     end
   end
 
-  defp attach(id, registration, type_key, parent, cast_state) do
+  defp attach(id, registration, type_key, parent, cast_state, durable_opts \\ []) do
     {max_restarts, max_seconds} = registration.metadata.restart
 
     opts = [
@@ -216,7 +223,7 @@ defmodule Alchemy.Entity.Spawn do
       max_seconds: max_seconds
     ]
 
-    opts = if is_nil(parent), do: opts, else: [{:parent, parent} | opts]
+    opts = durable_opts ++ if(is_nil(parent), do: opts, else: [{:parent, parent} | opts])
 
     EntitySupervisor.attach(
       id,
