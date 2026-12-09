@@ -1,5 +1,5 @@
 # QA Plan: Fix flaky S8 supervisor restart observation
-**Status:** Draft
+**Status:** Approved
 **Task:** T116 Fix flaky S8 supervisor restart observation in PluginSupervisorCrashTest (#116)
 **PRD:** GitHub issue #116@382fbb5
 
