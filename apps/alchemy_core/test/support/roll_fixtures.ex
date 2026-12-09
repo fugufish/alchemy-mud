@@ -219,7 +219,7 @@ defmodule AlchemyCore.RollFixtures do
     opts =
       opts
       |> Keyword.put(:idempotency_key, key)
-      |> Keyword.put_new(:resolver, StubResolver)
+      |> Keyword.put_new(:resolver, __MODULE__.StubResolver)
       |> Keyword.put_new(:repo, Alchemy.Repo)
 
     apply(@action, :perform, [intent, snapshot, opts])
@@ -233,7 +233,7 @@ defmodule AlchemyCore.RollFixtures do
   def replay(key, opts \\ []) do
     opts =
       opts
-      |> Keyword.put_new(:resolver, StubResolver)
+      |> Keyword.put_new(:resolver, __MODULE__.StubResolver)
       |> Keyword.put_new(:repo, Alchemy.Repo)
 
     apply(@action, :replay, [key, opts])

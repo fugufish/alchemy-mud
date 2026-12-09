@@ -168,11 +168,14 @@ defmodule AlchemyCore.ActionAudit do
   @spec mark_applied(module(), t()) :: {:ok, t()} | {:error, term()}
   def mark_applied(repo, %__MODULE__{id: id}) do
     now = DateTime.utc_now()
-    query = from(audit in __MODULE__, where: audit.id == ^id and audit.status == "unapplied")
 
-    case repo.update_all(query, [set: [status: "applied", applied_at: now, updated_at: now]],
-           returning: true
-         ) do
+    query =
+      from(audit in __MODULE__,
+        where: audit.id == ^id and audit.status == "unapplied",
+        select: audit
+      )
+
+    case repo.update_all(query, set: [status: "applied", applied_at: now, updated_at: now]) do
       {1, [record]} -> {:ok, record}
       {0, _} -> {:error, :not_unapplied}
     end
@@ -192,9 +195,9 @@ defmodule AlchemyCore.ActionAudit do
   def record_error(repo, %__MODULE__{id: id}, reason) do
     message = if is_binary(reason), do: reason, else: inspect(reason)
     now = DateTime.utc_now()
-    query = from(audit in __MODULE__, where: audit.id == ^id)
+    query = from(audit in __MODULE__, where: audit.id == ^id, select: audit)
 
-    case repo.update_all(query, [set: [last_error: message, updated_at: now]], returning: true) do
+    case repo.update_all(query, set: [last_error: message, updated_at: now]) do
       {1, [record]} -> {:ok, record}
       {0, _} -> {:error, :not_found}
     end
