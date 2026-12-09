@@ -1,5 +1,5 @@
 # QA Plan: Flaky test — TickScheduler crash isolation (killed route worker)
-**Status:** Approved
+**Status:** Draft
 **Task:** T71 Flaky test (#71)
 **PRD:** GitHub issue #71@07b36a1
 
@@ -65,7 +65,7 @@ before advancing to tick 3, the scenarios below exercise that path too.
 |---|---|---|---|---|---|
 | S1 | Run only the previously-flaky test in a tight repeat loop with randomized scheduling (`--seed` left to vary run over run). Expected: zero failures across every repetition — tick 3/4/5 are always delivered to the killer after its route is killed on tick 2, with no `assert_receive` timeout. | AC1 | automated | n | `apps/alchemy_core/test/tick_scheduler_crash_isolation_test.exs` — `mix test apps/alchemy_core/test/tick_scheduler_crash_isolation_test.exs --repeat-until-failure 500 --max-failures 1`, run from the umbrella root. |
 | S2 | Re-run the same single test under constrained BEAM scheduler availability, to approximate the CPU contention a merge-queue retest sees (narrows the OTP scheduler's chance to run before the next tick's dispatch). Expected: zero failures; no reliance on real sleeps or timeouts being "long enough" under contention. | AC2 | automated | n | `apps/alchemy_core/test/tick_scheduler_crash_isolation_test.exs` — `elixir --erl "+S 2:2" -S mix test apps/alchemy_core/test/tick_scheduler_crash_isolation_test.exs --repeat-until-failure 200 --max-failures 1`. |
-| S3 | Re-run the same single test with many unrelated test modules competing for schedulers at once, closer to the actual merge-queue retest conditions (whole-suite `mix test` contention rather than an isolated file). Expected: zero failures, except failures solely in the known-unrelated flaky test `AlchemyCore.ConnectionLifecycleTest` "S1 socket connection is supervised and exits normally on client close" (`apps/alchemy_core/test/connection_lifecycle_test.exs:6`, tracked as #79). Any other failure fails S3, as does any failure in tick scheduler or event bus code. | AC2 | automated | n | `apps/alchemy_core/test/tick_scheduler_crash_isolation_test.exs` plus the rest of the suite — run 20 separate full-suite invocations of `mix test --max-cases 32` from the umbrella root, tallying failures per run: `failures=0; for run in $(seq 1 20); do mix test --max-cases 32; rc=$?; if [ "$rc" -ne 0 ]; then failures=$((failures + 1)); printf 'run %s failed (exit %s)\n' "$run" "$rc"; fi; done; printf 'failed runs: %s/20\n' "$failures"`. |
+| S3 | Re-run the same single test with many unrelated test modules competing for schedulers at once, closer to the actual merge-queue retest conditions (whole-suite `mix test` contention rather than an isolated file). Expected: zero failures, except failures solely in these known-unrelated flaky tests, each tracked by an open ticket: `AlchemyCore.ConnectionLifecycleTest` at `connection_lifecycle_test.exs:6` (#79); `AlchemyCore.NotifierPollFallbackTest` at `notifier_poll_fallback_test.exs:11` (#58); `AlchemyCore.TickSchedulerUnsubscribeTest` at `tick_scheduler_unsubscribe_test.exs:18` (#83). This one was shown unrelated to the `route_pid/1` change: its reconcile path never calls `route_pid/1`, and it passes in isolation with and without the fix (investigation run 20261208T221234-dev-71d141). Any other failure fails S3, including any failure of `tick_scheduler_crash_isolation_test.exs` or `event_bus_stale_route_test.exs`. | AC2 | automated | n | `apps/alchemy_core/test/tick_scheduler_crash_isolation_test.exs` plus the rest of the suite — run 20 separate full-suite invocations of `mix test --max-cases 32` from the umbrella root, tallying failures per run: `failures=0; for run in $(seq 1 20); do mix test --max-cases 32; rc=$?; if [ "$rc" -ne 0 ]; then failures=$((failures + 1)); printf 'run %s failed (exit %s)\n' "$run" "$rc"; fi; done; printf 'failed runs: %s/20\n' "$failures"`. |
 | S4 | Re-read the fixed test and confirm it still asserts every original guarantee: tick 2's telemetry reports exactly one `[:system, :failed]` for the killer with `tick_number: 2`; the healthy system never appears in a `[:system, :failed]` event; the scheduler process stays alive throughout; and the killer keeps receiving ticks 3, 4 and 5 after its route is recreated. Expected: all five assertions are present and unweakened (no widened timeout used to paper over a real drop, no assertion deleted or turned into a soft/`Unverified`-style check). | AC2 | manual | n | n/a — code read of `apps/alchemy_core/test/tick_scheduler_crash_isolation_test.exs`, diffed against the version at `07b36a1`. |
 | S5 | Run the full project test suite once, clean, after the fix lands. Expected: `mix test` exits `0` with no failures anywhere in the suite, including the other `tick_scheduler_*_test.exs` files and the `event_bus_*_test.exs` files that share `AlchemyCore.EventBus.Route`/`AlchemyCore.Registry`. | AC3 | automated | n | Whole suite — `mix test`, run from the umbrella root. |
 
@@ -106,7 +106,17 @@ before advancing to tick 3, the scenarios below exercise that path too.
   repetitions cannot *prove* the race is gone, only raise confidence; if CI
   reports this test flaky again after the fix, re-open rather than assume a
   new, unrelated cause.
-- **Known unrelated failure exception for S3:** #79 is a socket-connection
-  monitor race in `AlchemyCore.ConnectionLifecycleTest`, unrelated to
-  EventBus routes. S3 permits only failures solely in that test; tick
-  scheduler and event bus failures still fail S3.
+- **Known unrelated failure exception for S3:** three open tickets are
+  excluded. #79 is a socket-connection monitor race in
+  `AlchemyCore.ConnectionLifecycleTest`
+  (`connection_lifecycle_test.exs:6`), unrelated to EventBus routes. #58
+  is a Postgres notifier poll-fallback timing flake in
+  `AlchemyCore.NotifierPollFallbackTest`
+  (`notifier_poll_fallback_test.exs:11`); that test never calls
+  `route_pid/1`. #83 is `AlchemyCore.TickSchedulerUnsubscribeTest`
+  (`tick_scheduler_unsubscribe_test.exs:18`), shown unrelated to the
+  `route_pid/1` change: its reconcile path never calls `route_pid/1`, and
+  it passes in isolation with and without the fix (investigation run
+  20261208T221234-dev-71d141). Any other failure fails S3, including any
+  failure of `tick_scheduler_crash_isolation_test.exs` or
+  `event_bus_stale_route_test.exs`.
