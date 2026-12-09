@@ -50,6 +50,20 @@ defmodule AlchemyCore.PluginRegistry do
   end
 
   @doc """
+  Returns the registration selected at boot for `role`, such as `:ruleset`.
+
+  The selection is stored under `{:__active__, role}`. Returns `:error` when
+  nothing is selected or the table is absent.
+  """
+  @spec active(atom()) :: {:ok, Alchemy.Plugin.Registration.t()} | :error
+  def active(role) when is_atom(role) do
+    case lookup(table_name(), {:__active__, role}) do
+      [{_stored_key, registration}] -> {:ok, registration}
+      _missing -> :error
+    end
+  end
+
+  @doc """
   Returns every registration of `type` in the production table.
   """
   @spec all(atom()) :: [Alchemy.Plugin.Registration.t()]

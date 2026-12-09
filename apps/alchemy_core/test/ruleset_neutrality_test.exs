@@ -23,7 +23,7 @@ defmodule AlchemyCore.RulesetNeutralityTest do
   # Open Legend attribute, defense, boon, bane, and feat vocabulary, plus the
   # game's name. Generic words that also name core concepts (resolve, will,
   # creation, energy, movement, ...) are left out to avoid false positives.
-  @forbidden ~r/\b(open[ _]?legend|legend[ _]points?|agility|fortitude|perception|deception|persuasion|alteration|entropy|prescience|toughness|boons?|banes?|feats?)\b/i
+  @forbidden ~r/\b(open[ _]?legend|legend[ _]points?|agility|fortitude|perception|deception|persuasion|alteration|entropy|prescience|toughness|influence|protection|boons?|banes?|feats?)\b/i
 
   test "core ruleset contract and facade contain no Open Legend formulas" do
     missing = Enum.reject(@required, &File.exists?(Path.join(@core, &1)))
