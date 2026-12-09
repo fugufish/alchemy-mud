@@ -2,6 +2,11 @@ defmodule AlchemyCore.TestFixtures do
   @moduledoc false
 
   @modules %{
+    cmd_a: AlchemyCore.TestFixtures.CommandA,
+    cmd_b: AlchemyCore.TestFixtures.CommandB,
+    cmd_duplicate: AlchemyCore.TestFixtures.CommandDuplicate,
+    variant_a: AlchemyCore.TestFixtures.VariantA,
+    variant_b: AlchemyCore.TestFixtures.VariantB,
     a: AlchemyCore.TestFixtures.A,
     b: AlchemyCore.TestFixtures.B,
     missing: AlchemyCore.TestFixtures.Missing,
@@ -60,7 +65,8 @@ defmodule AlchemyCore.TestFixtures do
     component_key_mismatch: AlchemyCore.TestFixtures.ComponentKeyMismatch,
     component_raising: AlchemyCore.TestFixtures.ComponentRaising,
     component_dup_a: AlchemyCore.TestFixtures.ComponentDupA,
-    component_dup_b: AlchemyCore.TestFixtures.ComponentDupB
+    component_dup_b: AlchemyCore.TestFixtures.ComponentDupB,
+    entity_lifecycle: AlchemyCore.TestFixtures.EntityLifecycle
   }
 
   def app(name), do: :"alchemy_fixture_#{name}"
@@ -125,6 +131,22 @@ defmodule AlchemyCore.TestFixtures do
     )
   end
 
+  def command_registration(owner, name, verbs, opts \\ []) do
+    registration(:commands, {owner, name}, owner, __MODULE__, %{
+      verbs: verbs,
+      syntax: Keyword.get(opts, :syntax),
+      overrides: Keyword.get(opts, :overrides),
+      variant: Keyword.get(opts, :variant, false)
+    })
+  end
+
+  def command_descriptor(owner, name, verbs, opts \\ []) do
+    %{
+      registration: command_registration(owner, name, verbs, opts),
+      requires: Keyword.get(opts, :requires, [])
+    }
+  end
+
   def event_registration(owner, key, metadata) when is_map(metadata) do
     registration(:event_handlers, key, owner, __MODULE__.EventHandler, metadata)
   end
@@ -136,6 +158,58 @@ defmodule AlchemyCore.TestFixtures do
 
   def component_registration(owner, key, module),
     do: registration(:components, key, owner, module)
+
+  defmodule CommandA do
+    def manifest do
+      AlchemyCore.TestFixtures.manifest(:cmd_a,
+        registrations: [AlchemyCore.TestFixtures.command_registration(:cmd_a, :look, ["look"])]
+      )
+    end
+  end
+
+  defmodule CommandB do
+    def manifest do
+      AlchemyCore.TestFixtures.manifest(:cmd_b,
+        registrations: [AlchemyCore.TestFixtures.command_registration(:cmd_b, :inspect, ["look"])]
+      )
+    end
+  end
+
+  defmodule CommandDuplicate do
+    def manifest do
+      AlchemyCore.TestFixtures.manifest(:cmd_duplicate,
+        registrations: [
+          AlchemyCore.TestFixtures.command_registration(:cmd_duplicate, :look, ["look"]),
+          AlchemyCore.TestFixtures.command_registration(:cmd_duplicate, :look, ["l"])
+        ]
+      )
+    end
+  end
+
+  defmodule VariantA do
+    def manifest do
+      AlchemyCore.TestFixtures.manifest(:variant_a,
+        registrations: [
+          AlchemyCore.TestFixtures.command_registration(:variant_a, :look, ["look"],
+            variant: true
+          )
+        ]
+      )
+    end
+  end
+
+  defmodule VariantB do
+    def manifest do
+      AlchemyCore.TestFixtures.manifest(:variant_b,
+        requires: [:variant_a],
+        registrations: [
+          AlchemyCore.TestFixtures.command_registration(:variant_b, :inspect, ["look"],
+            variant: true
+          )
+        ]
+      )
+    end
+  end
 
   defmodule A do
     def manifest,
@@ -975,6 +1049,79 @@ defmodule AlchemyCore.TestFixtures do
     def manifest do
       AlchemyCore.TestFixtures.manifest(:same_name_b,
         migrations: Path.expand("../fixtures/migrations/same_name_b", __DIR__)
+      )
+    end
+  end
+
+  defmodule EntityLifecycle do
+    alias AlchemyCore.ComponentFixtures.{Aura, Focus, Health, Poison}
+
+    alias AlchemyCore.FixtureEntities.{
+      BootFailingEntity,
+      DurableContainerEntity,
+      DurableMutableEntity,
+      DurableRestartStormEntity,
+      ReadyProbeEntity
+    }
+
+    alias AlchemyCore.TestFixtures, as: F
+
+    def actor_key, do: {:entity_lifecycle, :actor}
+    def container_key, do: {:entity_lifecycle, :container}
+    def storm_key, do: {:entity_lifecycle, :storm}
+    def boot_fail_key, do: {:entity_lifecycle, :boot_fail}
+    def probe_container_key, do: {:entity_lifecycle, :probe_container}
+    def probe_item_key, do: {:entity_lifecycle, :probe_item}
+
+    def manifest do
+      F.manifest(:entity_lifecycle,
+        registrations: [
+          F.registration(:entity_types, actor_key(), :entity_lifecycle, DurableMutableEntity, %{
+            container: false,
+            components: [:health],
+            persistence: :durable,
+            restart: {3, 5}
+          }),
+          F.registration(
+            :entity_types,
+            container_key(),
+            :entity_lifecycle,
+            DurableContainerEntity,
+            %{container: true, persistence: :durable, restart: {3, 5}}
+          ),
+          F.registration(
+            :entity_types,
+            storm_key(),
+            :entity_lifecycle,
+            DurableRestartStormEntity,
+            %{persistence: :durable, restart: {1, 60}}
+          ),
+          F.registration(
+            :entity_types,
+            boot_fail_key(),
+            :entity_lifecycle,
+            BootFailingEntity,
+            %{persistence: :durable}
+          ),
+          F.registration(
+            :entity_types,
+            probe_container_key(),
+            :entity_lifecycle,
+            ReadyProbeEntity,
+            %{container: true, persistence: :durable}
+          ),
+          F.registration(
+            :entity_types,
+            probe_item_key(),
+            :entity_lifecycle,
+            ReadyProbeEntity,
+            %{persistence: :durable}
+          ),
+          F.component_registration(:entity_lifecycle, :health, Health),
+          F.component_registration(:entity_lifecycle, :focus, Focus),
+          F.component_registration(:entity_lifecycle, :aura, Aura),
+          F.component_registration(:entity_lifecycle, :poison, Poison)
+        ]
       )
     end
   end

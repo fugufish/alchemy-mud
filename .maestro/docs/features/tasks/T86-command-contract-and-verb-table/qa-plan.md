@@ -1,0 +1,27 @@
+# QA Plan: Command contract and verb table
+**Status:** Approved
+**Task:** T86 Command contract and verb table (#86)
+**PRD:** GitHub issue #86@04ad5249ee9220b9c0e8cc68901d7aa6e9fd19e3
+
+## Scenarios
+
+| Id | Scenario | Source | Mode | User-facing | Test |
+|---|---|---|---|---|---|
+| S1 | Declare a command with `use Alchemy.Command, name: :look, verbs: ["look", "l"], syntax: "[target]"` and a `run/2` callback, collect it through `Alchemy.Command.registrations/2`, then load the manifest. Expected: `:commands` contains key `{owner, :look}` and metadata includes the declared verbs and syntax. Verify `l` is accepted as declared while an undeclared abbreviation such as `lo` does not match. | AC1 | automated | n | `apps/alchemy_core/test/plugin_registries_test.exs` — add ExUnit cases for macro registration metadata and declared-versus-undeclared verb matching through the command verb table. |
+| S2 | Configure two commands with different names that both claim `look`, with no command or runtime override. Start the application through its normal plugin startup path. Expected: startup returns/fails with `{:verb_conflict, "look", claimants}` naming both command registrations, and the listener supervisor has not opened a listener. | AC2 | automated | n | `apps/alchemy_core/test/plugin_loader_validation_test.exs` — add startup integration case asserting the structured conflict and both claimants; assert listener children/ports are absent after failed boot. |
+| S3 | Repeat S2 with the plugin manifests presented in reversed order. Expected: the same conflict is reported and neither manifest order selects a winner. Separately declare B's `overrides: {owner_a, :look}` without B's manifest requiring owner A. Expected: startup still reports a conflict. | AC2 | automated | n | `apps/alchemy_core/test/plugin_loader_order_test.exs` — assert reordered inputs both conflict; `apps/alchemy_core/test/plugin_loader_validation_test.exs` — assert an override without the required dependency is rejected as unresolved conflict. |
+| S4 | Configure B with `overrides: {owner_a, :look}` and B's manifest with `requires: [owner_a]`; both commands claim `look`. Expected: startup succeeds and the verb table resolves `look` to B. | AC3 | automated | n | `apps/alchemy_core/test/plugin_registries_test.exs` — add loader/verb-table integration case checking the selected registration is B. |
+| S5 | Configure two claimants and set runtime `command_overrides` to map `"look"` to the registration key of one claimant. Expected: startup succeeds and the verb table assigns `look` to that claimant. | AC4 | automated | n | `apps/alchemy_core/test/plugin_registries_test.exs` — add runtime configuration case asserting the selected `{owner, name}` and behavior for a configured claimant. |
+| S6 | Load two registrations whose keys are the same `{owner, name}`. Expected: startup fails through the existing duplicate registration path with duplicate `{type, key}` details naming both owners and the key; the verb override mechanism does not mask the duplicate. | AC5 | automated | n | `apps/alchemy_core/test/plugin_loader_duplicate_key_test.exs` — extend duplicate-key assertions for `:commands`, both owners, key, and duplicate type. |
+| S7 | Conditional on open decision 2 accepting variants in v1: configure two commands claiming `look` with `variant: true`. Expected: startup succeeds and the verb table retains both commands in plugin dependency order. If the owner rejects variants, this scenario and AC6 are withdrawn and a shared-verb startup conflict is expected instead. | AC6 | automated | n | `apps/alchemy_core/test/plugin_loader_order_test.exs` — conditional ExUnit assertion for both retained claimants in dependency order, or conflict behavior if variants are declined. |
+
+## Risk areas
+
+- **Startup ordering and listener side effects:** S2 must exercise the actual application startup boundary far enough to prove conflicts are detected before any listener opens; a pure verb-table unit test alone cannot establish this.
+- **Stable conflict diagnostics:** S2/S3 should assert the verb and both command identities without over-constraining claimant list ordering unless the contract specifies it. Reversing manifests must not silently choose a winner.
+- **Dependency proof for overrides:** S3 and S4 distinguish an override declaration from a valid dependency-authorized override. Ensure `requires` is checked against the declaring plugin, not inferred from incidental load order.
+- **Duplicate registration precedes verb arbitration:** S6 must retain the existing `{type, key}` duplicate error behavior even after command conflict resolution is introduced.
+- **Runtime override validity:** S5 should cover a configured claimant of that verb; implementation should also reject or surface invalid configured targets rather than silently choosing another claimant.
+- **Variant decision remains open:** S7 is conditional, not an unconditional release gate, until the owner resolves open decision 2 on #19. If accepted, dependency ordering must be asserted explicitly.
+- **Matching boundary:** S1 checks explicitly listed abbreviations only. Prefix matching, parsing, alias expansion, and `run/2` execution are outside this task and should not be made prerequisites for these tests.
+- **Test locations are current integration anchors:** the cited core tests exercise plugin registration, duplicate-key handling, validation, and dependency order; implementation may add a focused command test module, but should retain coverage at these loader boundaries.

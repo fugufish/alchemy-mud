@@ -6,9 +6,19 @@ defmodule AlchemyCore.Entity.Server do
   it as ready.
 
   In a container, a server exit restarts only the server, from the spec
-  stored at the first start; `init/1` runs again with the original
-  `attach_data`, and the new server is published as ready the same way.
-  The container's helpers, Contents and children keep their pids.
+  stored at the first start. A durable server reloads its latest Store snapshot
+  before calling `init/1`; a transient server receives its original
+  `attach_data`. The new server is published as ready the same way. The
+  container's helpers, Contents and children keep their pids.
+
+  Durable servers save dirty components every `flush_interval_ms` (5,000 ms by
+  default, configured under `AlchemyCore.Entity.Server`). `flush/1` saves
+  synchronously, `dispatch_and_save/2` handles an event and saves before
+  replying, and `pause_flush/1` cancels future timer ticks for this incarnation.
+  Changes since the last successful flush can be lost on a hard crash. Only
+  `:normal`, `:shutdown`, and `{:shutdown, _}` termination reasons attempt a
+  final best-effort flush; callback failures and `:kill` do not save
+  post-flush changes.
 
   `children/1` takes a container's ready server pid and returns
   `AlchemyCore.EntitySupervisor.children/1` for that container. It does not
@@ -29,14 +39,26 @@ defmodule AlchemyCore.Entity.Server do
 
   alias Alchemy.Entity.Components
   alias AlchemyCore.Entity.Index
+  alias AlchemyCore.Entity.Store
+  alias AlchemyCore.Entity.Loader
   alias AlchemyCore.EventBus.{Route, Subscription}
+  alias AlchemyCore.PluginRegistry
 
   @registry AlchemyCore.Registry
 
   @doc false
   def start_link({entity_id, module, attach_data}) do
-    GenServer.start_link(__MODULE__, {entity_id, module, attach_data})
+    start_link({entity_id, module, attach_data, []})
   end
+
+  def start_link({entity_id, module, attach_data, opts}) do
+    GenServer.start_link(__MODULE__, {entity_id, module, attach_data, opts})
+  end
+
+  def flush(server), do: GenServer.call(server, :flush)
+  def dirty(server), do: GenServer.call(server, :dirty)
+  def pause_flush(server), do: GenServer.call(server, :pause_flush)
+  def dispatch_and_save(server, event), do: GenServer.call(server, {:dispatch_and_save, event})
 
   @doc """
   The live child IDs of the container whose ready server is `server`. Same
@@ -53,21 +75,49 @@ defmodule AlchemyCore.Entity.Server do
   end
 
   @impl true
-  def init({entity_id, module, attach_data}) do
+  def init({entity_id, module, attach_data, opts}) do
     Process.flag(:trap_exit, true)
-    :ok = Index.enter(entity_id)
-    seed_spawned_keys(attach_data)
+    durable = Keyword.get(opts, :durable, false)
 
+    interval =
+      :alchemy_core
+      |> Application.get_env(__MODULE__, [])
+      |> Keyword.get(:flush_interval_ms, 5_000)
+
+    with :ok <- validate_interval(durable, interval),
+         {:ok, snapshot, attach_data} <- resolve_attach(entity_id, attach_data, opts),
+         :ok <- Index.enter(entity_id) do
+      seed_spawned_keys(attach_data)
+      init_entity(entity_id, module, attach_data, durable, snapshot, opts, interval)
+    else
+      {:error, reason} -> {:stop, reason}
+    end
+  end
+
+  defp init_entity(entity_id, module, attach_data, durable, snapshot, opts, interval) do
     case module.init(attach_data) do
       {:ok, entity_state} ->
-        {:ok,
-         %{
-           id: entity_id,
-           module: module,
-           entity_state: entity_state,
-           seq: 0,
-           phase: :pending
-         }}
+        timer = if durable, do: Process.send_after(self(), :flush_tick, interval), else: nil
+
+        state = %{
+          id: entity_id,
+          module: module,
+          entity_state: entity_state,
+          seq: 0,
+          phase: :pending,
+          durable: durable,
+          snapshot: snapshot,
+          repo: Keyword.get(opts, :repo, Alchemy.Repo),
+          registry: Keyword.get(opts, :registry, PluginRegistry.table_name()),
+          launch_loader:
+            durable and Keyword.get(opts, :container, false) and
+              Keyword.get(opts, :origin) != :spawn_first,
+          timer: timer,
+          flush_interval: interval,
+          flush_paused: false
+        }
+
+        {:ok, sync_components(state)}
 
       {:stop, reason} ->
         {:stop, reason}
@@ -83,12 +133,37 @@ defmodule AlchemyCore.Entity.Server do
     :ok = Index.track_parent(branch_parent(state.id))
     :ok = register_index(state.id)
     :ok = Index.mark_live()
+    if state.launch_loader, do: send(self(), :launch_loader)
     {:reply, :ok, %{state | phase: :live}}
   end
 
   def handle_call({:dispatch, event}, _from, state) do
     {reply, state} = handle_event(event, state)
     {:reply, reply, state}
+  end
+
+  def handle_call({:dispatch_and_save, event}, _from, state) do
+    {reply, state} = handle_event(event, state)
+
+    case save(state) do
+      {{:ok, _snapshot}, state} -> {:reply, {:ok, reply}, state}
+      {{:error, reason}, state} -> {:reply, {:error, reason}, state}
+    end
+  end
+
+  def handle_call(:flush, _from, state) do
+    {reply, state} = save(state)
+    {:reply, reply, state}
+  end
+
+  def handle_call(:dirty, _from, state) do
+    dirty = if state.durable, do: Components.dirty(state.snapshot.components), else: MapSet.new()
+    {:reply, dirty, state}
+  end
+
+  def handle_call(:pause_flush, _from, state) do
+    if state.timer, do: Process.cancel_timer(state.timer)
+    {:reply, :ok, %{state | timer: nil, flush_paused: true}}
   end
 
   @impl true
@@ -101,6 +176,35 @@ defmodule AlchemyCore.Entity.Server do
   def handle_info({:alchemy_entity_index, :reregister}, state) do
     if state.phase == :live, do: :ok = register_index(state.id)
     {:noreply, state}
+  end
+
+  def handle_info(:launch_loader, state) do
+    _ = Loader.trigger(state.id, repo: state.repo, registry: state.registry)
+    {:noreply, state}
+  end
+
+  def handle_info({:loader_started, _ref, _pid}, state), do: {:noreply, state}
+
+  def handle_info({:loader_error, _ref, reason}, state) do
+    :logger.error("entity child loader failed to start: #{inspect(reason)}")
+    {:noreply, state}
+  end
+
+  def handle_info(:flush_tick, state) do
+    state =
+      if state.flush_paused do
+        state
+      else
+        {_result, state} = save(state)
+        state
+      end
+
+    timer =
+      if state.durable and not state.flush_paused,
+        do: Process.send_after(self(), :flush_tick, state.flush_interval),
+        else: nil
+
+    {:noreply, %{state | timer: timer}}
   end
 
   # Mirrors the default `use GenServer` handle_info/2 (calling `super` here is
@@ -123,6 +227,12 @@ defmodule AlchemyCore.Entity.Server do
 
   @impl true
   def terminate(reason, state) do
+    if state.durable and
+         (reason == :normal or reason == :shutdown or
+            match?({:shutdown, _}, reason)) do
+      _ = save(state)
+    end
+
     Index.unregister_self()
     state.module.terminate(reason, state.entity_state)
   end
@@ -158,6 +268,60 @@ defmodule AlchemyCore.Entity.Server do
       end
 
     result = Route.run_chain(event, [{{:entity, state.id}, reply}])
-    {result, %{state | seq: seq, entity_state: entity_state}}
+    state = %{state | seq: seq, entity_state: entity_state}
+    {result, sync_components(state)}
+  end
+
+  defp sync_components(
+         %{durable: true, entity_state: %{components: %Components{} = components}} = state
+       ) do
+    %{state | snapshot: %{state.snapshot | components: components}}
+  end
+
+  defp sync_components(state), do: state
+
+  defp save(%{durable: false} = state), do: {{:error, :not_durable}, state}
+
+  defp save(state) do
+    case Store.save(state.repo, state.snapshot) do
+      {:ok, snapshot} ->
+        entity_state =
+          case state.entity_state do
+            %{components: %Components{}} = entity_state ->
+              %{entity_state | components: snapshot.components}
+
+            entity_state ->
+              entity_state
+          end
+
+        {{:ok, snapshot}, %{state | snapshot: snapshot, entity_state: entity_state}}
+
+      {:error, reason} ->
+        {{:error, reason}, state}
+    end
+  end
+
+  defp validate_interval(false, _interval), do: :ok
+  defp validate_interval(true, interval) when is_integer(interval) and interval > 0, do: :ok
+  defp validate_interval(true, interval), do: {:error, {:invalid_flush_interval, interval}}
+
+  defp resolve_attach(_id, attach_data, opts) do
+    case {Keyword.get(opts, :durable, false), Keyword.get(opts, :origin)} do
+      {true, :restart} ->
+        repo = Keyword.get(opts, :repo, Alchemy.Repo)
+        registry = Keyword.get(opts, :registry, PluginRegistry.table_name())
+        modules = Enum.map(PluginRegistry.all(:components, registry), & &1.module)
+
+        case Store.load(repo, attach_data.id, modules) do
+          {:ok, snapshot} -> {:ok, snapshot, %{attach_data | components: snapshot.components}}
+          error -> error
+        end
+
+      {true, _origin} ->
+        {:ok, Keyword.fetch!(opts, :snapshot), attach_data}
+
+      {false, _origin} ->
+        {:ok, nil, attach_data}
+    end
   end
 end

@@ -19,7 +19,9 @@ defmodule Alchemy.MixProject do
           alchemy_core: :permanent,
           alchemy_web: :load,
           alchemy_telnet: :load,
-          alchemy_calendar: :load
+          alchemy_calendar: :load,
+          alchemy_accounts: :load,
+          inets: :load
         ]
       ],
       alchemy_plugin_fixture: [
