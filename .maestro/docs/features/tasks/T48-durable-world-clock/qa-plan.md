@@ -1,5 +1,5 @@
 # QA Plan: Durable world clock
-**Status:** Draft
+**Status:** Approved
 **Task:** T48 Durable world clock (#48)
 **PRD:** none — source of truth is issue #48@04ad524
 
