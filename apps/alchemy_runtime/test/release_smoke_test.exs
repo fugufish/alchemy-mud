@@ -1,6 +1,6 @@
 defmodule AlchemyRuntime.ReleaseSmokeTest do
   # S2 and S3 against a real release: build `alchemy`, boot it as a daemon with
-  # an empty plugin list, and inspect the running node over rpc.
+  # the default plugin list, and inspect the running node over rpc.
   use ExUnit.Case, async: false
 
   @moduletag timeout: 300_000
@@ -50,11 +50,13 @@ defmodule AlchemyRuntime.ReleaseSmokeTest do
   setup_all do
     db_port = System.get_env("DB_PORT")
     mud_port = System.get_env("MUD_PORT")
+    web_port = System.get_env("WEB_PORT")
 
     env = [
       {"MIX_ENV", "prod"},
       {"DB_PORT", db_port},
       {"MUD_PORT", mud_port},
+      {"WEB_PORT", web_port},
       {"POSTGRES_USER", System.get_env("POSTGRES_USER", "postgres")},
       {"POSTGRES_PASSWORD", System.get_env("POSTGRES_PASSWORD", "postgres")},
       # Unset an inherited POSTGRES_DB so the release uses the default
@@ -71,7 +73,7 @@ defmodule AlchemyRuntime.ReleaseSmokeTest do
         stderr_to_stdout: true
       )
 
-    %{env: env, db_port: db_port, mud_port: mud_port, build: build}
+    %{env: env, db_port: db_port, mud_port: mud_port, web_port: web_port, build: build}
   end
 
   defp release(args, env) do
@@ -96,14 +98,16 @@ defmodule AlchemyRuntime.ReleaseSmokeTest do
     end
   end
 
-  test "release boots core and runtime with an empty plugin list", %{
+  test "release boots core and runtime with the default plugin list", %{
     env: env,
     db_port: db_port,
     mud_port: mud_port,
+    web_port: web_port,
     build: {build_output, build_status}
   } do
     assert db_port not in [nil, ""], "export DB_PORT before mix test"
     assert mud_port not in [nil, ""], "export MUD_PORT before mix test"
+    assert web_port not in [nil, ""], "export WEB_PORT before mix test"
     assert build_status == 0, "mix release failed:\n#{build_output}"
     assert File.exists?(@bin)
 
@@ -135,7 +139,7 @@ defmodule AlchemyRuntime.ReleaseSmokeTest do
     assert :alchemy_core in result.apps
     assert :alchemy_runtime in result.apps
     assert result.child_ids == @start_order
-    assert result.plugins == []
+    assert result.plugins == [:alchemy_telnet]
     assert result.plugin_children == 0
     assert result.runtime_children == 0
     assert result.listener_alive

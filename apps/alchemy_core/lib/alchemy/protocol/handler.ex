@@ -4,6 +4,12 @@ defmodule Alchemy.Protocol.Handler do
 
   ## `negotiate/2`
 
+  `negotiate/2` receives inbound option verbs and `{:timeout, option}`.
+  `AlchemyCore.Connection.request_option/3` also delivers
+  `{:request, verb, option}` to the first handler that owns that option.
+  Handlers are not sent a request unless a caller asks. A handler with no
+  clause for that event crashes only its own connection.
+
     * `{:ok, state, outs}` - emits `outs` as negotiation output.
     * `{:ok, state, outs, frames}` - emits `outs`, then delivers `frames` to
       the session in the same connection turn.
@@ -20,6 +26,8 @@ defmodule Alchemy.Protocol.Handler do
       emitted as negotiation output before any frame reaches the session and
       before the next event is processed. `outs` do not consult
       `output_transform/1`.
+    * `{:frames, frames, outs, state}` - claims the event like the three-tuple
+      form and emits `outs` in the same order as the pass form.
 
   When every handler passes, a line event yields `{:line, line}` and any
   other event yields no frame.
@@ -32,7 +40,9 @@ defmodule Alchemy.Protocol.Handler do
   idle timeout after the session has already asked to stop.
   """
 
-  @type option_event :: {:will | :wont | :do | :dont | :timeout, byte()}
+  @type option_event ::
+          {:will | :wont | :do | :dont | :timeout, byte()}
+          | {:request, :will | :wont | :do | :dont, byte()}
   @type negotiation_out ::
           {:will | :wont | :do | :dont, byte()} | {:subnegotiation, byte(), iodata()}
 
@@ -46,6 +56,7 @@ defmodule Alchemy.Protocol.Handler do
               term()
             ) ::
               {:frames, [term()], term()}
+              | {:frames, [term()], [negotiation_out()], term()}
               | {:pass, term()}
               | {:pass, [term()], [negotiation_out()], term()}
   @callback encode(term(), term()) :: {:ok, iodata(), term()} | :pass

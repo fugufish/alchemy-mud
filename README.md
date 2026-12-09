@@ -5,7 +5,9 @@ Elixir umbrella for the Alchemy engine.
 - `apps/alchemy_core` starts shared infrastructure, including the plugin loader,
   read-only plugin registry, and configurable Telnet TCP listener.
 - `apps/alchemy_runtime` composes the release and reads an explicit plugin list
-  (`config :alchemy_runtime, :plugins, []`). It owns no game rules.
+  (`config :alchemy_runtime, :plugins, [:alchemy_telnet]`). See
+  [Baseline Telnet options](#baseline-telnet-options) to opt out. It owns no
+  game rules.
 
 ## Umbrella and startup
 
@@ -67,6 +69,57 @@ full lifecycle, dispatch errors, and telemetry metadata are documented in
 [`AlchemyCore.EntitySupervisor`](apps/alchemy_core/lib/alchemy_core/entity_supervisor.ex),
 and [`AlchemyCore.EventBus`](apps/alchemy_core/lib/alchemy_core/event_bus.ex).
 
+### Entity index and queries
+
+`AlchemyCore.Entity.Index` is an in-memory index of which ready entities have
+which component keys and which parent they have. It stores membership only,
+never component values, and it covers this node only. An entity appears once
+its server is ready and disappears when it detaches, crashes, or is killed.
+Entities created with `Alchemy.Entity.Spawn.spawn/3` are indexed from their spawned
+components automatically; later `Alchemy.Entity.Components` writes keep the
+index current.
+
+- `Index.with_component(key)` returns the ids that have `key`.
+- `Index.with_components([key, ...])` returns the ids that have every key.
+- `Index.children_of(parent_id)` returns the ready children of a container.
+
+Results are ids only, in no guaranteed order. A query racing a crash that the
+index has not processed yet may still return that id. Entities that are saved
+but not loaded are not in the index; query Postgres for them explicitly with
+`AlchemyCore.Entity.Store.Query.with_component/2`, `with_components/2`, or
+`children_of/2`, which read the last saved rows.
+
+**A system never changes component data directly.** It queries ids and emits
+an event to each entity, which applies the change in its own `handle_event/2`.
+`Alchemy.Systems` does this from inside any handler, including a
+`:scheduled_systems` handler:
+
+```elixir
+def handle_event(%Alchemy.Event{type: :system_tick}, _config) do
+  attrs = %{
+    type: :regen,
+    schema_version: 1,
+    source: {:system, :regen},
+    payload: %{amount: 1}
+  }
+
+  case Alchemy.Systems.emit_matching(:health, attrs) do
+    {:ok, _sent} -> :ok
+    {:error, reason, _sent} -> {:error, reason}
+  end
+end
+```
+
+A handler must return `:ok`, `{:ok, value}`, or `{:error, reason}`, so map
+the helper's three-element error tuple rather than returning it directly.
+
+`emit_matching/2` takes one key or a list, `emit_children/2` takes a container
+id, and `emit_each/2` takes a list of ids. `attrs` is a map, a keyword list, or
+a function from id to attrs, and must not set `:target`. Each returns
+`{:ok, sent_ids}` or `{:error, reason, sent_ids}`. The helper only uses
+`AlchemyCore.EventBus.emit/1`, because a handler cannot nest `dispatch`; see
+[`Alchemy.Systems`](apps/alchemy_core/lib/alchemy/systems.ex).
+
 ## Telnet socket server
 
 Core starts a TCP listener after plugin registration succeeds. If plugin
@@ -82,6 +135,11 @@ option. An adapter implements `child_spec/1`, `listener_port/1`, `send/2`,
 runtime still requires `MUD_PORT`, but binds its application listener to port
 `0` so the operating system chooses an available port. Tests can read the
 actual port with `AlchemyCore.TcpListener.port/0`.
+
+`WEB_PORT` follows the same rules for the web plugin's HTTP listener: it is
+required, has no default, and must be an integer from 1 through 65535. The test
+runtime still requires a valid `WEB_PORT`, even though its HTTP listener binds
+to port `0`. `WEB_BIND` sets the listener address and defaults to `127.0.0.1`.
 
 The listener configuration in `config/config.exs` sets the transport and
 connection defaults. Register protocol handlers in a plugin manifest using
@@ -124,12 +182,16 @@ end
 For example, a plugin manifest can register the handler as
 `%Alchemy.Plugin.Registration{type: :protocol_handlers, key: :telnet,
 owner: :my_plugin, module: MyPlugin.Telnet, contract_version:
-Alchemy.Plugin.contract_version(), metadata: %{}}`. Enable it with:
+Alchemy.Plugin.contract_version(), metadata: []}`. Enable it with:
 
 ```elixir
 config :alchemy_core, AlchemyCore.TcpListener,
   connection: [protocol_handlers: [:telnet]]
 ```
+
+This replaces the `protocol_handlers` list only. The default `handlers:` entry
+stays, so `AlchemyTelnet.Handler` is still appended and claims options 0, 3,
+and 6. The custom handler must not claim those options.
 
 Each handler owns the option codes returned by `options/0`; codes must be
 unique among active handlers. `init/1` and `negotiate/2` return negotiation
@@ -175,37 +237,38 @@ with measurements `%{queued_bytes: n, limit_bytes: limit}` and metadata
 ### Baseline Telnet options
 
 The `:alchemy_telnet` plugin registers `:telnet_baseline`, which handles
-BINARY (0), SUPPRESS-GO-AHEAD (3), and TIMING-MARK (6). It is not enabled by
-default. Add the plugin app to the runtime plugin list and its registration key
-to the listener's protocol handlers:
+BINARY (0), SUPPRESS-GO-AHEAD (3), and TIMING-MARK (6). The plugin is enabled
+by default in the `alchemy` release. `config/config.exs` lists the plugin, the
+registration key, and a handler map that offers SGA and then BINARY:
 
 ```elixir
 config :alchemy_runtime, :plugins, [:alchemy_telnet]
 
 config :alchemy_core, AlchemyCore.TcpListener,
-  connection: [protocol_handlers: [:telnet_baseline]]
+  connection: [
+    protocol_handlers: [:telnet_baseline],
+    handlers: [
+      %{module: AlchemyTelnet.Handler, offer: [{:will, 3}, {:will, 0}]}
+    ]
+  ]
 ```
 
-With default handler options, the server makes no unsolicited offers. It
-answers `DO 0` with `WILL 0`, and `WILL 0` with `DO 0`; it answers `DO 3` with
-`WILL 3`. Once either side is enabled, duplicate positive requests get no
-additional reply. The server refuses a client's `WILL 3` or `WILL 6` with
-`DONT 3` or `DONT 6`: it does not ask the client to enable either option.
+Those two `WILL`s are the first bytes a client receives. A matching `DO`
+settles without a second `WILL`.
+
+The registration metadata is still `[]`, and the map is merged onto that
+registration rather than registered as a second owner. A handler whose
+`:offer` is empty makes no unsolicited offers. It answers `DO 0` with
+`WILL 0`, and `WILL 0` with `DO 0`; it answers `DO 3` with `WILL 3`. Once
+either side is enabled, duplicate positive requests get no additional reply.
+The server refuses a client's `WILL 3` or `WILL 6` with `DONT 3` or
+`DONT 6`: it does not ask the client to enable either option.
 
 TIMING-MARK is a point-in-time request, so each `DO 6` gets `WILL 6` followed
 immediately by `WONT 6`. Core's negotiation state ends at `:no`; the peer's
 confirming `DONT 6` is ignored, and a later independent `DO 6` gets the same
 two replies again. This avoids leaving option 6 enabled, which would cause core
 to suppress subsequent requests.
-
-Registering by key passes the registration's empty metadata, so the handler
-uses its defaults: no offers and no notifications. To set handler options,
-list the handler directly instead of using `:telnet_baseline`:
-
-```elixir
-config :alchemy_core, AlchemyCore.TcpListener,
-  connection: [handlers: [{AlchemyTelnet.Handler, offer: [{:will, 0}]}]]
-```
 
 To offer BINARY when the handler starts, use `offer: [{:will, 0}]` to request
 the local side or `offer: [{:do, 0}]` to request the remote side. Either offer
@@ -217,20 +280,53 @@ options 0, 3, or 6. For `{:timeout, option}`, `state` reports the remote
 (`:him`) Q-method state. Option 6 has no persistent Q-method state and reports
 `nil`. Core times out unanswered offers after `negotiation_timeout_ms` (5
 seconds by default); the handler clears timed-out Q-method state and leaves
-the connection open. Do not configure the key and direct handler together:
-both claim options 0, 3, and 6, and listener validation rejects the duplicate
-owners.
+the connection open.
+
+To turn the plugin off, clear the plugin list and both handler fields together:
+
+```elixir
+config :alchemy_runtime, :plugins, []
+
+config :alchemy_core, AlchemyCore.TcpListener,
+  connection: [
+    protocol_handlers: [],
+    handlers: []
+  ]
+```
+
+Clearing only `:plugins` leaves the listener unable to start.
 
 Sibling option plugins can use `AlchemyTelnet.QMethod` directly: keep the
 result of `new/0` in handler state, use `request/4` for local offers and
 `inbound/3` for peer verbs, and use `timeout/3` for core timeout events. The
 helper tracks each `{side, option}` independently and implements RFC 1143's
 `:no`, `:yes`, `:wantno`, and `:wantyes` states plus the `:empty`/`:opposite`
-queue. Core has no persistent `:wantno` state: after a callback produces
-`:wantno`, settle it in that same callback by feeding `DONT` for `:us` or
-`WONT` for `:him` through `inbound/3`. Do this after a disable request and when
-a crossed offer transitions to `:wantno`; a queued opposite enable is emitted
-by that transition.
+queue. When a handler emits `WONT` or `DONT` for a side that was `:yes` at the
+start of its output batch, core also enters `:wantno` and forwards the peer's
+real `DONT` or `WONT` to the owner. Pass that event to `inbound/3`; do not feed
+a synthetic confirmation. A queued opposite enable is emitted then. Other code
+can ask an option's owner to negotiate with
+`AlchemyCore.Connection.request_option/3`, which delivers
+`{:request, verb, option}` to the owner's `negotiate/2`.
+
+### ECHO option
+
+`apps/alchemy_echo` registers `:echo` (option 1) as an opt-in protocol plugin.
+Add `:alchemy_echo` to `config :alchemy_runtime, :plugins` and `:echo` to
+`connection: [protocol_handlers: [:telnet_baseline, :echo]]`.
+
+For a password or login prompt, a session returns `AlchemyEcho.suppress()`
+ahead of the prompt, as in `[AlchemyEcho.suppress(), {:prompt, "Password: "}]`,
+to stop client local echo, then returns `[AlchemyEcho.restore(), ...]` once the
+secret is read. Session callbacks run inside the connection, so they use these
+message forms, which are queued in order with the messages around them. Code
+outside the connection calls `AlchemyEcho.suppress/1` and
+`AlchemyEcho.restore/1` with a connection pid; they return `:ok | {:error,
+:invalid_request | :unowned_option | :slow_client | :closed | :in_connection}`
+(`:ok` means the request was applied, not that the peer agreed;
+`:in_connection` means the caller is the connection itself). ECHO state is per
+connection and disappears on close; restore stays pending (`:wantno`) until the
+client confirms, and no input is logged.
 
 Outbound base NVT text encoding sends a bare carriage return as `CR NUL`,
 keeps an existing `CR LF` pair unchanged, converts a bare line feed to
@@ -246,10 +342,10 @@ default. Add the plugin app to the runtime plugin list and its registration key
 to the listener's protocol handlers:
 
 ```elixir
-config :alchemy_runtime, :plugins, [:alchemy_eor]
+config :alchemy_runtime, :plugins, [:alchemy_eor, :alchemy_telnet]
 
 config :alchemy_core, AlchemyCore.TcpListener,
-  connection: [protocol_handlers: [:eor]]
+  connection: [protocol_handlers: [:eor, :telnet_baseline]]
 ```
 
 `:alchemy_eor` depends on `:alchemy_telnet`, and `:alchemy_telnet` must be on
@@ -324,18 +420,19 @@ does not change core Telnet parsing.
 registration for Telnet option 201. It is off by default. Enable it with:
 
 ```elixir
-config :alchemy_runtime, :plugins, [:alchemy_gmcp]
+config :alchemy_runtime, :plugins, [:alchemy_gmcp, :alchemy_telnet]
 
 config :alchemy_core, AlchemyCore.TcpListener,
-  connection: [protocol_handlers: [:gmcp]]
+  connection: [protocol_handlers: [:gmcp, :telnet_baseline]]
 ```
 
-The handler uses `AlchemyTelnet.QMethod` for negotiation; `:alchemy_telnet`
-does not need to be listed in `:plugins`. The server offers `IAC WILL 201`,
-accepts the client's `IAC DO 201`, and refuses `IAC WILL 201` with
-`IAC DONT 201`. It claims every `IAC SB 201` subnegotiation, but delivers no
-session frame until the local side of option 201 is enabled (`:yes`). Invalid
-GMCP bodies are also claimed without producing a frame.
+The handler uses `AlchemyTelnet.QMethod` for negotiation; keep
+`:alchemy_telnet` in `:plugins` so `:telnet_baseline` stays registered. The
+server offers `IAC WILL 201`, accepts the client's `IAC DO 201`, and refuses
+`IAC WILL 201` with `IAC DONT 201`. It claims every `IAC SB 201`
+subnegotiation, but delivers no session frame until the local side of option
+201 is enabled (`:yes`). Invalid GMCP bodies are also claimed without producing
+a frame.
 
 A delivered message reaches `Alchemy.Session.handle_frame/2` as
 `{:gmcp, %{message: message, data: data, supports: supports, supported: supported, core: core}}`.
@@ -366,15 +463,15 @@ The plugin assigns no default port.
 ### MTTS
 
 The `apps/alchemy_mtts` app provides the `:mtts` plugin and protocol-handler
-key. It uses `AlchemyTelnet.QMethod` as a library; `:alchemy_telnet` does not
-need to be enabled as a plugin. MTTS is off by default. Enable the app and its
-handler key in the runtime and listener configuration:
+key. It uses `AlchemyTelnet.QMethod` as a library; keep `:alchemy_telnet` in
+`:plugins` so `:telnet_baseline` stays registered. MTTS is off by default.
+Enable the app and its handler key in the runtime and listener configuration:
 
 ```elixir
-config :alchemy_runtime, :plugins, [:alchemy_mtts]
+config :alchemy_runtime, :plugins, [:alchemy_mtts, :alchemy_telnet]
 
 config :alchemy_core, AlchemyCore.TcpListener,
-  connection: [protocol_handlers: [:mtts]]
+  connection: [protocol_handlers: [:mtts, :telnet_baseline]]
 ```
 
 The handler owns Telnet option 24 (TTYPE). It offers `DO 24`; after the peer
@@ -408,19 +505,27 @@ twelve recognized flag bits are:
 | 2048 | `:ssl` |
 
 Registering by key passes the registration's empty metadata, so the handler
-uses its defaults. To set handler options, list `AlchemyMtts.Handler` directly
-instead of using `:mtts`:
+uses its defaults. To set handler options, keep the `:mtts` key and add a direct
+map entry that overlays it:
 
 ```elixir
 config :alchemy_core, AlchemyCore.TcpListener,
-  connection: [handlers: [{AlchemyMtts.Handler, quiet_ms: 3_000}]]
+  connection: [
+    protocol_handlers: [:mtts, :telnet_baseline],
+    handlers: [
+      %{module: AlchemyTelnet.Handler, offer: [{:will, 3}, {:will, 0}]},
+      %{module: AlchemyMtts.Handler, quiet_ms: 3_000}
+    ]
+  ]
 ```
+
+The direct entry merges into the `:mtts` registration. Setting `handlers:`
+replaces its default list, so repeat the Telnet handler map to keep its SGA and
+BINARY offers.
 
 The handler accepts `quiet_ms` (positive milliseconds, default `5_000`) and
 `notify` (a pid, default `nil`). `notify` only applies when handler specs are
-built at runtime, such as in tests. Do not configure the `:mtts` key and the
-direct handler together: both own option 24, so listener validation rejects
-the duplicate owner.
+built at runtime, such as in tests.
 
 With `notify` set, it sends `{:alchemy_mtts, :negotiated, event, q_state}`
 after negotiation, `{:alchemy_mtts, :captured, raw}` after each distinct
@@ -439,9 +544,184 @@ and an event claimed by an earlier handler does not reach MTTS. An idle timeout
 reports the frame through `flush/1`; a client disconnect before then does not
 report it.
 
+### MSLP
+
+The `apps/alchemy_mlsp` app provides plugin id `:mlsp`, implementing MSLP
+(Mud Server Link Protocol; the app name follows issue #15's spelling,
+"MLSP"). It registers nothing and owns no Telnet option. MSLP is off by
+default; enable it with:
+
+```elixir
+config :alchemy_runtime, :plugins, [:alchemy_mlsp, :alchemy_telnet]
+```
+
+It needs no `protocol_handlers` entry. `AlchemyMlsp.encode/1` accepts these
+link forms:
+
+| Link | Encoded bytes |
+| --- | --- |
+| `{:link, text}` | `ESC[4m` text `ESC[24m` |
+| `{:send, text, command}` | `ESC]68;1;SEND;` command `BEL ESC[4m` text `ESC[24m` |
+| `{:prompt, text, command}` | `ESC]68;1;PROMPT;` command `BEL ESC[4m` text `ESC[24m` |
+| `{:menu, text, [{name, command}, ...]}` | `ESC]68;1;MENU;{name}{command}...` `BEL ESC[4m` text `ESC[24m` |
+
+Here `ESC` is byte 27 and `BEL` is byte 7. Fields must be non-empty
+binaries without NUL, BEL, ESC, CR or LF. Menu names and commands also cannot
+contain `{` or `}`; menus need at least one pair. Invalid links return
+`{:error, :invalid}`.
+
+Use `AlchemyMlsp.outbound/1` in `handle_frame/2` and return its
+`{:text, bytes}` term in the callback's message list. Use
+`AlchemyMlsp.send/2` outside that callback to queue a link on a connection.
+`AlchemyMlsp.supported?/1` reads the boolean `flags.mslp` from a
+`{:mtts, result}` frame (or its result map); sending is not gated on this
+check.
+
+### MXP (option 91)
+
+The `apps/alchemy_mxp` app provides the `:mxp` plugin and protocol-handler key.
+MXP is off by default. Enable the app and its handler key in the runtime and
+listener configuration:
+
+```elixir
+config :alchemy_runtime, :plugins, [:alchemy_mxp, :alchemy_telnet]
+
+config :alchemy_core, AlchemyCore.TcpListener,
+  connection: [protocol_handlers: [:mxp, :telnet_baseline]]
+```
+
+`:alchemy_mxp` depends on `:alchemy_telnet` for `AlchemyTelnet.QMethod`; keep
+`:alchemy_telnet` in `:plugins` so `:telnet_baseline` stays registered. The
+handler initially offers `WILL 91`. A client `DO 91` accepts MXP; the server
+then sends the MXP start subnegotiation `IAC SB 91 IAC SE`
+(`255, 250, 91, 255, 240`) and delivers `{:mxp, :active}` to the session. When
+MXP becomes inactive, the session gets
+`{:mxp, :inactive}`. These frames are returned through the four-tuple
+`negotiate/2` hook, after negotiation output is queued. After a disable, the
+client can send `DO 91` again on the same connection; the server replies
+`WILL 91`, sends the start subnegotiation, and delivers a new active frame.
+
+To send MXP output, return or push `{:mxp, mode, segments}` where `mode` is
+`:open`, `:secure`, `:locked`, or `:reset`, and `segments` is an ordered list of
+`{:markup, binary}` (trusted authored MXP) and `{:text, binary}` (literal text).
+For example, `{:mxp, :secure, [{:markup, "<B>"}, {:text, player_name},
+{:markup, "</B>"}]}`. Always put user-provided text in a `{:text, _}` segment:
+the formatter removes ESC and escapes `&`, `<`, `>`, `"`, and `'` in open,
+secure, and reset modes (`'` becomes `&apos;`).
+Do not send user text as `{:markup, _}`. Plain `{:text, text}` output bypasses
+this MXP escaping and can be interpreted by a client in open mode. When MXP is
+inactive, tagged output has no mode bytes: markup is stripped to plain text and
+text is passed through with ESC removed. Invalid MXP messages are not encoded.
+
+Active output begins with `ESC[0z` for open, `ESC[1z` for secure, `ESC[2z` for
+locked, or `ESC[3z` for reset. Modes 0, 1, and 2 last for the current line;
+newline returns to the default, which starts open. Locked output reapplies
+`ESC[2z` after each newline. `{:mxp, ...}` is its own output shape, not a
+`{:prompt, ...}`; it does not receive an EOR marker. The listener port is
+assigned through `MUD_PORT` as described above.
+
+### Mud Client Compression Protocol (MCCP)
+
+The `apps/alchemy_mccp` app is the `:mccp` plugin. It registers the `:mccp`
+protocol handler, which owns MCCP2 (COMPRESS2, option 86) only. It is off by
+default. Add the plugin app to the runtime plugin list and its registration
+key to the listener's protocol handlers:
+
+```elixir
+config :alchemy_runtime, :plugins, [:alchemy_mccp, :alchemy_telnet]
+
+config :alchemy_core, AlchemyCore.TcpListener,
+  connection: [protocol_handlers: [:mccp, :telnet_baseline]]
+```
+
+`:alchemy_mccp` depends on `:alchemy_telnet`, and `:alchemy_telnet` must be on
+the code path because the handler calls `AlchemyTelnet.QMethod`. Core does not
+depend on `:alchemy_mccp`. The listener port comes from `MUD_PORT`. The plugin
+publishes no port of its own.
+
+The handler option `offer` defaults to `true`. Registering `:mccp` passes the
+registration's empty metadata, so a connection offers `WILL 86` at startup.
+To leave the MCCP offer off, keep the `:mccp` key and add a direct entry that
+overlays it:
+
+```elixir
+config :alchemy_core, AlchemyCore.TcpListener,
+  connection: [
+    protocol_handlers: [:mccp, :telnet_baseline],
+    handlers: [
+      %{module: AlchemyTelnet.Handler, offer: [{:will, 3}, {:will, 0}]},
+      %{module: AlchemyMccp.Handler, offer: false}
+    ]
+  ]
+```
+
+The direct entry merges into the `:mccp` registration. Setting `handlers:`
+replaces its default list, so repeat the Telnet handler map to keep its SGA and
+BINARY offers.
+
+With that default offer, the client's `DO 86` accepts it and the server sends
+only the raw start marker `IAC SB 86 IAC SE` (`255, 250, 86, 255, 240`). Core
+queues the marker before it installs the transform, so the marker and every
+earlier byte stay raw. A duplicate `DO 86` gets no reply. When the server's
+side is off (`offer: false`, a refused or timed-out offer, or compression
+already ended), a client `DO 86` is answered with `WILL 86` and then a new raw
+marker, and a new zlib stream starts.
+
+An unsolicited `WILL 86` is refused with `DONT 86` on every request. `WONT 86`
+is ignored while the client's side is already off. A `DONT 86` that refuses
+the pending offer sends nothing. An unanswered offer times out after
+`negotiation_timeout_ms` and leaves the option off. Those paths do not open a
+zlib stream.
+
+Accepting `DO 86` opens one zlib stream on the connection process with
+`:zlib.deflateInit/1` (the zlib wrapper). Each later non-empty write is
+sync-flushed (`:zlib.deflate/3` with `:sync`) on that same stream, so a client
+can inflate each chunk while the stream remains open. Core NVT-encodes text
+and prompts before the transform. Negotiation and subnegotiation sent while
+compression is on, including a `DONT 86` that refuses `WILL 86` and replies
+from sibling handlers, travel on that stream. Inbound bytes stay on the normal
+Telnet parser: `decode/2` and `encode/2` pass, and the plugin does not inflate
+client data.
+
+`DONT 86` while compression is on finishes the stream. The client receives the
+zlib finish trailer raw, then one raw `WONT 86`, then raw output. The server
+sends no new `WILL 86` by itself. The next `DO 86` is answered with `WILL 86`,
+a new raw marker, and a new stream.
+
+A graceful session stop delivers the trailer as well. Final session output is
+written on the open stream first. Once the queue is idle, the connection
+finishes the transform, writes the trailer, and closes the socket after that
+write is sent. That finish clears the transform, so the following `terminate/2`
+does not finish it again. Idle timeout, an oversized frame under the
+`:disconnect` policy, output overflow, a peer close, and a transport error
+call `OutputQueue.release_transform/1` from `terminate/2` and write no trailer.
+Bytes already sync-flushed still inflate. Completing the zlib stream takes the
+trailer. `AlchemyMccp.Deflate.finish/1` deflates with `:finish`, then calls
+`:zlib.deflateEnd/1` and `:zlib.close/1`. A second call with `%{z: nil}`
+returns an empty trailer and does not call zlib.
+
+`finish/1` is an optional `Alchemy.Protocol.Transform` callback for any
+outbound transform. It receives the last state and returns
+`{trailer, new_state}`. `OutputQueue.set_transform/2` calls it once, on the
+connection process, when removing or replacing an installed transform that
+exports it. The trailer is written untransformed, ahead of later bytes. An
+empty trailer writes nothing. A trailer larger than `:max_output_queue_bytes`
+leaves the transform cleared, writes nothing, and the connection stops as a
+slow client. `OutputQueue.release_transform/1` is that same finish with the
+trailer discarded, and it does nothing when no transform is installed. A
+module without `finish/1` is cleared with no trailer. Both connection
+`terminate/2` clauses release the transform, including when the session
+`terminate/2` raises.
+
+Options 85 (MCCP1) and 87 (MCCP3) are unowned. Core answers every `DO` with
+`WONT` and every `WILL` with `DONT`, and it records no state. While MCCP2 is
+on, those refusals are part of the compressed stream.
+
 ## Plugins
 
-Configure plugins as an explicit list of OTP application atoms. Each
+Configure plugins as an explicit list of OTP application atoms. Setting this
+list replaces the default: when adding a plugin to the default release,
+keep `:alchemy_telnet` in the list to retain the baseline Telnet plugin. Each
 application must be available on the release code path and set
 `config :plugin_app, :plugin_manifest, MyPlugin.Manifest`. Core loads only
 applications in this list; it does not scan modules or loaded applications.
@@ -479,17 +759,39 @@ end
 Add the OTP app to runtime config to load it:
 
 ```elixir
-config :alchemy_runtime, :plugins, [:my_plugin]
+config :alchemy_runtime, :plugins, [:alchemy_telnet, :my_plugin]
 ```
 
 `Alchemy.Plugin.Registration` supports `:protocol_handlers`, `:entity_types`,
-`:commands`, `:rulesets`, `:event_handlers`, and `:scheduled_systems`. Look up
+`:components`, `:commands`, `:rulesets`, `:event_handlers`, and
+`:scheduled_systems`. Look up
 an entry with `AlchemyCore.PluginRegistry.fetch(type, key)`; it returns
 `{:ok, registration}` or `:error`. Startup validates dependencies and
 contracts before the listener stage. Missing dependencies, dependency cycles,
 duplicate plugin IDs or `{type, key}` entries, and contract mismatches stop
 startup. Plugin child workers run under a per-plugin supervisor; exhausting
 that supervisor's restart limit stops the plugin subtree without stopping core.
+
+### Web health endpoint
+
+The `:alchemy_web` plugin serves an unauthenticated `GET /health` endpoint.
+Enable it by adding the app alongside `:alchemy_telnet` in the explicit runtime
+plugin list in `config/config.exs` (then rebuild the release if using one):
+
+```elixir
+config :alchemy_runtime, :plugins, [:alchemy_web, :alchemy_telnet]
+```
+
+With `WEB_PORT` set to a valid port, start the application and probe it with:
+
+```sh
+curl -i "http://${WEB_BIND:-127.0.0.1}:$WEB_PORT/health"
+```
+
+The response is `200 OK`, has an `application/json` content type, and contains
+`{"status":"ok"}`. `WEB_PORT` is required even in the test environment, where
+the listener binds to an OS-assigned port instead. `WEB_BIND` defaults to
+`127.0.0.1`.
 
 ## Event bus
 
@@ -984,9 +1286,10 @@ mix deps.get && mix test
 ```
 
 `bin/setup` starts a local Postgres on `127.0.0.1:$DB_PORT` and creates
-`alchemy_dev` and `alchemy_test`. It is safe to run again. Export both `DB_PORT`
-and `MUD_PORT` before `mix test`; the test listener binds to port `0`, but the
-configuration still requires `MUD_PORT`.
+`alchemy_dev` and `alchemy_test`. It is safe to run again. Export `DB_PORT`,
+`MUD_PORT`, and `WEB_PORT` before `mix test`; the test TCP and HTTP listeners
+bind to port `0`, but the configuration still requires `MUD_PORT` and
+`WEB_PORT`.
 
 ### `DB_PORT`
 
@@ -1012,8 +1315,9 @@ MIX_ENV=prod mix release
 _build/prod/rel/alchemy/bin/alchemy start
 ```
 
-The release needs `DB_PORT` in its environment and connects to `alchemy_dev`
-unless `POSTGRES_DB` is set. It also accepts `DB_HOST`, `POSTGRES_USER`, and
+The release needs `DB_PORT`, `MUD_PORT`, and `WEB_PORT` in its environment;
+`WEB_BIND` is optional and defaults to `127.0.0.1`. It connects to `alchemy_dev`
+unless `POSTGRES_DB` is set, and also accepts `DB_HOST`, `POSTGRES_USER`, and
 `POSTGRES_PASSWORD` as described above.
 
 ## Notifier queue
@@ -1082,3 +1386,81 @@ and `failure_count` sum persisted values over all retained rows;
 `dead_letter_count` counts rows currently in `dead_letter`. A failed scrape
 returns `{:error, :database_unavailable}` without a snapshot event. Retention
 of acknowledged rows is outside this queue's current scope.
+
+### CHARSET (option 42)
+
+`apps/alchemy_charset` provides Telnet CHARSET (RFC 2066), option 42 only. Its
+plugin id and protocol-handler registration key are both `:charset`. It uses
+`AlchemyTelnet.QMethod` as a library; keep `:alchemy_telnet` in `:plugins` so
+`:telnet_baseline` stays registered. CHARSET is off by default. Enable the app
+and its handler key in the runtime and listener configuration:
+
+```elixir
+config :alchemy_runtime, :plugins, [:alchemy_charset, :alchemy_telnet]
+
+config :alchemy_core, AlchemyCore.TcpListener,
+  connection: [protocol_handlers: [:charset, :telnet_baseline]]
+```
+
+On connection, the handler offers `WILL 42` and then `DO 42`. When the peer
+answers our `WILL` with `DO`, the server sends one CHARSET `REQUEST` listing
+`UTF-8` then `US-ASCII`, separated by a space. It does not wait for the peer's
+`WILL`; a `DONT` or a `WONT` before that `DO` means no request is sent. A
+`WONT` after our `REQUEST` does not cancel it, and repeated positive
+negotiation verbs are silent. Once the peer's `WILL` has been answered by our
+`DO`, a peer `REQUEST` is handled even if our `WILL` is not yet enabled. If
+both sides have a `REQUEST` outstanding, the server replies `REJECTED` to the
+peer's request.
+
+Completed exchanges produce session frames:
+
+```elixir
+{:charset, %{status: :agreed, name: "UTF-8"}}
+{:charset, %{status: :rejected, name: nil}}
+```
+
+An agreed name is `"UTF-8"` or `"US-ASCII"`. Unknown means no `:agreed` frame
+has arrived; no frame is emitted just to announce unknown, and a `:rejected`
+frame leaves the last agreed name unchanged. When choosing from a peer's
+`REQUEST`, names are compared without regard to case, the first supported
+choice in the peer's list wins, and `ACCEPTED` echoes that token's spelling.
+An inbound `ACCEPTED` for the server's request must match `"UTF-8"` or
+`"US-ASCII"` byte for byte.
+
+A leading `[TTABLE ]` marker (with its trailing space, case-insensitive) and
+the version byte after it in a peer `REQUEST` indicate
+willingness to receive a translation table; the charset list after them is
+still processed normally. The handler answers `TTABLE-IS` with
+`TTABLE-REJECTED`; if its own request is outstanding, this ends that exchange
+with a `:rejected` frame and a later `ACCEPTED` is ignored. Unsolicited
+`TTABLE-ACK`, `TTABLE-NAK`, and `TTABLE-REJECTED` receive no reply. Malformed
+CHARSET bodies and unsolicited `ACCEPTED` or `REJECTED` produce no frame and
+do not close the connection. The handler does not transcode session text.
+Core's Telnet parser has already unescaped `IAC IAC` in a subnegotiation
+before the plugin receives it.
+
+Registering by key passes the registration's empty metadata, so the handler
+sends no notifications. To set handler options, keep the `:charset` key and add
+a direct map entry that overlays it:
+
+```elixir
+config :alchemy_core, AlchemyCore.TcpListener,
+  connection: [
+    protocol_handlers: [:charset, :telnet_baseline],
+    handlers: [
+      %{module: AlchemyTelnet.Handler, offer: [{:will, 3}, {:will, 0}]},
+      %{module: AlchemyCharset.Handler, notify: pid}
+    ]
+  ]
+```
+
+The direct entry merges into the `:charset` registration. Setting `handlers:`
+replaces its default list, so repeat the Telnet handler map to keep its SGA and
+BINARY offers.
+
+The handler accepts `notify` (a pid, default `nil`). `notify` only applies when
+handler specs are built at runtime, such as in tests. With `notify` set, the
+process receives `{:alchemy_charset, :negotiated, event, %{us: state, him:
+state}}` after each option-42 negotiation verb that core forwards to the
+handler, and after a negotiation timeout. Core does not forward a repeated
+verb that would leave that side's state unchanged.

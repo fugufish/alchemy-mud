@@ -24,7 +24,10 @@ defmodule AlchemyWeb.MixProject do
 
   defp deps do
     [
-      {:alchemy_core, in_umbrella: true}
+      {:alchemy_core, in_umbrella: true},
+      {:phoenix, "~> 1.8"},
+      {:bandit, "~> 1.15"},
+      {:jason, "~> 1.4"}
     ]
   end
 end

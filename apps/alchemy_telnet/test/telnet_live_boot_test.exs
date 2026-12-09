@@ -6,8 +6,7 @@ defmodule AlchemyTelnet.LiveBootTest do
     assert %{id: :telnet} = apply(@manifest, :manifest, [])
     mud_port = Application.fetch_env!(:alchemy_core, :mud_port)
     assert mud_port == String.to_integer(System.fetch_env!("MUD_PORT"))
-    assert {:ok, precheck} = :gen_tcp.listen(mud_port, [:binary, active: false, reuseaddr: true])
-    :ok = :gen_tcp.close(precheck)
+    assert :ok = AlchemyTelnet.TestPeer.await_port_free(mud_port)
 
     AlchemyTelnet.TestPeer.with_live_peer(
       [
