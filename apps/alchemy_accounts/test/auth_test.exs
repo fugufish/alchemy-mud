@@ -113,6 +113,50 @@ defmodule AlchemyAccounts.AuthTest do
         count + 1
       end)
     end
+
+    # U+212A KELVIN SIGN downcases to ASCII "k", so it must be rejected
+    # before downcasing.
+    test "rejects non-ASCII names that downcase into ASCII" do
+      password = AccountFixtures.bytes_password(8)
+      kelvin = "K"
+
+      for name <- [kelvin <> "ey_name", "name_" <> kelvin] do
+        check!(String.downcase(name) =~ ~r/\A[a-z0-9_]+\z/, "name does not downcase to ASCII")
+
+        assert_safe(
+          {:error, :invalid_name},
+          register(%{name: name, password: password}, @peer),
+          "register(#{inspect(name)}) did not return {:error, :invalid_name}"
+        )
+
+        assert account_count() == 0
+      end
+    end
+
+    test "a non-ASCII alias of an existing name is invalid for authenticate and availability" do
+      suffix = String.slice(AccountFixtures.unique_name(), 1, 8)
+      password = AccountFixtures.bytes_password(10)
+      assert_safe({:ok, _}, register(%{name: "k" <> suffix, password: password}, @peer))
+
+      alias_name = "K" <> suffix
+
+      assert_safe(
+        {:error, :invalid_credentials},
+        authenticate(alias_name, password, @peer, hasher: AlchemyAccounts.SpyHasher),
+        "authenticate with a Kelvin-sign alias did not return :invalid_credentials"
+      )
+
+      assert_received {:hasher_called, :no_user_verify}
+      refute_received {:hasher_called, :verify}
+
+      assert_safe(
+        {:error, :invalid_name},
+        availability(alias_name, @peer, hasher: AlchemyAccounts.SpyHasher),
+        "availability with a Kelvin-sign alias did not return {:error, :invalid_name}"
+      )
+
+      refute_received {:hasher_called, :no_user_verify}
+    end
   end
 
   describe "unknown-name hasher ordering (S3)" do

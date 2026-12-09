@@ -18,7 +18,9 @@ defmodule AlchemyAccounts.Auth do
   @type peer :: :inet.ip_address() | nil
 
   @default_hasher AlchemyAccounts.Hasher.Argon2
-  @name_format ~r/\A[a-z0-9_]{3,20}\z/
+  # Checked on the raw input, before downcasing, so non-ASCII letters that
+  # downcase into ASCII (such as U+212A KELVIN SIGN) are rejected.
+  @name_format ~r/\A[A-Za-z0-9_]{3,20}\z/
 
   defguardp is_octet(value) when is_integer(value) and value in 0..255
   defguardp is_hextet(value) when is_integer(value) and value in 0..65_535
@@ -102,11 +104,15 @@ defmodule AlchemyAccounts.Auth do
     result
   end
 
-  @doc "Downcases a name (no trimming) and checks it against `[a-z0-9_]{3,20}`."
+  @doc """
+  Checks a name against ASCII `[A-Za-z0-9_]{3,20}` (no trimming), then
+  downcases it. Any non-ASCII character is rejected.
+  """
   @spec canonical_name(String.t()) :: {:ok, String.t()} | :error
   def canonical_name(name) when is_binary(name) do
-    canonical = String.downcase(name)
-    if Regex.match?(@name_format, canonical), do: {:ok, canonical}, else: :error
+    if Regex.match?(@name_format, name),
+      do: {:ok, String.downcase(name, :ascii)},
+      else: :error
   end
 
   def canonical_name(_name), do: :error

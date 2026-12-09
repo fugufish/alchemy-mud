@@ -37,11 +37,12 @@ default is the fixed Argon2id implementation.
   the same error.
 - `availability(name, peer, opts \\ [])` returns `:available`, `:taken`, or
   `{:error, :invalid_name}`.
-- `canonical_name(name)` downcases without trimming and returns
+- `canonical_name(name)` checks and downcases without trimming and returns
   `{:ok, canonical_name}` or `:error`.
 
-Names are downcased without trimming and must contain 3–20 ASCII lowercase
-letters, digits, or underscores. Passwords must be 8–128 bytes; the limit
+Names must contain 3–20 ASCII letters, digits, or underscores, with no
+trimming, and are then downcased. Any non-ASCII character is rejected, even
+one that downcases to ASCII (such as U+212A KELVIN SIGN). Passwords must be 8–128 bytes; the limit
 counts bytes, not characters. Email is optional (`nil` and an omitted value
 both store SQL `NULL`). A supplied email must be 3–254 bytes with exactly one
 `@`; it is stored as given and is not used to log in.

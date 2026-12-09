@@ -30,13 +30,13 @@ defmodule AlchemyAccounts.Account do
     timestamps(type: :utc_datetime_usec, updated_at: false)
   end
 
-  @name_format ~r/\A[a-z0-9_]{3,20}\z/
   @email_format ~r/\A[^@]*@[^@]*\z/
 
   @doc """
   Casts and validates registration input, including the plaintext password.
 
-  The name is downcased without trimming. The password is counted in bytes.
+  The name is canonicalized by `AlchemyAccounts.Auth.canonical_name/1`. The
+  password is counted in bytes.
   The changeset still holds the password; `AlchemyAccounts.Auth` replaces it
   with the hash before inserting.
   """
@@ -45,13 +45,25 @@ defmodule AlchemyAccounts.Account do
     account
     |> cast(attrs, [:name, :email, :password], empty_values: [])
     |> validate_required([:name, :password])
-    |> update_change(:name, &String.downcase/1)
-    |> validate_format(:name, @name_format)
+    |> canonicalize_name()
     |> validate_length(:password, min: 8, max: 128, count: :bytes)
     |> validate_length(:email, min: 3, max: 254, count: :bytes)
     |> validate_format(:email, @email_format)
     |> unique_constraint(:name, name: :accounts_name_index)
     |> unique_constraint(:email, name: :accounts_email_index)
     |> check_constraint(:name, name: :accounts_name_format)
+  end
+
+  defp canonicalize_name(changeset) do
+    case fetch_change(changeset, :name) do
+      {:ok, name} when is_binary(name) ->
+        case AlchemyAccounts.Auth.canonical_name(name) do
+          {:ok, canonical} -> put_change(changeset, :name, canonical)
+          :error -> add_error(changeset, :name, "has invalid format", validation: :format)
+        end
+
+      _ ->
+        changeset
+    end
   end
 end
