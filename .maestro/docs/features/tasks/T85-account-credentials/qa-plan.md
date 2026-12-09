@@ -1,5 +1,5 @@
 # QA Plan: Account credentials
-**Status:** Approved
+**Status:** Draft
 **Task:** T85 Account credentials (#85)
 **PRD:** GitHub issue #85@04ad524
 
@@ -7,7 +7,7 @@
 
 | Id | Scenario | Source | Mode | User-facing | Test |
 |---|---|---|---|---|---|
-| S1 | Register an unused mixed-case valid name with an 8-byte password and a 128-byte password in separate cases. Expected: each success inserts exactly one row with the lowercase canonical name and an Argon2id PHC hash that retains t_cost 2, m_cost 19456, and parallelism 1; authentication with the same name and password succeeds. | AC1 | automated | n | `apps/alchemy_accounts/test/auth_test.exs` — repository integration cases for canonical name, stored PHC parameters, row count, and authenticate success using the shared `Alchemy.Repo` sandbox. |
+| S1 | Register an unused mixed-case valid name with an 8-byte password and a 128-byte password in separate cases. Expected: each success inserts exactly one row with the lowercase canonical name and an Argon2id PHC hash with parameters `m=32768,t=2,p=1`; this is a user-approved deviation from #85's 19456 KiB target because the public argon2_elixir API accepts a power-of-two m_cost exponent. Authentication with the same name and password succeeds. | AC1 | automated | n | `apps/alchemy_accounts/test/auth_test.exs` — repository integration cases for canonical name, stored PHC parameters, row count, and authenticate success using the shared `Alchemy.Repo` sandbox. |
 | S2 | Attempt registration with a name already present using different letter case, names that canonicalize to fewer than 3 or more than 20 characters or include characters outside `[a-z0-9_]`, and password lengths of 7 and 129 bytes. Include multibyte passwords whose character counts differ from their byte counts at the 8- and 128-byte boundaries. Expected: each invalid registration fails and leaves the account row count unchanged. | AC2 | automated | n | `apps/alchemy_accounts/test/auth_test.exs` — table-driven invalid-input and duplicate cases; assert no second row after each rejection. |
 | S3 | For an unknown name, call both authenticate and availability check with a recognizable dummy password. Capture logs and instrument/stub the Argon2 verification boundary. Expected: each call executes `no_user_verify` before returning its failure or availability result; the dummy password is absent from all persisted fields and captured logs. | AC3 | automated | n | `apps/alchemy_accounts/test/auth_test.exs` — use `ExUnit.CaptureLog.capture_log/1`, a verification spy/stub if the Auth design exposes an injectable verifier, and a repo query of account fields. |
 | S4 | Register with email omitted, then register another account with the same non-null email. Expected: the first row has `email IS NULL`; the second registration is rejected by the database unique constraint and does not create an additional row. | AC4 | automated | n | `apps/alchemy_accounts/test/auth_test.exs` — shared-repo integration cases; assert null directly and assert the duplicate email changeset/constraint error and row count. |
@@ -18,6 +18,7 @@
 ## Risk areas
 
 - **Argon2 PHC assertions (S1).** Parse the PHC format rather than relying on a full generated hash value, since salt and digest are random. Verify algorithm and the three encoded parameters exactly.
+  The approved parameters `m=32768,t=2,p=1` deviate from #85's 19456 KiB target because the public argon2_elixir API accepts a power-of-two m_cost exponent.
 - **Password byte boundaries (S2).** Construct fixtures by byte size, not character count; ensure the chosen multibyte strings land exactly at 8 and 128 bytes, and include 7/129-byte values. Never put fixture passwords in logs or failure messages.
 - **Unknown-user timing proof (S3).** Wall-clock timing is noisy and does not prove call ordering. Prefer an injected verifier spy or a deterministic stub that records `no_user_verify` before observing the API result; if the production API has no seam, expose a narrow test seam rather than adding a timing threshold.
 - **Database uniqueness (S4).** Confirm the email index is partial for non-null values and that duplicate email rejection is surfaced by the database constraint, not only application prevalidation.
