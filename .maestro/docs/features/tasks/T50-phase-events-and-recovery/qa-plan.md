@@ -1,5 +1,5 @@
 # QA Plan: Phase events and recovery
-**Status:** Draft
+**Status:** Approved
 **Task:** T50 Phase events and recovery (#50)
 **PRD:** none — source of truth is issue #50@8042787
 
