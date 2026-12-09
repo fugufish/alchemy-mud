@@ -15,6 +15,7 @@ defmodule AlchemyCore.Application do
       AlchemyCore.TickScheduler.DispatchSupervisor,
       AlchemyCore.EntitySupervisor,
       AlchemyCore.PluginSupervisor,
+      AlchemyCore.Entity.BootLoader,
       AlchemyCore.ConnectionSupervisor,
       AlchemyCore.TcpListener
     ]

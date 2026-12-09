@@ -5,9 +5,11 @@ Elixir umbrella for the Alchemy engine.
 - `apps/alchemy_core` starts shared infrastructure, including the plugin loader,
   read-only plugin registry, and configurable Telnet TCP listener.
 - `apps/alchemy_runtime` composes the release and reads an explicit plugin list
-  (`config :alchemy_runtime, :plugins, [:alchemy_telnet]`). See
-  [Baseline Telnet options](#baseline-telnet-options) to opt out. It owns no
-  game rules.
+  (`config :alchemy_runtime, :plugins, [:alchemy_telnet]`). A release can
+  replace it at boot with `ALCHEMY_PLUGINS`. See
+  [Baseline Telnet options](#baseline-telnet-options) to opt out and
+  [`ALCHEMY_PLUGINS`](#alchemy_plugins) to compose the list. It owns no game
+  rules.
 
 ## Umbrella and startup
 
@@ -68,6 +70,50 @@ full lifecycle, dispatch errors, and telemetry metadata are documented in
 [`Alchemy.Entity`](apps/alchemy_core/lib/alchemy/entity.ex),
 [`AlchemyCore.EntitySupervisor`](apps/alchemy_core/lib/alchemy_core/entity_supervisor.ex),
 and [`AlchemyCore.EventBus`](apps/alchemy_core/lib/alchemy_core/event_bus.ex).
+
+### Durable entities
+
+Registered entity types can be spawned with `Alchemy.Entity.Spawn.spawn/4`.
+Durable servers save dirty components every 5 seconds by default. Override the
+interval with `config :alchemy_core, AlchemyCore.Entity.Server,
+flush_interval_ms: 10_000`. `AlchemyCore.Entity.Server.flush(pid)` saves now and
+returns `{:ok, snapshot}` or `{:error, reason}`; `pause_flush(pid)` cancels the
+timer for that server incarnation. Use `dispatch_and_save(pid, event)` when an
+event must commit before its caller continues; it returns `{:ok, reply}` or an
+error. `AlchemyCore.Entity.Loader` prepares at most 8 child snapshots at once
+per container by default. Set `config :alchemy_core, AlchemyCore.Entity.Loader,
+load_cap: 4` to change that bound.
+
+Set `config :alchemy_core, AlchemyCore.Entity.BootLoader, world_id: id` to load
+a saved world after plugin registration. The default is `nil`, which skips
+world loading. `AlchemyCore.TcpListener` can accept connections before the
+world has attached. A failed first world attach also emits the offline event;
+the application keeps running. If a world goes offline, it emits
+`[:alchemy, :entity, :world, :offline]` with `%{count: 1}` and metadata
+`%{entity_id: id, severity: :critical, reason: reason}`. An
+`EntitySupervisor` restart does not reattach the world automatically.
+
+Durability is bounded by the last successful flush: a hard crash loses changes
+made since then. Callback crashes and `:kill` do not flush those changes;
+only a `:normal`, `:shutdown`, or `{:shutdown, _}` exit attempts a final flush,
+and normal termination is best effort. When a durable child Branch gives up,
+its container quarantines the child so later load passes skip it. A world root
+that gives up emits the world-offline event without being quarantined, so the
+next application start tries to attach it again. Transient entities, unknown
+entity types, and Store load failures are not quarantined. An administrator can call
+`AlchemyCore.Entity.Quarantine.clear(id)`; the row is unmarked immediately,
+but the entity returns only on the next load pass.
+
+Loader telemetry uses `%{count: 1}` measurements. `[:alchemy, :entity,
+:unknown_type]` metadata is `%{entity_id: id, parent_id: parent,
+owner_plugin: owner, type: type}`; `[:alchemy, :entity, :load_failed]` uses
+`%{entity_id: id, parent_id: parent, reason: reason}`. The loader prepare span
+uses `[:alchemy, :entity, :loader, :prepare, :start]` and
+`[:alchemy, :entity, :loader, :prepare, :stop]` with
+`%{entity_id: id, parent_id: parent}` and `%{count: 1}`. Quarantine set and
+cleared events use `[:alchemy, :entity, :quarantine, :set]` and
+`[:alchemy, :entity, :quarantine, :cleared]`; set metadata adds `reason`,
+while cleared metadata contains `entity_id` and `parent_id`.
 
 ### Entity index and queries
 
@@ -137,9 +183,9 @@ runtime still requires `MUD_PORT`, but binds its application listener to port
 actual port with `AlchemyCore.TcpListener.port/0`.
 
 `WEB_PORT` follows the same rules for the web plugin's HTTP listener: it is
-required, has no default, and must be an integer from 1 through 65535. The test
-runtime still requires a valid `WEB_PORT`, even though its HTTP listener binds
-to port `0`. `WEB_BIND` sets the listener address and defaults to `127.0.0.1`.
+required, has no default, and must be an integer from 1 through 65535. Under
+`MIX_ENV=test` it is still required, while the HTTP listener binds to port
+`0`. `WEB_BIND` sets the listener address and defaults to `127.0.0.1`.
 
 The listener configuration in `config/config.exs` sets the transport and
 connection defaults. Register protocol handlers in a plugin manifest using
@@ -253,6 +299,10 @@ config :alchemy_core, AlchemyCore.TcpListener,
   ]
 ```
 
+In a release, `ALCHEMY_PLUGINS` replaces this list at boot without a rebuild.
+Include `alchemy_telnet` in the value to keep baseline Telnet; see
+[`ALCHEMY_PLUGINS`](#alchemy_plugins).
+
 Those two `WILL`s are the first bytes a client receives. A matching `DO`
 settles without a second `WILL`.
 
@@ -294,7 +344,9 @@ config :alchemy_core, AlchemyCore.TcpListener,
   ]
 ```
 
-Clearing only `:plugins` leaves the listener unable to start.
+Clearing only `:plugins` leaves the listener unable to start. A release value
+in `ALCHEMY_PLUGINS` that omits `alchemy_telnet` clears both listener fields for
+you.
 
 Sibling option plugins can use `AlchemyTelnet.QMethod` directly: keep the
 result of `new/0` in handler state, use `request/4` for local offers and
@@ -719,19 +771,32 @@ on, those refusals are part of the compressed stream.
 
 ## Plugins
 
-Configure plugins as an explicit list of OTP application atoms. Setting this
-list replaces the default: when adding a plugin to the default release,
+Configure plugins as an explicit list of OTP application atoms. The committed
+list is `[:alchemy_telnet]` in `config :alchemy_runtime, :plugins`. Setting
+this list replaces the default: when adding a plugin to the default release,
 keep `:alchemy_telnet` in the list to retain the baseline Telnet plugin. Each
 application must be available on the release code path and set
 `config :plugin_app, :plugin_manifest, MyPlugin.Manifest`. Core loads only
-applications in this list; it does not scan modules or loaded applications.
-Changing the list requires a release change; hot loading is not supported.
+applications in this list; it does not scan modules or loaded applications. In
+a release, `ALCHEMY_PLUGINS` replaces the committed list at boot without a
+rebuild; see [`ALCHEMY_PLUGINS`](#alchemy_plugins). Changing the committed
+list requires a release change. Hot loading into a running node is not
+supported.
 
 The manifest module implements `Alchemy.Plugin` and returns an
 `Alchemy.Plugin.Manifest`. Its `contract_version` must equal
-`Alchemy.Plugin.contract_version/0`. For example:
+`Alchemy.Plugin.contract_version/0`. Declare commands with
+`Alchemy.Command`; it records command metadata and requires the plugin module
+to implement `run/2`:
 
 ```elixir
+defmodule MyPlugin.Hello do
+  use Alchemy.Command, name: :hello, verbs: ["hello", "hi"], syntax: "[name]"
+
+  @impl true
+  def run(_context, _args), do: :ok
+end
+
 defmodule MyPlugin.Manifest do
   @behaviour Alchemy.Plugin
 
@@ -741,22 +806,13 @@ defmodule MyPlugin.Manifest do
       id: :my_plugin,
       version: "1.0.0",
       contract_version: Alchemy.Plugin.contract_version(),
-      registrations: [
-        %Alchemy.Plugin.Registration{
-          type: :commands,
-          key: :hello,
-          owner: :my_plugin,
-          module: MyPlugin.Hello,
-          contract_version: Alchemy.Plugin.contract_version(),
-          metadata: %{}
-        }
-      ]
+      registrations: Alchemy.Command.registrations(:my_plugin, [MyPlugin.Hello])
     }
   end
 end
 ```
 
-Add the OTP app to runtime config to load it:
+To change the committed list, add the OTP app to runtime config:
 
 ```elixir
 config :alchemy_runtime, :plugins, [:alchemy_telnet, :my_plugin]
@@ -772,11 +828,84 @@ duplicate plugin IDs or `{type, key}` entries, and contract mismatches stop
 startup. Plugin child workers run under a per-plugin supervisor; exhausting
 that supervisor's restart limit stops the plugin subtree without stopping core.
 
+### Commands
+
+Each command's `name` is a non-nil atom; its key is `{owner, name}`, and its
+`verbs` are explicit, exact strings. Optional `syntax` defaults to `nil`,
+`overrides` to `nil`, and `variant` to `false`. `overrides: {owner, name}`
+wins only when that key is the sole other claimant and that owner is on the
+declaring manifest's direct `requires` list. An override cannot settle a
+verb between two commands of the same plugin. Three or more claimants need
+`command_overrides` or `variant: true` on every claimant. All claimants may
+instead declare `variant: true` to retain a shared verb as an ordered list.
+Load order never selects a winner. Unresolved conflicts stop startup with
+`{:verb_conflict, verb, claimants}` before the listener opens; malformed
+command metadata also stops startup.
+
+To choose a claimant at runtime, configure a map from verb strings to command
+keys `{owner, name}`. The named command must already claim the verb. A
+runtime choice cannot contradict a valid command-level override, and it
+cannot name a claimant of a verb whose claimants are all `variant: true`.
+That entry is
+`{:command_override_conflict, verb, details}` and does not drop the other
+variants. `details` includes the configured key and the variant keys.
+
+```elixir
+config :alchemy_runtime, :command_overrides, %{"look" => {:my_plugin, :look}}
+```
+
+This setting is read when the plugin supervisor starts. Commands currently
+declare metadata only: parsing, alias expansion, guard evaluation, and
+`run/2` dispatch are not implemented by this registration contract. See
+[`Alchemy.Command`](apps/alchemy_core/lib/alchemy/command.ex),
+[`Alchemy.Plugin`](apps/alchemy_core/lib/alchemy/plugin.ex), and
+[`AlchemyCore.CommandVerbTable`](apps/alchemy_core/lib/alchemy_core/command_verb_table.ex)
+for the implementation details and structured startup errors.
+
+### Rulesets
+
+A game plugin registers its ruleset module with type `:rulesets` and a key
+matching the configured ruleset. The module implements `Alchemy.Ruleset`:
+
+```elixir
+%Alchemy.Plugin.Registration{
+  type: :rulesets,
+  key: :my_ruleset,
+  owner: :my_game,
+  module: MyGame.Ruleset,
+  contract_version: Alchemy.Plugin.contract_version(),
+  metadata: %{}
+}
+```
+
+Configure ruleset selection in `config/config.exs`:
+
+```elixir
+config :alchemy_runtime, :game_features_enabled, false
+config :alchemy_runtime, :ruleset, :open_legend
+```
+
+The defaults are `false` for `:game_features_enabled` and `:open_legend` for
+`:ruleset`. Selection runs during plugin-supervisor startup, before the
+listener starts. More than one `:rulesets` registration always stops boot.
+With game features enabled, boot also fails if no ruleset is registered or
+the single registration's key does not match `:ruleset`.
+
+Call `AlchemyCore.Ruleset` for creation steps, character validation, derived
+values, and intent resolution. The facade is pure: `resolve/3` returns
+component change requests and events without applying or emitting them. The
+calling entity handler is responsible for applying the returned requests;
+that integration is not implemented yet.
+
 ### Web health endpoint
 
 The `:alchemy_web` plugin serves an unauthenticated `GET /health` endpoint.
-Enable it by adding the app alongside `:alchemy_telnet` in the explicit runtime
-plugin list in `config/config.exs` (then rebuild the release if using one):
+In a release, set `ALCHEMY_PLUGINS=alchemy_web` at boot. To keep baseline
+Telnet too, set `ALCHEMY_PLUGINS=alchemy_web,alchemy_telnet`. See
+[`ALCHEMY_PLUGINS`](#alchemy_plugins).
+
+To change the committed default, add the app to `config/config.exs` and
+rebuild the release:
 
 ```elixir
 config :alchemy_runtime, :plugins, [:alchemy_web, :alchemy_telnet]
@@ -1312,13 +1441,48 @@ core and plugins apply migrations.
 ```bash
 set -a; . ./.env.worktree; set +a
 MIX_ENV=prod mix release
-_build/prod/rel/alchemy/bin/alchemy start
+ALCHEMY_PLUGINS=alchemy_web _build/prod/rel/alchemy/bin/alchemy start
 ```
 
 The release needs `DB_PORT`, `MUD_PORT`, and `WEB_PORT` in its environment;
-`WEB_BIND` is optional and defaults to `127.0.0.1`. It connects to `alchemy_dev`
-unless `POSTGRES_DB` is set, and also accepts `DB_HOST`, `POSTGRES_USER`, and
+`WEB_BIND` is optional and defaults to `127.0.0.1`. `ALCHEMY_PLUGINS` is
+optional. This example starts the web plugin only; set
+`ALCHEMY_PLUGINS=alchemy_web,alchemy_telnet` to keep baseline Telnet. Leave it
+unset to use the committed list, which is `[:alchemy_telnet]`. See
+[`ALCHEMY_PLUGINS`](#alchemy_plugins). It connects to `alchemy_dev` unless
+`POSTGRES_DB` is set, and also accepts `DB_HOST`, `POSTGRES_USER`, and
 `POSTGRES_PASSWORD` as described above.
+
+### `ALCHEMY_PLUGINS`
+
+`ALCHEMY_PLUGINS` is an optional boot-time override for the committed plugin
+list. It applies whenever `MIX_ENV` is not `test`, so it affects `dev` and
+`prod` boots alike. Under `MIX_ENV=test` it has no effect, and
+`config/test.exs` keeps its empty plugin list.
+
+When the variable is unset or empty (`ALCHEMY_PLUGINS=""`), nothing is
+overridden. The committed list in `config/config.exs` stands; today that is
+`[:alchemy_telnet]`, with its baseline Telnet handler.
+
+A set value is a comma-separated list of application names. Segments are
+trimmed and order is preserved. The parsed list replaces the committed list at
+boot, so the release does not need a rebuild:
+
+```sh
+ALCHEMY_PLUGINS=alchemy_web _build/prod/rel/alchemy/bin/alchemy start
+ALCHEMY_PLUGINS=alchemy_web,alchemy_telnet _build/prod/rel/alchemy/bin/alchemy start
+```
+
+The first example runs the web plugin only. The second runs the web plugin and
+baseline Telnet. Each segment is an application name: lowercase letters,
+digits, and underscores, starting with a letter. Each named application must
+already be on the release code path. A blank or malformed segment raises at
+boot, and the error names `ALCHEMY_PLUGINS`.
+
+A set list that omits `alchemy_telnet` also clears the listener's
+`protocol_handlers` and `handlers`. `MUD_PORT` still accepts connections, but
+those connections do not use Telnet negotiation. A set list that includes
+`alchemy_telnet` leaves the committed handler config in place.
 
 ## Notifier queue
 

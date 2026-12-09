@@ -184,3 +184,137 @@ defmodule AlchemyCore.FixtureEntities.InvalidContainerEntity do
   def handle_event(_event, state), do: {:ok, :ok, state}
   def terminate(_reason, _state), do: :ok
 end
+
+defmodule AlchemyCore.FixtureEntities.Probe do
+  @moduledoc false
+
+  @key {__MODULE__, :pid}
+
+  def listen(pid) when is_pid(pid), do: :persistent_term.put(@key, pid)
+
+  def clear do
+    :persistent_term.erase(@key)
+    :ok
+  end
+
+  def notify(message) do
+    case :persistent_term.get(@key, nil) do
+      pid when is_pid(pid) -> send(pid, message)
+      _ -> :ok
+    end
+  end
+end
+
+defmodule AlchemyCore.FixtureEntities.DurableMutableEntity do
+  alias Alchemy.Entity.Components
+
+  def init(data), do: {:ok, data}
+
+  def handle_event(%{payload: %{put: module, data: raw}}, %{components: components} = state) do
+    case Components.put(components, module, raw) do
+      {:ok, components} -> {:ok, :put, %{state | components: components}}
+      {:error, reason} -> {:ok, {:error, reason}, state}
+    end
+  end
+
+  def handle_event(%{payload: %{crash: reason}}, _state) do
+    raise "fixture crash: #{inspect(reason)}"
+  end
+
+  def handle_event(%{payload: %{label: label}}, state), do: {:ok, label, state}
+  def terminate(_reason, _state), do: :ok
+end
+
+defmodule AlchemyCore.FixtureEntities.DurableContainerEntity do
+  alias AlchemyCore.FixtureEntities.Probe
+
+  def container?, do: true
+  def init(data), do: {:ok, data}
+
+  def handle_event(%{type: :child_failed} = event, %{id: id} = state) do
+    Probe.notify({:child_failed, id, event})
+    {:ok, :recorded, state}
+  end
+
+  def handle_event(_event, state), do: {:ok, :ok, state}
+  def terminate(_reason, _state), do: :ok
+end
+
+defmodule AlchemyCore.FixtureEntities.DurableRestartStormEntity do
+  @moduledoc false
+
+  # First init always succeeds. Later incarnations stop until the test calls
+  # `allow_init/1` for that id (S9, after quarantine is about to be cleared).
+  def allow_init(id) do
+    :persistent_term.put(allow_key(id), true)
+  end
+
+  def clear_allow_init(id) do
+    :persistent_term.erase(allow_key(id))
+    :ok
+  end
+
+  def init(%{id: id} = data) do
+    cond do
+      :atomics.add_get(counter(id), 1, 1) == 1 ->
+        {:ok, data}
+
+      init_allowed?(id) ->
+        {:ok, data}
+
+      true ->
+        {:stop, :storm}
+    end
+  end
+
+  def handle_event(%{payload: %{crash: reason}}, _state) do
+    raise "fixture crash: #{inspect(reason)}"
+  end
+
+  def handle_event(%{payload: %{label: label}}, state), do: {:ok, label, state}
+  def terminate(_reason, _state), do: :ok
+
+  defp allow_key(id), do: {__MODULE__, :allow_init, id}
+  defp init_allowed?(id), do: :persistent_term.get(allow_key(id), false)
+
+  defp counter(id) do
+    key = {__MODULE__, id}
+
+    case :persistent_term.get(key, nil) do
+      ref when is_reference(ref) ->
+        ref
+
+      nil ->
+        ref = :atomics.new(1, [])
+        :persistent_term.put(key, ref)
+        ref
+    end
+  end
+end
+
+defmodule AlchemyCore.FixtureEntities.BootFailingEntity do
+  def init(_data), do: {:stop, :boot_failed}
+  def handle_event(_event, state), do: {:ok, :ok, state}
+  def terminate(_reason, _state), do: :ok
+end
+
+defmodule AlchemyCore.FixtureEntities.ReadyProbeEntity do
+  alias AlchemyCore.FixtureEntities.Probe
+
+  def init(%{id: id, parent: parent} = data) do
+    ready =
+      case parent do
+        nil ->
+          true
+
+        parent_id ->
+          Registry.lookup(AlchemyCore.Registry, {AlchemyCore.Entity, parent_id}) != []
+      end
+
+    Probe.notify({:ready_probe, id, parent, ready})
+    {:ok, data}
+  end
+
+  def handle_event(_event, state), do: {:ok, :ok, state}
+  def terminate(_reason, _state), do: :ok
+end
