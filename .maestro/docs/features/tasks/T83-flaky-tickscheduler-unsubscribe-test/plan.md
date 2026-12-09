@@ -84,7 +84,9 @@ Tests:
    - Call `Helpers.unsubscribe_if_exported(bus_id)`, then `:sys.suspend(Subscriptions)`.
    - Tick 2: `await_completion(ctx, id, 2)` and assert the `:no_subscriber` failure. The reconcile task is now in flight and blocked.
    - Root-cause evidence, which passes on current code: pump ticks 3..32 and assert each `Sched.tick_outcome(ctx, id, n) == {:skipped, :reconciling}`. Thirty virtual ticks pass with no delivery, independent of real time. This is exactly how the 30-tick budget is exhausted.
-   - The contract: start `t = Task.async(fn -> apply(Sched, :await_settled, [ctx, id, 10_000]) end)`. Assert `Task.yield(t, 300) == nil`; the helper must still be waiting while the reconcile is held. Then `:sys.resume(Subscriptions)` and assert `Task.await(t, 10_000) == :ok`.
+   - The contract is called directly in the test process, with no `Task`. A spawned task would exit at once on the missing helper, so `Task.yield/2` would return an exit result, not `nil`.
+     - While the reconcile is still held, `assert_raise ExUnit.AssertionError, fn -> apply(Sched, :await_settled, [ctx, id, 300]) end`. The helper must wait and then flunk on its own timeout, not return `:ok`.
+     - Then `:sys.resume(Subscriptions)` and assert `apply(Sched, :await_settled, [ctx, id, 10_000]) == :ok`.
    - Finally assert `Sched.tick_outcome(ctx, id, 33) == :delivered`, on the very first tick after settling.
 2. **"await_settled waits for a killed dispatch's cleanup"** (overrun `:171` shape). Use `dispatch_timeout_ms: 30_000` and a barrier-blocked handler.
    - Tick 1 and `assert_receive` it. Take `[task] = Sched.dispatch_tasks(scheduler)`, then `Process.exit(task, :kill)`.
@@ -97,10 +99,13 @@ Tests:
 4. **"await_settled covers a Subscriptions restart"** (bus restart `:15` shape).
    - Subscribe `id` and deliver tick 1. Kill `Subscriptions` and wait for its `:DOWN`.
    - Poll until a new pid is registered (copy `await_registered/3`).
+   - A new registered pid does not prove that the scheduler has handled the old pid's `:DOWN`. Until it does, it still looks `:ready`, and tick 2 could fail with `:no_subscriber`. So also poll `:sys.get_state(scheduler).bus_pid != old`, bounded to 5 s with a 2 ms sleep and a `flunk/1` on timeout. The `:DOWN` handler sets `bus_pid` to `nil`, and a later successful reconcile sets it to the new pid, so this condition holds exactly once the `:DOWN` has been consumed and the bus is `:reconciling` or already re-reconciled. From then on, a runtime tick can only skip as `:reconciling` or be delivered.
    - Then for `n <- 2..3`: settle, then `tick_outcome`. Assert a `:delivered` occurs by tick 3 at the latest: at most one tick to fire an armed retry timer, then delivery. Every non-delivery must be `{:skipped, :reconciling}`.
    - Assert `bus_id in sync_ids`.
 
-On current code, tests 1–4 must each fail **only** with `UndefinedFunctionError` for `AlchemyCore.TickSchedulerHelpers.await_settled/3`. In test 1 that comes after the 30 `:reconciling` assertions have passed. Confirm this from the output, and confirm no test leaves `Subscriptions` suspended or the route supervisor unregistered (the next file in the run must pass).
+On current code, tests 1–4 must each fail **only** with `UndefinedFunctionError` for `AlchemyCore.TickSchedulerHelpers.await_settled/3`, raised in the test process at the first `apply/3` call to it.
+- In test 1, that call is inside `assert_raise ExUnit.AssertionError`. The error is a different exception, so `assert_raise` reports it ("expected ExUnit.AssertionError … got UndefinedFunctionError"), and it comes after the 30 `:reconciling` assertions have passed.
+- In test 4, it comes after the `bus_pid` poll has passed. Confirm this from the output, and confirm no test leaves `Subscriptions` suspended or the route supervisor unregistered (the next file in the run must pass).
 
 **Honesty note.** The original flakes are load-dependent and cannot be made red deterministically through the existing tests unchanged. The failing-first evidence is in two parts:
 - test 1's deterministic reproduction that a held reconcile uses up a 30-tick pump;
