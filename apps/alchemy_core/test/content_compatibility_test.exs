@@ -127,6 +127,90 @@ defmodule AlchemyCore.ContentCompatibilityTest do
     assert Exception.message(error) =~ "open_legend"
   end
 
+  test "pure validation rejects duplicate content ids" do
+    registration = %{registration(:open_legend) | module: PureRules}
+
+    assert {:error, %{reason: :invalid_record, id: :same, detail: {:duplicate_id, :same}}} =
+             AlchemyCore.ContentCompatibility.validate(
+               [record(:same), record(:same)],
+               registration,
+               :open_legend
+             )
+  end
+
+  test "pure validation rejects non-list and improper-list batches" do
+    registration = %{registration(:open_legend) | module: PureRules}
+
+    for value <- [%{}, [record(:first) | :tail]] do
+      assert {:error,
+              %{
+                reason: :invalid_record,
+                id: nil,
+                key: :open_legend,
+                detail: {:not_a_list, ^value}
+              }} =
+               AlchemyCore.ContentCompatibility.validate(value, registration, :open_legend)
+    end
+  end
+
+  test "pure validation reports advertised versions for known ids" do
+    registration = %{registration(:open_legend) | module: PureRules}
+
+    for {bad, reason} <- [
+          {record(:action_version) |> put_in([:capabilities, Access.at(0), :action, :version], 2),
+           :unknown_action},
+          {record(:effect_version)
+           |> put_in([:capabilities, Access.at(0), :effects, Access.at(0), :version], 2),
+           :unknown_effect}
+        ] do
+      assert {:error, error} =
+               AlchemyCore.ContentCompatibility.validate([bad], registration, :open_legend)
+
+      assert error.reason == reason
+      assert error.expected == [1]
+      assert Exception.message(error) =~ "advertised versions: [1]"
+    end
+  end
+
+  test "nil ruleset id is an absent declaration" do
+    registration = %{registration(:open_legend) | module: PureRules}
+    bad = record(:no_declaration) |> Map.put(:ruleset_id, nil)
+
+    assert {:error, %{reason: :missing_compatibility, id: :no_declaration}} =
+             AlchemyCore.ContentCompatibility.validate([bad], registration, :open_legend)
+  end
+
+  test "shape errors identify the bad field or capability index" do
+    registration = %{registration(:open_legend) | module: PureRules}
+
+    for {bad, id, detail} <- [
+          {:not_a_record, nil, :shape},
+          {record(:missing_kind) |> Map.delete(:kind), :missing_kind, :shape},
+          {record(:bad_refs) |> Map.put(:ruleset_refs, :invalid), :bad_refs, :ruleset_refs},
+          {record(:bad_list) |> Map.put(:capabilities, :invalid), :bad_list, :capabilities},
+          {record(:bad_capability)
+           |> Map.update!(:capabilities, &(&1 ++ [%{action: :invalid}])), :bad_capability,
+           {:capability, 1}}
+        ] do
+      assert {:error, %{reason: :invalid_record, id: ^id, detail: ^detail}} =
+               AlchemyCore.ContentCompatibility.validate([bad], registration, :open_legend)
+    end
+  end
+
+  test "content registry lists published records and tolerates an absent table" do
+    table = :ets.new(:content_registry_all_test, [:set, :public])
+
+    try do
+      record = record(:listed)
+      assert :ok = AlchemyCore.ContentRegistry.publish(table, [record])
+      assert AlchemyCore.ContentRegistry.all(table) == [record]
+    after
+      :ets.delete(table)
+    end
+
+    assert AlchemyCore.ContentRegistry.all(table) == []
+  end
+
   test "validates a whole batch before publishing and hides internal content rows from plugin lookup" do
     table =
       :ets.new(:"content_publish_#{System.unique_integer([:positive])}", [
