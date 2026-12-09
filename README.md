@@ -893,9 +893,56 @@ the single registration's key does not match `:ruleset`.
 
 Call `AlchemyCore.Ruleset` for creation steps, character validation, derived
 values, and intent resolution. The facade is pure: `resolve/3` returns
-component change requests and events without applying or emitting them. The
-calling entity handler is responsible for applying the returned requests;
-that integration is not implemented yet.
+component change requests and events without applying or emitting them. Its
+`active_version/0` reports the selected ruleset id, ruleset version, and content
+version. `Alchemy.Ruleset.Resolution` also carries `traces`, the ordered dice
+traces produced during resolution.
+
+#### Deterministic dice and audited actions
+
+Rulesets can use `Alchemy.Dice.roll/2` to resolve rolls without process-global
+random state. Pass a request map (or `Alchemy.Dice.Request`) and an explicit
+`Alchemy.Dice.Rng`; success returns `{roll, next_rng, trace}`. Thread `next_rng`
+into a later roll when a sequence is needed. `Alchemy.Dice.Rng.seed/1` accepts
+exactly 32 nonzero bytes; `Rng.new/0` creates a production seed. The current
+generator is xoshiro256** version 1. The request's groups, modifiers, target,
+and context are validated before drawing; see
+[`Alchemy.Dice.Request`](apps/alchemy_core/lib/alchemy/dice/request.ex) for
+limits. A die may explode at most 100 times; exceeding that bound returns an
+error and no partial roll or trace. The trace records faces, kept dice,
+explosions, modifiers, running totals, outcome, and request context.
+
+To resolve and apply an action with an audit record, call
+`AlchemyCore.Action.perform/3` with an intent, the snapshot used for resolution,
+and options including a unique `:idempotency_key`:
+
+```elixir
+AlchemyCore.Action.perform(intent, snapshot,
+  idempotency_key: "request-123",
+  seed: <<1::little-64, 2::little-64, 3::little-64, 4::little-64>>
+)
+```
+
+The seed option is optional; when omitted, a secure random seed is generated.
+The action resolves first, then commits an `action_audits` row containing the
+input needed to replay, RNG and ruleset versions, resolution, outcome, and
+trace. Only after that insert succeeds does `apply/2` dispatch to the applying
+entity. The entity handler remains responsible for applying change requests.
+The row begins `unapplied`; it becomes `applied` when the entity handler
+acknowledges the dispatch in memory. This status does not mean component state
+was durably flushed.
+
+An unapplied row with `dispatch_attempts > 0` is parked for reconciliation
+(issue #22): `apply/2` returns `:needs_reconciliation` and will not dispatch it
+again, because a failed or interrupted dispatch may already have been handled.
+An already-applied key is idempotent and does not dispatch again. Replay with
+`AlchemyCore.Action.replay/2` re-runs resolution from the stored intent,
+snapshot, and seed without applying it. Replay proceeds only when both the
+stored RNG algorithm/version and the active ruleset id, ruleset version, and
+content version match the current implementations; otherwise it returns a
+version-unavailable error. See [`AlchemyCore.Action`](apps/alchemy_core/lib/alchemy_core/action.ex),
+[`AlchemyCore.ActionAudit`](apps/alchemy_core/lib/alchemy_core/action_audit.ex),
+and [`AlchemyCore.Ruleset`](apps/alchemy_core/lib/alchemy_core/ruleset.ex).
 
 ### Web health endpoint
 
