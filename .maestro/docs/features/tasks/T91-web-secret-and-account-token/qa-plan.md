@@ -1,5 +1,5 @@
 # QA Plan: Web secret and account token
-**Status:** Draft
+**Status:** Approved
 **Task:** T91 Web secret and account token (#91)
 **PRD:** GitHub issue #91@4e9feb6
 
