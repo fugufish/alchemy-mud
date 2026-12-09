@@ -129,7 +129,9 @@ defmodule AlchemyCore.RulesetFacadeTest do
   test "S5 requires ruleset id and version on rules-owned character records" do
     with_facade_peer(:open_legend, fn peer ->
       valid = %{ruleset_id: :open_legend, ruleset_version: @stub_version, name: "Ada"}
-      assert probe(peer, :validate_character, [valid]).result == :ok
+      valid_run = probe(peer, :validate_character, [valid])
+      assert valid_run.result == :ok
+      assert valid_run.stub_validate_calls == [valid]
 
       for field <- [:ruleset_id, :ruleset_version] do
         character = Map.delete(valid, field)
@@ -140,6 +142,28 @@ defmodule AlchemyCore.RulesetFacadeTest do
         assert error.reason == :missing_field
         assert error.field == field
         assert Exception.message(error) =~ Atom.to_string(field)
+      end
+
+      mismatches = [
+        {:ruleset_mismatch, :ruleset_id, %{valid | ruleset_id: :other_rules}, :open_legend,
+         :other_rules},
+        {:ruleset_version_mismatch, :ruleset_version,
+         %{valid | ruleset_version: @stub_version - 1}, @stub_version, @stub_version - 1}
+      ]
+
+      for {reason, field, character, expected, actual} <- mismatches do
+        run = probe(peer, :validate_character, [character])
+
+        assert {:error, error} = run.result
+        assert_ruleset_error(error)
+        assert error.reason == reason
+        assert error.field == field
+        assert error.expected == expected
+        assert error.actual == actual
+        assert Exception.message(error) =~ Atom.to_string(field)
+        assert Exception.message(error) =~ to_string(expected)
+        assert Exception.message(error) =~ to_string(actual)
+        assert run.stub_validate_calls == []
       end
     end)
   end
@@ -171,6 +195,18 @@ defmodule AlchemyCore.RulesetFacadeTest do
       # Nothing applied the requests or published the events: no call from the
       # facade reached the component API, the store, or the event bus.
       assert write_calls(run.calls) == []
+
+      # A Resolution struct whose requests or events are not lists is rejected.
+      bad_intent = Map.put(intent(), :stub_return, :malformed_struct)
+      bad = probe(peer, :resolve, [bad_intent, @snapshot, @roll_context])
+
+      assert {:error, error} = bad.result
+      assert_ruleset_error(error)
+      assert error.reason == :invalid_resolution
+      assert Exception.message(error) =~ "malformed resolution"
+      assert Map.get(error, :change_requests, []) == []
+      assert [_] = bad.stub_resolve_calls
+      assert write_calls(bad.calls) == []
     end)
   end
 
@@ -369,7 +405,8 @@ defmodule AlchemyCore.RulesetFacadeTest do
 
   # Implements every Alchemy.Ruleset callback by export, without a
   # @behaviour attribute so it compiles before the behaviour exists.
-  # resolve/3 reports each call to the probe process.
+  # validate_character/1 and resolve/3 report each call to the probe process;
+  # an intent with `stub_return: :malformed_struct` gets a malformed Resolution.
   defp stub_source do
     """
     defmodule #{inspect(@stub)} do
@@ -377,28 +414,47 @@ defmodule AlchemyCore.RulesetFacadeTest do
       def version, do: #{@stub_version}
       def content_version, do: #{@stub_content_version}
       def creation_steps, do: #{inspect(stub_creation_steps())}
-      def validate_character(_character), do: :ok
+      def validate_character(character) do
+        notify({:stub_validate_called, character})
+        :ok
+      end
+
       def initial_components(_character), do: {:ok, %{stub_vigor: 10}}
       def derive(_snapshot), do: {:ok, %{stub_derived: true}}
       def action_kinds, do: [%{id: :stub_strike, version: 1}]
       def effect_kinds, do: [%{id: :stub_mark, version: 1}]
 
       def resolve(intent, snapshot, roll_context) do
-        case Process.whereis(:ruleset_facade_probe) do
-          nil -> :ok
-          pid -> send(pid, {:stub_resolve_called, {intent, snapshot, roll_context}})
-        end
+        notify({:stub_resolve_called, {intent, snapshot, roll_context}})
 
         [roll | _] = roll_context.rolls
 
-        {:ok,
-         %{
-           outcome: %{result: :stub_hit, roll: roll},
-           change_requests: [
-             %{entity: intent.target, component: :stub_vigor, op: :put, value: 5}
-           ],
-           events: [%{type: :stub_struck, target: intent.target}]
-         }}
+        case Map.get(intent, :stub_return) do
+          :malformed_struct ->
+            {:ok,
+             struct!(Alchemy.Ruleset.Resolution,
+               outcome: :stub_hit,
+               change_requests: nil,
+               events: nil
+             )}
+
+          nil ->
+            {:ok,
+             %{
+               outcome: %{result: :stub_hit, roll: roll},
+               change_requests: [
+                 %{entity: intent.target, component: :stub_vigor, op: :put, value: 5}
+               ],
+               events: [%{type: :stub_struck, target: intent.target}]
+             }}
+        end
+      end
+
+      defp notify(message) do
+        case Process.whereis(:ruleset_facade_probe) do
+          nil -> :ok
+          pid -> send(pid, message)
+        end
       end
     end
     """
@@ -454,7 +510,12 @@ defmodule AlchemyCore.RulesetFacadeTest do
             5_000 -> raise "probe collector timed out"
           end
 
-        %{result: result, calls: calls, stub_resolve_calls: drain([])}
+        %{
+          result: result,
+          calls: calls,
+          stub_resolve_calls: drain(:stub_resolve_called, []),
+          stub_validate_calls: drain(:stub_validate_called, [])
+        }
       end
 
       defp collect(acc) do
@@ -464,9 +525,9 @@ defmodule AlchemyCore.RulesetFacadeTest do
         end
       end
 
-      defp drain(acc) do
+      defp drain(tag, acc) do
         receive do
-          {:stub_resolve_called, call} -> drain([call | acc])
+          {^tag, call} -> drain(tag, [call | acc])
         after
           0 -> Enum.reverse(acc)
         end

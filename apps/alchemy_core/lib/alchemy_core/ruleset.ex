@@ -30,13 +30,17 @@ defmodule AlchemyCore.Ruleset do
   @doc """
   Validates a rules-owned character record.
 
-  The record must carry `:ruleset_id` and `:ruleset_version`; a missing one
-  is reported by name before the ruleset is called.
+  The record must carry `:ruleset_id` and `:ruleset_version` matching the
+  active ruleset. A missing or mismatched one is reported by name before the
+  ruleset is called.
   """
   @spec validate_character(map()) :: :ok | {:error, Error.t()}
   def validate_character(character) when is_map(character) do
     with {:ok, registration} <- active(),
-         :ok <- require_fields(character, registration) do
+         :ok <- require_fields(character, registration),
+         module = registration.module,
+         :ok <- check_ruleset_id(character, module.id(), registration),
+         :ok <- check_version(character, :ruleset_version, module.version(), registration) do
       case registration.module.validate_character(character) do
         :ok -> :ok
         {:error, reason} -> ruleset_error(reason, registration)
@@ -176,8 +180,9 @@ defmodule AlchemyCore.Ruleset do
     end
   end
 
-  defp normalize_resolution({:ok, %Resolution{} = resolution}, _registration),
-    do: {:ok, resolution}
+  defp normalize_resolution({:ok, %Resolution{} = resolution}, _registration)
+       when is_list(resolution.change_requests) and is_list(resolution.events),
+       do: {:ok, resolution}
 
   defp normalize_resolution(
          {:ok, %{outcome: outcome, change_requests: changes, events: events}},
