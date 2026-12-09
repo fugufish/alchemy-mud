@@ -1,5 +1,5 @@
 # Plan: Web secret and account token
-**Status:** Draft
+**Status:** Approved
 **Task:** T91 Web secret and account token (#91)
 **PRD:** none — task issue #91@4e9feb6 and approved `qa-plan.md`@6e26738 are the requirements. No architecture or UX document exists.
 **User-visible:** no — this adds an internal token API and a web-plugin boot gate; no page or route is added.
