@@ -22,3 +22,28 @@ defmodule AlchemyCore.PluginLoaderDuplicateKeyTest do
     end)
   end
 end
+
+defmodule AlchemyCore.CommandDuplicateKeyTest do
+  use ExUnit.Case
+  alias AlchemyCore.{TestFixtures, TestPluginStartup}
+
+  test "S6 same owner and command name keeps duplicate key failure in loader and boot" do
+    TestFixtures.load([:cmd_duplicate])
+
+    assert {:error,
+            %{
+              reason: {:duplicate_key, :commands},
+              key: {:cmd_duplicate, :look},
+              plugins: [:cmd_duplicate, :cmd_duplicate]
+            }} =
+             apply(AlchemyCore.PluginLoader, :load, [[TestFixtures.app(:cmd_duplicate)]])
+
+    TestPluginStartup.with_peer([:cmd_duplicate], fn _peer, result, listener ->
+      assert {:error, _} = result
+      assert inspect(result) =~ "duplicate_key"
+      assert inspect(result) =~ "cmd_duplicate"
+      assert inspect(result) =~ "look"
+      assert listener == nil
+    end)
+  end
+end

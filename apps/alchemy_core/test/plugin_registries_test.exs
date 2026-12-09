@@ -57,3 +57,101 @@ defmodule AlchemyCore.PluginRegistriesTest do
              ])
   end
 end
+
+defmodule AlchemyCore.CommandRegistriesTest do
+  use ExUnit.Case
+  alias AlchemyCore.TestFixtures, as: F
+  @table AlchemyCore.CommandVerbTable
+
+  test "S1 macro registration records explicit verbs and syntax" do
+    [{module, _}] =
+      Code.compile_string("""
+      defmodule AlchemyCore.TestLookCommand do
+        use Alchemy.Command, name: :look, verbs: ["look", "l"], syntax: "[target]"
+        def run(_args, _context), do: :ok
+      end
+      """)
+
+    [registration] = apply(Alchemy.Command, :registrations, [:cmd_a, [module]])
+    assert registration.type == :commands
+    assert registration.key == {:cmd_a, :look}
+    assert registration.owner == :cmd_a
+    assert registration.module == module
+    assert registration.contract_version == Alchemy.Plugin.contract_version()
+
+    assert registration.metadata == %{
+             verbs: ["look", "l"],
+             syntax: "[target]",
+             overrides: nil,
+             variant: false
+           }
+
+    assert {:ok, table} =
+             apply(@table, :build, [[%{registration: registration, requires: []}], %{}])
+
+    assert apply(@table, :lookup, [table, "look"]) == registration
+    assert apply(@table, :lookup, [table, "l"]) == registration
+    assert apply(@table, :lookup, [table, "lo"]) == :error
+  end
+
+  test "S1 direct command registration is available through registry verb lookup after boot" do
+    F.load([:cmd_a])
+
+    AlchemyCore.TestPluginStartup.with_peer([:cmd_a], fn peer, result, listener ->
+      assert {:ok, _} = result
+      assert is_pid(listener)
+
+      assert {:ok, registration} =
+               :peer.call(peer, AlchemyCore.PluginRegistry, :fetch, [:commands, {:cmd_a, :look}])
+
+      assert :peer.call(peer, AlchemyCore.PluginRegistry, :fetch_verb, ["look"]) == registration
+      assert :peer.call(peer, AlchemyCore.PluginRegistry, :fetch_verb, ["lo"]) == :error
+      commands = :peer.call(peer, AlchemyCore.PluginRegistry, :all, [:commands])
+      refute Enum.any?(commands, fn row -> match?({:__verb__, _}, row.key) end)
+    end)
+  end
+
+  test "S4 direct dependency authorizes a command override" do
+    a = F.command_descriptor(:a, :look, ["look"])
+    b = F.command_descriptor(:b, :inspect, ["look"], requires: [:a], overrides: {:a, :look})
+    assert {:ok, table} = apply(@table, :build, [[a, b], %{}])
+    assert apply(@table, :lookup, [table, "look"]) == b.registration
+  end
+
+  test "S5 runtime override selects a claiming command" do
+    a = F.command_descriptor(:a, :look, ["look"])
+    b = F.command_descriptor(:b, :inspect, ["look"])
+    assert {:ok, table} = apply(@table, :build, [[a, b], %{"look" => {:b, :inspect}}])
+    assert apply(@table, :lookup, [table, "look"]) == b.registration
+  end
+
+  test "S5 malformed runtime override config is rejected" do
+    a = F.command_descriptor(:a, :look, ["look"])
+
+    assert {:error, %{reason: {:invalid_command_override, _}}} =
+             apply(@table, :build, [[a], %{:look => :bad}])
+  end
+
+  test "S5 runtime override target must claim the verb" do
+    a = F.command_descriptor(:a, :other, ["other"])
+    b = F.command_descriptor(:b, :inspect, ["look"])
+
+    assert {:error, %{reason: {:invalid_command_override, _}}} =
+             apply(@table, :build, [[a, b], %{"look" => {:a, :other}}])
+  end
+
+  test "S5 missing runtime override target is rejected" do
+    b = F.command_descriptor(:b, :inspect, ["look"])
+
+    assert {:error, %{reason: {:invalid_command_override, _}}} =
+             apply(@table, :build, [[b], %{"look" => {:a, :other}}])
+  end
+
+  test "S5 runtime choice contradicting valid command override is rejected" do
+    a = F.command_descriptor(:a, :look, ["look"])
+    b = F.command_descriptor(:b, :inspect, ["look"], requires: [:a], overrides: {:a, :look})
+
+    assert {:error, %{reason: {:command_override_conflict, "look", _}}} =
+             apply(@table, :build, [[a, b], %{"look" => {:a, :look}}])
+  end
+end

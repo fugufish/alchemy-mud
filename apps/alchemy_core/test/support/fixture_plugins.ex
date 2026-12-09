@@ -2,6 +2,9 @@ defmodule AlchemyCore.TestFixtures do
   @moduledoc false
 
   @modules %{
+    cmd_a: AlchemyCore.TestFixtures.CommandA,
+    cmd_b: AlchemyCore.TestFixtures.CommandB,
+    cmd_duplicate: AlchemyCore.TestFixtures.CommandDuplicate,
     a: AlchemyCore.TestFixtures.A,
     b: AlchemyCore.TestFixtures.B,
     missing: AlchemyCore.TestFixtures.Missing,
@@ -125,6 +128,22 @@ defmodule AlchemyCore.TestFixtures do
     )
   end
 
+  def command_registration(owner, name, verbs, opts \\ []) do
+    registration(:commands, {owner, name}, owner, __MODULE__, %{
+      verbs: verbs,
+      syntax: Keyword.get(opts, :syntax),
+      overrides: Keyword.get(opts, :overrides),
+      variant: Keyword.get(opts, :variant, false)
+    })
+  end
+
+  def command_descriptor(owner, name, verbs, opts \\ []) do
+    %{
+      registration: command_registration(owner, name, verbs, opts),
+      requires: Keyword.get(opts, :requires, [])
+    }
+  end
+
   def event_registration(owner, key, metadata) when is_map(metadata) do
     registration(:event_handlers, key, owner, __MODULE__.EventHandler, metadata)
   end
@@ -136,6 +155,33 @@ defmodule AlchemyCore.TestFixtures do
 
   def component_registration(owner, key, module),
     do: registration(:components, key, owner, module)
+
+  defmodule CommandA do
+    def manifest do
+      AlchemyCore.TestFixtures.manifest(:cmd_a,
+        registrations: [AlchemyCore.TestFixtures.command_registration(:cmd_a, :look, ["look"])]
+      )
+    end
+  end
+
+  defmodule CommandB do
+    def manifest do
+      AlchemyCore.TestFixtures.manifest(:cmd_b,
+        registrations: [AlchemyCore.TestFixtures.command_registration(:cmd_b, :inspect, ["look"])]
+      )
+    end
+  end
+
+  defmodule CommandDuplicate do
+    def manifest do
+      AlchemyCore.TestFixtures.manifest(:cmd_duplicate,
+        registrations: [
+          AlchemyCore.TestFixtures.command_registration(:cmd_duplicate, :look, ["look"]),
+          AlchemyCore.TestFixtures.command_registration(:cmd_duplicate, :look, ["l"])
+        ]
+      )
+    end
+  end
 
   defmodule A do
     def manifest,
