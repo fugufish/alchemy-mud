@@ -1,5 +1,5 @@
 # Plan: Durable entity lifecycle and crash recovery
-**Status:** Draft
+**Status:** Approved
 **Task:** T47 Durable entity lifecycle and crash recovery (#47)
 **PRD:** GitHub issue #47@04ad524
 **User-visible:** no — all acceptance scenarios exercise core processes, persistence, and telemetry directly.
