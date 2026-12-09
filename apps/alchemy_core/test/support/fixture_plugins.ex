@@ -66,7 +66,17 @@ defmodule AlchemyCore.TestFixtures do
     component_raising: AlchemyCore.TestFixtures.ComponentRaising,
     component_dup_a: AlchemyCore.TestFixtures.ComponentDupA,
     component_dup_b: AlchemyCore.TestFixtures.ComponentDupB,
-    entity_lifecycle: AlchemyCore.TestFixtures.EntityLifecycle
+    entity_lifecycle: AlchemyCore.TestFixtures.EntityLifecycle,
+    pkg_a: AlchemyCore.TestFixtures.PkgA,
+    pkg_b: AlchemyCore.TestFixtures.PkgB,
+    pkg_same: AlchemyCore.TestFixtures.PkgSame,
+    pkg_case: AlchemyCore.TestFixtures.PkgCase,
+    pkg_lower: AlchemyCore.TestFixtures.PkgLower,
+    pkg_invalid_name: AlchemyCore.TestFixtures.PkgInvalidName,
+    pkg_invalid_segment: AlchemyCore.TestFixtures.PkgInvalidSegment,
+    pkg_invalid_version: AlchemyCore.TestFixtures.PkgInvalidVersion,
+    pkg_invalid_snapshot: AlchemyCore.TestFixtures.PkgInvalidSnapshot,
+    pkg_valid: AlchemyCore.TestFixtures.PkgValid
   }
 
   def app(name), do: :"alchemy_fixture_#{name}"
@@ -158,6 +168,28 @@ defmodule AlchemyCore.TestFixtures do
 
   def component_registration(owner, key, module),
     do: registration(:components, key, owner, module)
+
+  # `owner` in metadata is optional. A snapshot that is not `{module, fun}`
+  # still points `module` at DataPackageSnapshot so the registration stays a
+  # well-formed struct and the package validator can reject the snapshot term.
+  def data_package(owner, name, opts \\ []) when is_atom(owner) and is_binary(name) do
+    snapshot_module = __MODULE__.DataPackageSnapshot
+    snapshot = Keyword.get(opts, :snapshot, {snapshot_module, :snapshot})
+    version = Keyword.get(opts, :version, 1)
+
+    module =
+      case snapshot do
+        {mod, fun} when is_atom(mod) and is_atom(fun) -> mod
+        _other -> snapshot_module
+      end
+
+    registration(:data_packages, {owner, name}, owner, module, %{
+      name: name,
+      version: version,
+      owner: owner,
+      snapshot: snapshot
+    })
+  end
 
   defmodule CommandA do
     def manifest do
@@ -322,8 +354,21 @@ defmodule AlchemyCore.TestFixtures do
   defmodule Unlisted do
     def manifest do
       registrations =
-        for {type, key} <- keys(),
-            do: AlchemyCore.TestFixtures.registration(type, key, :unlisted, __MODULE__)
+        for {type, key} <- keys() do
+          if type == :data_packages do
+            snapshot = {AlchemyCore.TestFixtures.DataPackageSnapshot, :snapshot}
+
+            AlchemyCore.TestFixtures.registration(
+              type,
+              key,
+              :unlisted,
+              AlchemyCore.TestFixtures.DataPackageSnapshot,
+              %{name: "Unlisted", version: 1, snapshot: snapshot}
+            )
+          else
+            AlchemyCore.TestFixtures.registration(type, key, :unlisted, __MODULE__)
+          end
+        end
 
       AlchemyCore.TestFixtures.manifest(:unlisted, registrations: registrations)
     end
@@ -337,7 +382,8 @@ defmodule AlchemyCore.TestFixtures do
         commands: :unlisted,
         rulesets: :unlisted,
         event_handlers: :unlisted,
-        scheduled_systems: :unlisted
+        scheduled_systems: :unlisted,
+        data_packages: {:unlisted, "Unlisted"}
       ]
     end
   end
@@ -1122,6 +1168,101 @@ defmodule AlchemyCore.TestFixtures do
           F.component_registration(:entity_lifecycle, :aura, Aura),
           F.component_registration(:entity_lifecycle, :poison, Poison)
         ]
+      )
+    end
+  end
+
+  defmodule DataPackageSnapshot do
+    @moduledoc false
+    def snapshot(_arg), do: :ok
+  end
+
+  defmodule PkgA do
+    def manifest do
+      AlchemyCore.TestFixtures.manifest(:pkg_a,
+        registrations: [AlchemyCore.TestFixtures.data_package(:pkg_a, "Room")]
+      )
+    end
+  end
+
+  defmodule PkgB do
+    def manifest do
+      AlchemyCore.TestFixtures.manifest(:pkg_b,
+        registrations: [AlchemyCore.TestFixtures.data_package(:pkg_b, "Room")]
+      )
+    end
+  end
+
+  defmodule PkgSame do
+    def manifest do
+      AlchemyCore.TestFixtures.manifest(:pkg_same,
+        registrations: [
+          AlchemyCore.TestFixtures.data_package(:pkg_same, "Room"),
+          AlchemyCore.TestFixtures.data_package(:pkg_same, "Room")
+        ]
+      )
+    end
+  end
+
+  defmodule PkgCase do
+    def manifest do
+      AlchemyCore.TestFixtures.manifest(:pkg_case,
+        registrations: [
+          AlchemyCore.TestFixtures.data_package(:pkg_case, "Room"),
+          AlchemyCore.TestFixtures.data_package(:pkg_case, "room")
+        ]
+      )
+    end
+  end
+
+  defmodule PkgLower do
+    def manifest do
+      AlchemyCore.TestFixtures.manifest(:pkg_lower,
+        registrations: [AlchemyCore.TestFixtures.data_package(:pkg_lower, "room")]
+      )
+    end
+  end
+
+  defmodule PkgInvalidName do
+    def manifest do
+      AlchemyCore.TestFixtures.manifest(:pkg_invalid_name,
+        registrations: [AlchemyCore.TestFixtures.data_package(:pkg_invalid_name, "Röom")]
+      )
+    end
+  end
+
+  defmodule PkgInvalidSegment do
+    def manifest do
+      AlchemyCore.TestFixtures.manifest(:pkg_invalid_segment,
+        registrations: [AlchemyCore.TestFixtures.data_package(:pkg_invalid_segment, "Room.")]
+      )
+    end
+  end
+
+  defmodule PkgInvalidVersion do
+    def manifest do
+      AlchemyCore.TestFixtures.manifest(:pkg_invalid_version,
+        registrations: [
+          AlchemyCore.TestFixtures.data_package(:pkg_invalid_version, "Room", version: 0)
+        ]
+      )
+    end
+  end
+
+  defmodule PkgInvalidSnapshot do
+    def manifest do
+      AlchemyCore.TestFixtures.manifest(:pkg_invalid_snapshot,
+        registrations: [
+          AlchemyCore.TestFixtures.data_package(:pkg_invalid_snapshot, "Room", snapshot: :bad)
+        ]
+      )
+    end
+  end
+
+  defmodule PkgValid do
+    def manifest do
+      AlchemyCore.TestFixtures.manifest(:pkg_valid,
+        registrations: [AlchemyCore.TestFixtures.data_package(:pkg_valid, "Room")]
       )
     end
   end

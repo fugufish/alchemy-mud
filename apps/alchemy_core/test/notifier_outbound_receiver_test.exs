@@ -619,6 +619,17 @@ defmodule AlchemyCore.NotifierOutboundReceiverTest do
     refute_received {:trace, _, :call, {AlchemyCore.Connection, :push, _}}
   end
 
+  test "S4 push/2's second argument accepts a {:data, name, payload} frame" do
+    assert push_accepts_data_frame?(),
+           "Alchemy.Outbound.push/2 does not accept {:data, _, _} (follow frame() into Alchemy.Data.t())"
+  end
+
+  test "regression an outbound double receives {:data, name, payload} unmodified" do
+    frame = {:data, "Room.Info", %{"name" => "Plaza"}}
+    assert :ok = RecordingOutbound.push(self(), frame)
+    assert_receive {:invoked, ^frame}
+  end
+
   test "S8 outbound and connection sources name no web modules and declare the behaviour" do
     outbound = File.read!(Path.expand("../lib/alchemy/outbound.ex", __DIR__))
     connection = File.read!(Path.expand("../lib/alchemy_core/connection.ex", __DIR__))
@@ -846,6 +857,108 @@ defmodule AlchemyCore.NotifierOutboundReceiverTest do
     ref = make_ref()
     send(pid, {:__drain__, ref})
     assert_receive {:received, ^pid, {:__drain__, ^ref}}, 1_000
+  end
+
+  # Local `frame()` and remote `Alchemy.Data.t()` hide the tuple. Built-in
+  # remote types such as `String.t()` are skipped. A module with no typespecs,
+  # or a type already visited, ends that branch.
+  defp push_accepts_data_frame? do
+    case Code.Typespec.fetch_callbacks(Alchemy.Outbound) do
+      {:ok, callbacks} ->
+        Enum.any?(callbacks, fn
+          {{:push, 2}, specs} ->
+            Enum.any?(specs, fn spec ->
+              case second_argument(spec) do
+                nil -> false
+                argument -> contains_data?(argument, Alchemy.Outbound, MapSet.new())
+              end
+            end)
+
+          _other ->
+            false
+        end)
+
+      :error ->
+        false
+    end
+  end
+
+  defp second_argument({:type, _, :bounded_fun, [fun, _constraints]}), do: second_argument(fun)
+
+  defp second_argument({:type, _, :fun, [{:type, _, :product, [_pid, second | _]}, _return]}),
+    do: second
+
+  defp second_argument(_other), do: nil
+
+  defp contains_data?(nodes, module, seen) when is_list(nodes) do
+    Enum.any?(nodes, &contains_data?(&1, module, seen))
+  end
+
+  defp contains_data?({:type, _, :tuple, [{:atom, _, :data} | _]}, _module, _seen), do: true
+
+  defp contains_data?({:user_type, _, name, args}, module, seen) when is_list(args) do
+    expand_type(module, name, length(args), seen)
+  end
+
+  defp contains_data?(
+         {:remote_type, _, [{:atom, _, remote}, {:atom, _, name}, args]},
+         _module,
+         seen
+       )
+       when is_list(args) do
+    if alchemy_type?(remote) do
+      expand_type(remote, name, length(args), seen)
+    else
+      false
+    end
+  end
+
+  defp contains_data?({:ann_type, _, [_var, type]}, module, seen) do
+    contains_data?(type, module, seen)
+  end
+
+  defp contains_data?({:paren_type, _, [type]}, module, seen) do
+    contains_data?(type, module, seen)
+  end
+
+  defp contains_data?({:type, _, _kind, args}, module, seen) when is_list(args) do
+    contains_data?(args, module, seen)
+  end
+
+  defp contains_data?(_other, _module, _seen), do: false
+
+  defp expand_type(module, name, arity, seen) do
+    key = {module, name, arity}
+
+    if MapSet.member?(seen, key) do
+      false
+    else
+      case Code.Typespec.fetch_types(module) do
+        {:ok, types} ->
+          case find_type(types, name, arity) do
+            nil -> false
+            ast -> contains_data?(ast, module, MapSet.put(seen, key))
+          end
+
+        :error ->
+          false
+      end
+    end
+  end
+
+  defp find_type(types, name, arity) do
+    Enum.find_value(types, fn
+      {kind, {^name, ast, args}}
+      when kind in [:type, :typep, :opaque] and is_list(args) and length(args) == arity ->
+        ast
+
+      _other ->
+        nil
+    end)
+  end
+
+  defp alchemy_type?(module) when is_atom(module) do
+    String.starts_with?(Atom.to_string(module), "Elixir.Alchemy.")
   end
 
   defp push_traces(acc \\ []) do

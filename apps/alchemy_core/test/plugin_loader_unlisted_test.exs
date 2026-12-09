@@ -10,8 +10,13 @@ defmodule AlchemyCore.PluginLoaderUnlistedTest do
     :commands,
     :rulesets,
     :event_handlers,
-    :scheduled_systems
+    :scheduled_systems,
+    :data_packages
   ]
+
+  test "registration types include :data_packages in this order" do
+    assert @types == Alchemy.Plugin.Registration.types()
+  end
 
   test "S8 loaded but unconfigured plugin stays absent from every registry" do
     TestFixtures.load([:unlisted])
