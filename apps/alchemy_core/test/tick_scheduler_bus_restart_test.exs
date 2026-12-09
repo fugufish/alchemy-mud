@@ -118,9 +118,13 @@ defmodule AlchemyCore.TickSchedulerBusRestartTest do
 
   # While bus subscriptions reconcile, the scheduler withholds the system's
   # ticks with reason :reconciling, or a dispatch that finds no handler
-  # completes as a failure; loop (bounded) until one is delivered.
+  # completes as a failure; loop until one is delivered. Each tick first
+  # waits for any in-flight reconcile to finish, so the range is only a
+  # safety cap, not the synchronization.
   defp tick_until_delivered(ctx, id, range) do
     Enum.find_value(range, fn n ->
+      Sched.await_settled(ctx, id)
+
       case Sched.tick_outcome(ctx, id, n) do
         :delivered ->
           n

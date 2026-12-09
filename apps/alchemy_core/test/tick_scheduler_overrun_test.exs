@@ -269,11 +269,14 @@ defmodule AlchemyCore.TickSchedulerOverrunTest do
     assert Process.alive?(scheduler)
   end
 
-  # Ticks (bounded) until `id` receives a fresh tick, which may still block
-  # on its barrier; every withheld tick must be :cleanup_pending. Returns the
-  # delivered tick number.
+  # Ticks until `id` receives a fresh tick, which may still block on its
+  # barrier; every withheld tick must be :cleanup_pending. Each tick first
+  # waits for the scheduler to consume a dead dispatch and any running
+  # cleanup task, so the range is only a safety cap. Returns the delivered
+  # tick number.
   defp tick_until_resumed(%{scheduler: scheduler} = ctx, id, range) do
     Enum.find_value(range, fn n ->
+      Sched.await_settled(ctx, id)
       Sched.tick(ctx)
 
       receive do
@@ -286,14 +289,6 @@ defmodule AlchemyCore.TickSchedulerOverrunTest do
           tasks = Sched.dispatch_tasks(scheduler)
           assert length(tasks) <= 1
           assert length(TestTickClock.pending(ctx.clock, scheduler)) <= 2
-
-          # Let a running cleanup task finish before the next advance; its
-          # report reaches the scheduler before the next timer message.
-          for task <- tasks do
-            ref = Process.monitor(task)
-            assert_receive {:DOWN, ^ref, :process, ^task, _reason}, 5_000
-          end
-
           nil
       after
         5_000 -> flunk("tick #{n} was neither delivered nor reported skipped")
