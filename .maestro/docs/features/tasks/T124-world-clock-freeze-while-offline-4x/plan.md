@@ -1,5 +1,5 @@
 # Plan: World clock freeze while offline, 4x default rate
-**Status:** Draft
+**Status:** Approved
 **Task:** T124 World clock freeze while offline, 4x default rate (#124)
 **PRD:** none — source of truth is issue #124@4fc62be; approved `qa-plan.md`@984df00
 **User-visible:** no — plugin clock policy and docs only; S1–S9 are automated and S10 is a manual README review
