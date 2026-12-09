@@ -98,6 +98,40 @@ defmodule AlchemyCore.PluginLoaderDataPackagesTest do
     assert error.key == "Room"
   end
 
+  test "invalid data package details are reported by the loader" do
+    for {fixture, detail, key} <- [
+          {:pkg_invalid_key, {:invalid_key, {:pkg_invalid_key, "Other"}},
+           {:pkg_invalid_key, "Other"}},
+          {:pkg_owner_mismatch, {:owner_mismatch, :other}, {:pkg_owner_mismatch, "Room"}},
+          {:pkg_unknown_metadata, {:unknown_metadata_key, :extra},
+           {:pkg_unknown_metadata, "Room"}},
+          {:pkg_snapshot_not_exported,
+           {:snapshot_not_exported, {AlchemyCore.TestFixtures.DataPackageSnapshot, :missing, 1}},
+           {:pkg_snapshot_not_exported, "Room"}},
+          {:pkg_invalid_metadata, {:invalid_metadata, :bad}, {:pkg_invalid_metadata, "Room"}}
+        ] do
+      assert {:error, %Error{} = error} = load_fixtures([fixture])
+      assert error.reason == {:invalid_data_package, detail}
+      assert error.plugins == [fixture]
+      assert error.key == key
+    end
+  end
+
+  test "conflict message lists each owner once while preserving the structured reason" do
+    assert {:error, %Error{} = error} = load_fixtures([:pkg_case, :pkg_b])
+    assert error.reason == {:data_package_conflict, "Room", [:pkg_case, :pkg_case, :pkg_b]}
+
+    assert Exception.message(error) ==
+             ~s(plugins :pkg_case and :pkg_b register conflicting data package "Room")
+  end
+
+  test "same-owner case conflict message explains different casing" do
+    assert {:error, %Error{} = error} = load_fixtures([:pkg_case])
+
+    assert Exception.message(error) ==
+             ~s(plugin :pkg_case registers data package "Room" more than once with different casing)
+  end
+
   test "a valid Room package boots and is fetchable" do
     with_assigned_listener([:pkg_valid], fn peer, result, listener, _mud_port ->
       assert {:ok, _} = result

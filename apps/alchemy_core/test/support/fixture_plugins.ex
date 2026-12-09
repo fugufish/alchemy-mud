@@ -76,6 +76,11 @@ defmodule AlchemyCore.TestFixtures do
     pkg_invalid_segment: AlchemyCore.TestFixtures.PkgInvalidSegment,
     pkg_invalid_version: AlchemyCore.TestFixtures.PkgInvalidVersion,
     pkg_invalid_snapshot: AlchemyCore.TestFixtures.PkgInvalidSnapshot,
+    pkg_invalid_key: AlchemyCore.TestFixtures.PkgInvalidKey,
+    pkg_owner_mismatch: AlchemyCore.TestFixtures.PkgOwnerMismatch,
+    pkg_unknown_metadata: AlchemyCore.TestFixtures.PkgUnknownMetadata,
+    pkg_snapshot_not_exported: AlchemyCore.TestFixtures.PkgSnapshotNotExported,
+    pkg_invalid_metadata: AlchemyCore.TestFixtures.PkgInvalidMetadata,
     pkg_valid: AlchemyCore.TestFixtures.PkgValid
   }
 
@@ -1263,6 +1268,58 @@ defmodule AlchemyCore.TestFixtures do
     def manifest do
       AlchemyCore.TestFixtures.manifest(:pkg_valid,
         registrations: [AlchemyCore.TestFixtures.data_package(:pkg_valid, "Room")]
+      )
+    end
+  end
+
+  defmodule PkgInvalidKey do
+    def manifest do
+      registration = AlchemyCore.TestFixtures.data_package(:pkg_invalid_key, "Room")
+
+      AlchemyCore.TestFixtures.manifest(:pkg_invalid_key,
+        registrations: [%{registration | key: {:pkg_invalid_key, "Other"}}]
+      )
+    end
+  end
+
+  defmodule PkgOwnerMismatch do
+    def manifest do
+      registration = AlchemyCore.TestFixtures.data_package(:pkg_owner_mismatch, "Room")
+
+      AlchemyCore.TestFixtures.manifest(:pkg_owner_mismatch,
+        registrations: [%{registration | metadata: %{registration.metadata | owner: :other}}]
+      )
+    end
+  end
+
+  defmodule PkgUnknownMetadata do
+    def manifest do
+      registration = AlchemyCore.TestFixtures.data_package(:pkg_unknown_metadata, "Room")
+
+      AlchemyCore.TestFixtures.manifest(:pkg_unknown_metadata,
+        registrations: [%{registration | metadata: Map.put(registration.metadata, :extra, true)}]
+      )
+    end
+  end
+
+  defmodule PkgSnapshotNotExported do
+    def manifest do
+      AlchemyCore.TestFixtures.manifest(:pkg_snapshot_not_exported,
+        registrations: [
+          AlchemyCore.TestFixtures.data_package(:pkg_snapshot_not_exported, "Room",
+            snapshot: {AlchemyCore.TestFixtures.DataPackageSnapshot, :missing}
+          )
+        ]
+      )
+    end
+  end
+
+  defmodule PkgInvalidMetadata do
+    def manifest do
+      registration = AlchemyCore.TestFixtures.data_package(:pkg_invalid_metadata, "Room")
+
+      AlchemyCore.TestFixtures.manifest(:pkg_invalid_metadata,
+        registrations: [%{registration | metadata: :bad}]
       )
     end
   end

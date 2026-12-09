@@ -145,7 +145,7 @@ defmodule AlchemyCore.PluginLoader.Error do
         "plugin #{inspect(owner)} registers data package #{inspect(name)} more than once with different casing"
 
       _ ->
-        "#{named(owners)} register conflicting data package #{inspect(name)}"
+        "#{named(Enum.uniq(owners))} register conflicting data package #{inspect(name)}"
     end
   end
 

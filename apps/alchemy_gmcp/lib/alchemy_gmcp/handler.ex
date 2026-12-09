@@ -113,7 +113,7 @@ defmodule AlchemyGmcp.Handler do
     with true <- enabled?(state.q),
          true <- Data.valid_name?(name),
          true <- Message.supported?(state.supports, name),
-         {:ok, body} <- Outbound.build(name, payload) do
+         {:ok, body} <- build_data(name, payload) do
       {:ok, Encoder.command(:subnegotiation, {@gmcp, body}), state}
     else
       _ -> :pass
@@ -121,6 +121,12 @@ defmodule AlchemyGmcp.Handler do
   end
 
   def encode(_message, _state), do: :pass
+
+  defp build_data(name, payload) do
+    Outbound.build(name, payload)
+  rescue
+    _ -> :pass
+  end
 
   defp step({:do, @gmcp} = event, q), do: QMethod.inbound(q, event, true)
   defp step({:dont, @gmcp} = event, q), do: QMethod.inbound(q, event, true)

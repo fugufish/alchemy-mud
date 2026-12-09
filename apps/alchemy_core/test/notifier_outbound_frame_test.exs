@@ -73,6 +73,7 @@ defmodule AlchemyCore.NotifierOutboundFrameTest do
 
     for payload <- [
           %{"package" => "Room", "data" => 1},
+          %{"package" => 123, "data" => 1},
           %{"package" => "Room.Info"},
           %{"foo" => 1}
         ] do

@@ -68,6 +68,24 @@ defmodule AlchemyGmcp.DataTermTest do
   end
 
   describe "regressions" do
+    test "encode/2 passes a payload whose JSON encoder raises" do
+      assert :pass =
+               Handler.encode({:data, "Room.Info", %AlchemyGmcp.RaisingPayload{}}, room_state())
+    end
+
+    test "a raising JSON encoder writes nothing and leaves the connection alive" do
+      wire = open_enabled()
+      send_bytes(wire, sb(~s(Core.Supports.Set ["Room 1"])))
+
+      assert :ok =
+               Connection.push(conn(wire), {:data, "Room.Info", %AlchemyGmcp.RaisingPayload{}})
+
+      no_bytes(wire)
+      assert Process.alive?(conn(wire))
+      assert :ok = Connection.push(conn(wire), data_term())
+      assert recv_exact(wire, room_info_sb()) == room_info_sb()
+    end
+
     test "encode/2 passes an invalid one-segment name" do
       assert :pass = Handler.encode({:data, "Room", %{"name" => "Plaza"}}, room_state())
     end
