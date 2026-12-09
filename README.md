@@ -94,9 +94,11 @@ the application keeps running. If a world goes offline, it emits
 Durability is bounded by the last successful flush: a hard crash loses changes
 made since then. Callback crashes and `:kill` do not flush those changes;
 only a `:normal`, `:shutdown`, or `{:shutdown, _}` exit attempts a final flush,
-and normal termination is best effort. A durable entity whose Branch gives up is
-quarantined so future load passes skip it. Transient entities, unknown entity
-types, and Store load failures are not quarantined. An administrator can call
+and normal termination is best effort. When a durable child Branch gives up,
+its container quarantines the child so later load passes skip it. A world root
+that gives up emits the world-offline event without being quarantined, so the
+next application start tries to attach it again. Transient entities, unknown
+entity types, and Store load failures are not quarantined. An administrator can call
 `AlchemyCore.Entity.Quarantine.clear(id)`; the row is unmarked immediately,
 but the entity returns only on the next load pass.
 

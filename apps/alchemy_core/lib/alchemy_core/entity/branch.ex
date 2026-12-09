@@ -25,8 +25,10 @@ defmodule AlchemyCore.Entity.Branch do
   is reserved for every entity. A helper that uses a reserved id is rejected
   on the existing invalid-spec path as `{:duplicate_id, id}`.
 
-  The default `:one_for_all` strategy, used for a root entity, treats any
-  subtree exit, `:normal` included, as a failure of the whole subtree. The
+  The default `:one_for_all` strategy is used for non-container entities,
+  including non-container roots. It treats any subtree exit, `:normal`
+  included, as a failure of the whole subtree. Containers, including root
+  containers such as the configured world, use `:rest_for_one`. The
   Branch ignores each child spec's `restart` field, emits
   `[:alchemy, :entity, :failed]`, tears the rest down in reverse start order
   honouring each `shutdown`, and starts a fresh subtree. For a durable entity,
