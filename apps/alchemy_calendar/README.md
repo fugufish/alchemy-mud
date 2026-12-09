@@ -116,7 +116,9 @@ returns `{:error, :already_started}` when the world already has a clock,
 `{:error, :unknown_revision}` when the revision does not exist, or a
 validation error such as `{:error, :invalid_world_id}`,
 `{:error, :invalid_revision}`, `{:error, :invalid_epoch_year}`,
-`{:error, :invalid_rate}`, or `{:error, {:unknown_options, unknown}}`.
+`{:error, :invalid_rate}`, or `{:error, {:unknown_options, unknown}}`. A
+malformed `world_id` (not a binary, blank, containing NUL, invalid UTF-8,
+or longer than 255 bytes) returns `{:error, :invalid_world_id}` here.
 
 ### Read the clock
 
@@ -135,7 +137,8 @@ Both return the same coherent `{:ok, %AlchemyCalendar.WorldClock.View{}}`:
 - `rate` - `{numerator, denominator}` game minutes per real second.
 - `paused` - whether the clock is paused.
 
-An unknown world returns `{:error, :unknown_world}`. Storage failures return
+A malformed `world_id` returns `{:error, :unknown_world}` for `now/1`, just
+as an id with no clock does. Storage failures return
 `{:error, {:storage, reason}}`. When the calendar plugin is not running,
 calls return `{:error, :not_running}`.
 
@@ -169,8 +172,12 @@ call changes nothing.
 - `checkpoint/1` persists the current clock state and returns `:ok` or
   `{:error, reason}`.
 
-Every admin call can return `{:error, :unknown_world}` when the world has no
-clock, `{:error, {:storage, reason}}` when storage fails, or
+Every admin call returns `{:error, :unknown_world}` for a malformed
+`world_id` (not a binary, blank, containing NUL, invalid UTF-8, or longer
+than 255 bytes), because it cannot name a world. The same error is returned
+when a well-formed id has no clock. Thus only `start_world/3` reports
+`{:error, :invalid_world_id}` for malformed ids. Admin calls can also return
+`{:error, {:storage, reason}}` when storage fails, or
 `{:error, :not_running}` when the plugin is not running. Folding elapsed
 time can return `{:error, :overflow}` if the instant or carried fraction
 exceeds the database bigint limit. `rebase/2` can also return
@@ -217,6 +224,8 @@ a clock, the worker emits telemetry event
 `[:alchemy_calendar, :world_clock, :utc_jump]` with measurements
 `%{delta_ms: delta_ms}` and metadata
 `%{world_id: world_id, direction: :backward | :forward, delta_seconds: delta_seconds, threshold_seconds: threshold_seconds}`.
-For `:backward`, both `delta_ms` and `delta_seconds` are negative. The event
+For `:backward`, `delta_ms` is negative and `delta_seconds` is its integer
+division by 1000, truncated toward zero; it is zero for a backward jump of
+less than one second, and negative for larger jumps. The event
 fires only during restore, not while a clock is already running. The worker
 also logs a warning. A paused large forward jump is still reported.
