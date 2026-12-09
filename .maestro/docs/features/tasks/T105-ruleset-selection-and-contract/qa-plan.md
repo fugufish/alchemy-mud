@@ -1,5 +1,5 @@
 # QA Plan: Ruleset selection and contract
-**Status:** Draft
+**Status:** Approved
 **Task:** T105 Ruleset selection and contract (#105)
 **PRD:** GitHub issue #105@04ad5249ee9220b9c0e8cc68901d7aa6e9fd19e3
 
