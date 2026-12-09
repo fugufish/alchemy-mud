@@ -9,7 +9,11 @@ defmodule AlchemyCore.PluginSupervisor do
 
   On success this process creates the named `:protected` ETS table read by
   `AlchemyCore.PluginRegistry` and inserts the complete registration
-  snapshot. It then passes the `:event_handlers` registrations to
+  snapshot. It then calls `AlchemyCore.RulesetSelection.select/2`, which
+  validates `:rulesets` and, when game features are enabled, stores the
+  chosen registration. A selection failure exits with
+  `{:shutdown, exception}` before any handler install or worker start. It
+  then passes the `:event_handlers` registrations to
   `AlchemyCore.EventBus.install_plugin_handlers/1`, together with the
   synthetic handlers of its `:scheduled_systems` registrations; an error
   there aborts startup with `{:shutdown, reason}` before any worker start.
@@ -28,6 +32,7 @@ defmodule AlchemyCore.PluginSupervisor do
   alias AlchemyCore.PluginLoader
   alias AlchemyCore.PluginRegistry
   alias AlchemyCore.PluginWorkerSupervisor
+  alias AlchemyCore.RulesetSelection
   alias AlchemyCore.TickScheduler
   alias AlchemyCore.TickScheduler.SystemSubscription
 
@@ -42,6 +47,7 @@ defmodule AlchemyCore.PluginSupervisor do
     case PluginLoader.load(Application.get_env(:alchemy_runtime, :plugins, [])) do
       {:ok, snapshot} ->
         install(table, snapshot.registrations)
+        :ok = RulesetSelection.select(table, snapshot.registrations)
         install_event_handlers(snapshot.registrations)
         activate_scheduled_systems(snapshot.registrations)
 
