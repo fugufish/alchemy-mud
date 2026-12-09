@@ -89,14 +89,14 @@ defmodule AlchemyCalendar.WorldClock.Calculation do
   Classifies the UTC interval from `anchor_utc` to `observed_utc` for an
   offline restore.
 
-  Returns the elapsed milliseconds to fold and an anomaly report or `nil`.
-  A backward interval folds zero and reports `:backward`. A forward interval
-  strictly above `threshold_seconds` folds in full and reports `:forward`;
-  exactly the threshold is not reported. `delta_seconds` truncates toward
-  zero.
+  Returns the elapsed milliseconds to fold, which is always `0` because game
+  time does not advance while offline, and an anomaly report or `nil`. A
+  backward interval reports `:backward`. A forward interval strictly above
+  `threshold_seconds` reports `:forward`; exactly the threshold is not
+  reported. `delta_seconds` truncates toward zero.
   """
   @spec offline_elapsed(DateTime.t(), DateTime.t(), pos_integer()) ::
-          {non_neg_integer(), utc_report() | nil}
+          {0, utc_report() | nil}
   def offline_elapsed(%DateTime{} = anchor_utc, %DateTime{} = observed_utc, threshold_seconds)
       when is_integer(threshold_seconds) and threshold_seconds > 0 do
     delta_ms = DateTime.diff(observed_utc, anchor_utc, :millisecond)
@@ -106,10 +106,10 @@ defmodule AlchemyCalendar.WorldClock.Calculation do
         {0, report(:backward, delta_ms, threshold_seconds)}
 
       delta_ms > threshold_seconds * 1000 ->
-        {delta_ms, report(:forward, delta_ms, threshold_seconds)}
+        {0, report(:forward, delta_ms, threshold_seconds)}
 
       true ->
-        {delta_ms, nil}
+        {0, nil}
     end
   end
 

@@ -5,9 +5,10 @@ defmodule AlchemyCalendar.WorldClock do
   A world's clock exists only after `start_world/3` creates it for an
   existing calendar revision. Its game instant, UTC anchor, revision, rate,
   epoch year and pause state persist in `world_clocks`. A running clock
-  advances by monotonic time at its rate; after a restart it advances by
-  the UTC time elapsed since its last persisted anchor. It never reads
-  core's tick count or game time.
+  advances by monotonic time at its rate. Game time does not advance while
+  the node is down: after a restart the clock resumes from its last
+  persisted instant and sub-minute remainder. It never reads core's tick
+  count or game time.
 
   Clock processes start lazily on first use under
   `AlchemyCalendar.WorldClock.Supervisor`.
@@ -35,7 +36,8 @@ defmodule AlchemyCalendar.WorldClock do
 
   Options: `epoch_year:` positive integer (default 1), the year that
   instant zero falls on; `rate:` `{numerator, denominator}` game minutes
-  per real second (default `{1, 1}`). Returns `{:error, :already_started}`
+  per real second (default `{1, 15}`, 4x real time). Returns
+  `{:error, :already_started}`
   when the world already has a clock.
   """
   @spec start_world(String.t(), pos_integer(), keyword()) :: result()
@@ -221,7 +223,7 @@ defmodule AlchemyCalendar.WorldClock do
 
   defp validate_opts(opts) when is_list(opts) do
     if Keyword.keyword?(opts),
-      do: Keyword.validate(opts, epoch_year: 1, rate: {1, 1}),
+      do: Keyword.validate(opts, epoch_year: 1, rate: {1, 15}),
       else: {:error, opts}
   end
 

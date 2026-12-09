@@ -27,8 +27,13 @@ defmodule AlchemyCalendar.WorldClock.CalculationTest do
   end
 
   describe "advance/4" do
-    test "one real second at the default rate is one game minute" do
+    test "one real second at an explicit rate of one is one game minute" do
       assert Calculation.advance(0, {0, 1}, 1_000, {1, 1}) == {:ok, {1, {0, 1}}}
+    end
+
+    test "the 4x rate carries fractions across 15-second minutes" do
+      assert Calculation.advance(0, {0, 1}, 15_000, {1, 15}) == {:ok, {1, {0, 1}}}
+      assert Calculation.advance(0, {0, 1}, 1, {1, 15}) == {:ok, {0, {1, 15_000}}}
     end
 
     test "floors the whole minutes and carries the reduced fraction" do
@@ -129,24 +134,18 @@ defmodule AlchemyCalendar.WorldClock.CalculationTest do
   describe "offline_elapsed/3" do
     @anchor ~U[2026-03-01 12:00:00.000000Z]
 
-    test "forward within the threshold applies elapsed without a report" do
+    test "classifies UTC jumps for reporting without producing nonzero offline elapsed" do
       observed = DateTime.add(@anchor, 2_500, :millisecond)
-      assert Calculation.offline_elapsed(@anchor, observed, @day_seconds) == {2_500, nil}
-    end
+      assert Calculation.offline_elapsed(@anchor, observed, @day_seconds) == {0, nil}
 
-    test "exactly the threshold is not reported" do
       observed = DateTime.add(@anchor, @day_seconds, :second)
+      assert Calculation.offline_elapsed(@anchor, observed, @day_seconds) == {0, nil}
 
-      assert Calculation.offline_elapsed(@anchor, observed, @day_seconds) ==
-               {@day_seconds * 1_000, nil}
-    end
-
-    test "a forward jump above the threshold applies full elapsed and reports" do
       jump_seconds = 2 * @day_seconds + 30
       observed = DateTime.add(@anchor, jump_seconds, :second)
 
       assert Calculation.offline_elapsed(@anchor, observed, @day_seconds) ==
-               {jump_seconds * 1_000,
+               {0,
                 %{
                   direction: :forward,
                   delta_ms: jump_seconds * 1_000,
@@ -156,11 +155,9 @@ defmodule AlchemyCalendar.WorldClock.CalculationTest do
 
       just_over = DateTime.add(@anchor, @day_seconds * 1_000 + 1, :millisecond)
 
-      assert {_, %{direction: :forward}} =
+      assert {0, %{direction: :forward}} =
                Calculation.offline_elapsed(@anchor, just_over, @day_seconds)
-    end
 
-    test "a backward jump clamps elapsed to zero and reports" do
       observed = DateTime.add(@anchor, -3_602_500, :millisecond)
 
       assert Calculation.offline_elapsed(@anchor, observed, @day_seconds) ==
@@ -176,11 +173,9 @@ defmodule AlchemyCalendar.WorldClock.CalculationTest do
 
       assert {0, %{direction: :backward}} =
                Calculation.offline_elapsed(@anchor, tiny, @day_seconds)
-    end
 
-    test "sub-millisecond differences are truncated, never negative elapsed" do
       observed = DateTime.add(@anchor, 1_500, :microsecond)
-      assert Calculation.offline_elapsed(@anchor, observed, @day_seconds) == {1, nil}
+      assert Calculation.offline_elapsed(@anchor, observed, @day_seconds) == {0, nil}
     end
   end
 
