@@ -9,8 +9,8 @@ defmodule AlchemyCalendar.WorldClock.Worker do
   row's current rate and pause state, applies the change, and commits. The
   cache and baseline are replaced only after the commit succeeds.
 
-  On start it restores its row: UTC time elapsed since the row's anchor is
-  folded once (none while paused, none for a backward jump), the row is
+  On start it restores its row: no offline time is folded, so the clock
+  resumes from its last persisted instant and remainder, the row is
   re-anchored to the observed UTC, and unusual UTC jumps are reported.
   """
 
