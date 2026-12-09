@@ -1,5 +1,5 @@
 # Plan: Command contract and verb table
-**Status:** Draft
+**Status:** Approved
 **Task:** T86 Command contract and verb table (#86)
 **PRD:** GitHub issue #86@04ad5249ee9220b9c0e8cc68901d7aa6e9fd19e3
 
