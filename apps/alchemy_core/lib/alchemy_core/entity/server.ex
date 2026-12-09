@@ -6,9 +6,19 @@ defmodule AlchemyCore.Entity.Server do
   it as ready.
 
   In a container, a server exit restarts only the server, from the spec
-  stored at the first start; `init/1` runs again with the original
-  `attach_data`, and the new server is published as ready the same way.
-  The container's helpers, Contents and children keep their pids.
+  stored at the first start. A durable server reloads its latest Store snapshot
+  before calling `init/1`; a transient server receives its original
+  `attach_data`. The new server is published as ready the same way. The
+  container's helpers, Contents and children keep their pids.
+
+  Durable servers save dirty components every `flush_interval_ms` (5,000 ms by
+  default, configured under `AlchemyCore.Entity.Server`). `flush/1` saves
+  synchronously, `dispatch_and_save/2` handles an event and saves before
+  replying, and `pause_flush/1` cancels future timer ticks for this incarnation.
+  Changes since the last successful flush can be lost on a hard crash. Only
+  `:normal`, `:shutdown`, and `{:shutdown, _}` termination reasons attempt a
+  final best-effort flush; callback failures and `:kill` do not save
+  post-flush changes.
 
   `children/1` takes a container's ready server pid and returns
   `AlchemyCore.EntitySupervisor.children/1` for that container. It does not

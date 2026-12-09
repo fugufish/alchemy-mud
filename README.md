@@ -69,6 +69,48 @@ full lifecycle, dispatch errors, and telemetry metadata are documented in
 [`AlchemyCore.EntitySupervisor`](apps/alchemy_core/lib/alchemy_core/entity_supervisor.ex),
 and [`AlchemyCore.EventBus`](apps/alchemy_core/lib/alchemy_core/event_bus.ex).
 
+### Durable entities
+
+Registered entity types can be spawned with `Alchemy.Entity.Spawn.spawn/4`.
+Durable servers save dirty components every 5 seconds by default. Override the
+interval with `config :alchemy_core, AlchemyCore.Entity.Server,
+flush_interval_ms: 10_000`. `AlchemyCore.Entity.Server.flush(pid)` saves now and
+returns `{:ok, snapshot}` or `{:error, reason}`; `pause_flush(pid)` cancels the
+timer for that server incarnation. Use `dispatch_and_save(pid, event)` when an
+event must commit before its caller continues; it returns `{:ok, reply}` or an
+error. `AlchemyCore.Entity.Loader` prepares at most 8 child snapshots at once
+per container by default. Set `config :alchemy_core, AlchemyCore.Entity.Loader,
+load_cap: 4` to change that bound.
+
+Set `config :alchemy_core, AlchemyCore.Entity.BootLoader, world_id: id` to load
+a saved world after plugin registration. The default is `nil`, which skips
+world loading. `AlchemyCore.TcpListener` can accept connections before the
+world has attached. A failed first world attach also emits the offline event;
+the application keeps running. If a world goes offline, it emits
+`[:alchemy, :entity, :world, :offline]` with `%{count: 1}` and metadata
+`%{entity_id: id, severity: :critical, reason: reason}`. An
+`EntitySupervisor` restart does not reattach the world automatically.
+
+Durability is bounded by the last successful flush: a hard crash loses changes
+made since then. Callback crashes and `:kill` do not flush those changes;
+only a `:normal`, `:shutdown`, or `{:shutdown, _}` exit attempts a final flush,
+and normal termination is best effort. A durable entity whose Branch gives up is
+quarantined so future load passes skip it. Transient entities, unknown entity
+types, and Store load failures are not quarantined. An administrator can call
+`AlchemyCore.Entity.Quarantine.clear(id)`; the row is unmarked immediately,
+but the entity returns only on the next load pass.
+
+Loader telemetry uses `%{count: 1}` measurements. `[:alchemy, :entity,
+:unknown_type]` metadata is `%{entity_id: id, parent_id: parent,
+owner_plugin: owner, type: type}`; `[:alchemy, :entity, :load_failed]` uses
+`%{entity_id: id, parent_id: parent, reason: reason}`. The loader prepare span
+uses `[:alchemy, :entity, :loader, :prepare, :start]` and
+`[:alchemy, :entity, :loader, :prepare, :stop]` with
+`%{entity_id: id, parent_id: parent}` and `%{count: 1}`. Quarantine set and
+cleared events use `[:alchemy, :entity, :quarantine, :set]` and
+`[:alchemy, :entity, :quarantine, :cleared]`; set metadata adds `reason`,
+while cleared metadata contains `entity_id` and `parent_id`.
+
 ### Entity index and queries
 
 `AlchemyCore.Entity.Index` is an in-memory index of which ready entities have

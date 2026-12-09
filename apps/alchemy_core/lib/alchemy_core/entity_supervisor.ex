@@ -63,7 +63,9 @@ defmodule AlchemyCore.EntitySupervisor do
   Failures within the sliding window restart the whole subtree. Once failures
   exceed `max_restarts`, the branch gives up and the entity becomes
   `:not_found`. Each restart calls `child_specs/1` and `Alchemy.Entity.init/1`
-  again with the original `attach_data`; state is not restored. An unusable
+  again. A durable entity reloads its latest stored snapshot, restoring
+  component state as of the last successful flush; a transient entity uses its
+  original `attach_data`. An unusable
   `child_specs/1` result on a restart is a counted failure of that
   incarnation, not a branch crash.
 

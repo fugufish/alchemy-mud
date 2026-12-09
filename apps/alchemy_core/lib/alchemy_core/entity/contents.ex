@@ -30,8 +30,10 @@ defmodule AlchemyCore.Entity.Contents do
   `source: {:system, :entity_supervision}`, `target: {:entity, container_id}`,
   and `payload: %{child_id: child_id, reason: reason}`. `terminate_child/2`
   and Contents' own shutdown emit nothing. Shutdown stops the child Branches
-  synchronously in reverse attach order and clears the registration. Children
-  are rehydrated by `AlchemyCore.Entity.Loader` passes, not by Contents' start.
+  synchronously in reverse attach order and clears the registration. Starting
+  Contents does not rehydrate children. Durable children are loaded
+  by `AlchemyCore.Entity.Loader` passes, triggered after the container server
+  becomes ready or explicitly with `Loader.trigger/2`.
   """
 
   use GenServer

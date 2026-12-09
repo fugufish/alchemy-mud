@@ -29,9 +29,12 @@ defmodule AlchemyCore.Entity.Branch do
   subtree exit, `:normal` included, as a failure of the whole subtree. The
   Branch ignores each child spec's `restart` field, emits
   `[:alchemy, :entity, :failed]`, tears the rest down in reverse start order
-  honouring each `shutdown`, and starts a fresh subtree, calling
-  `child_specs/1` again with the original `attach_data`. Only this strategy
-  reruns `child_specs/1`.
+  honouring each `shutdown`, and starts a fresh subtree. For a durable entity,
+  the Branch first reloads the current stored snapshot and updates
+  `attach_data.components`; `child_specs/1` and the restarted Server's
+  `init/1` receive that refreshed attach data. A transient entity uses the
+  original `attach_data`.
+  Only this strategy reruns `child_specs/1`.
 
   `:rest_for_one` restarts the failed child and the ones started after it,
   and keeps the earlier processes and their pids. A server exit restarts only
