@@ -11,7 +11,11 @@ defmodule AlchemyCore.EntitySpawnTest do
   @uuid_v7 ~r/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
 
   setup do
-    :ok = Ecto.Adapters.SQL.Sandbox.checkout(Alchemy.Repo)
+    owner = Ecto.Adapters.SQL.Sandbox.start_owner!(Alchemy.Repo, shared: true)
+
+    on_exit(fn ->
+      if Process.alive?(owner), do: Ecto.Adapters.SQL.Sandbox.stop_owner(owner)
+    end)
 
     TestFixtures.load([:entity_valid])
 

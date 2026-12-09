@@ -23,6 +23,7 @@ defmodule AlchemyRuntime.ReleaseSmokeTest do
     AlchemyCore.TickScheduler.DispatchSupervisor,
     AlchemyCore.EntitySupervisor,
     AlchemyCore.PluginSupervisor,
+    AlchemyCore.Entity.BootLoader,
     AlchemyCore.ConnectionSupervisor,
     AlchemyCore.TcpListener
   ]

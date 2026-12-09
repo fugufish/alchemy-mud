@@ -77,11 +77,14 @@ defmodule Alchemy.Entity do
   `self()` or process-local state in `child_specs/1`; it does not run in the
   entity server and may run more than once.
 
-    * `init/1` runs on every (re)start with the original `attach_data`.
+    * `init/1` runs on every (re)start. Durable restarts receive the latest
+      stored snapshot in the usual attach-data shape; transient restarts
+      receive the original `attach_data`.
     * `handle_event/2` handles one event at a time, with the handler context
       set. A raise or exit crashes the entity subtree.
     * `terminate/2` runs on detach, restart teardown and after a callback
-      error. It does not run when the server is killed.
+      error. A callback error does not trigger a final durable save. It does
+      not run when the server is killed.
     * `child_specs/1` (optional) lists extra processes of the entity subtree,
       started before the server, in order.
 
