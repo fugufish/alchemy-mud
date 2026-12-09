@@ -1,5 +1,5 @@
 # Plan: Prod composition and smoke
-**Status:** Draft
+**Status:** Approved
 **Task:** T53 Prod composition and smoke (#53)
 **PRD:** GitHub issue #53@04ad524
 **User-visible:** no — release composition and operator docs only. Every scenario is an internal config, release, or README check. No UX sign-off, seed data, account, or stub is required.
