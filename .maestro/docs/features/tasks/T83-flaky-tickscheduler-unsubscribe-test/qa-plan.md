@@ -1,5 +1,5 @@
 # QA Plan: Flaky TickScheduler unsubscribe test can exhaust virtual tick budget during reconciliation
-**Status:** Draft
+**Status:** Approved
 **Task:** T83 Flaky TickScheduler unsubscribe test (#83)
 **PRD:** GitHub issue #83@382fbb5
 
