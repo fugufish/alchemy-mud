@@ -81,48 +81,53 @@ defmodule AlchemyCalendar.WorldClockTest do
     assert now!("w-persist").instant == 4
   end
 
-  test "advances offline from UTC anchor and applies per-world rate and epoch", %{clock: clock} do
-    create_revision!("w-offline-a")
-    create_revision!("w-offline-b")
+  test "freezes game time across a restart regardless of elapsed UTC", %{clock: clock} do
+    create_revision!("w-freeze-run")
+    create_revision!("w-freeze-paused")
     start_clocks!(clock)
+    # This explicit rate isolates restart behavior; it is not the default.
+    view!(clock(:start_world, ["w-freeze-run", 1, [rate: {1, 1}]]))
+    view!(clock(:start_world, ["w-freeze-paused", 1, [rate: {1, 1}]]))
 
-    view!(clock(:start_world, ["w-offline-a", 1]))
-    view!(clock(:start_world, ["w-offline-b", 1, [rate: {1, 2}, epoch_year: 7]]))
+    advance_monotonic(clock, 1_500)
+    checkpoint!("w-freeze-run")
+    checkpoint!("w-freeze-paused")
+
+    assert {clock_row("w-freeze-run").remainder_numerator,
+            clock_row("w-freeze-run").remainder_denominator} == {1, 2}
+
+    assert view!(clock(:pause, ["w-freeze-paused"])).paused
+    advance_monotonic(clock, 2_000)
+    assert now!("w-freeze-run").instant == 3
 
     stop_clocks!()
     advance_utc(clock, 600_500)
-    # Monotonic time from the stopped process must not count offline.
     advance_monotonic(clock, 9_000_000)
     start_clocks!(clock)
-    offline_anchor = utc(clock)
+    observed_utc = utc(clock)
 
-    a = now!("w-offline-a")
-    b = now!("w-offline-b")
-    assert a.instant == 600
-    assert b.instant == 300
-    assert rate_and_paused(a) == {{1, 1}, false}
-    assert rate_and_paused(b) == {{1, 2}, false}
-    assert a.moment == expected_moment("w-offline-a", 1, 600, 1)
-    assert b.moment == expected_moment("w-offline-b", 1, 300, 7)
+    running = now!("w-freeze-run")
+    paused = now!("w-freeze-paused")
+    assert {running.instant, running.paused} == {1, false}
+    assert {paused.instant, paused.paused} == {1, true}
 
-    row_a = clock_row("w-offline-a")
-    row_b = clock_row("w-offline-b")
-    assert row_a.instant_minutes == 600
-    assert {row_a.remainder_numerator, row_a.remainder_denominator} == {1, 2}
-    assert same_instant?(row_a.anchor_utc, offline_anchor)
-    assert row_b.instant_minutes == 300
-    assert {row_b.remainder_numerator, row_b.remainder_denominator} == {1, 4}
-    assert same_instant?(row_b.anchor_utc, offline_anchor)
-    assert {row_a.epoch_year, row_b.epoch_year} == {1, 7}
-    assert {row_b.rate_numerator, row_b.rate_denominator} == {1, 2}
+    for world_id <- ["w-freeze-run", "w-freeze-paused"] do
+      row = clock_row(world_id)
+      assert row.instant_minutes == 1
+      assert {row.remainder_numerator, row.remainder_denominator} == {1, 2}
+      assert same_instant?(row.anchor_utc, observed_utc)
+    end
 
-    # Running continues from the restored instant and carried remainder.
-    assert now!("w-offline-a").instant == 600
-    advance_monotonic(clock, 500)
-    assert now!("w-offline-a").instant == 601
-    assert now!("w-offline-b").instant == 300
-    advance_monotonic(clock, 1_000)
-    assert now!("w-offline-b").instant == 301
+    stop_clocks!()
+    advance_utc(clock, (@day_seconds + 1) * 1_000)
+    start_clocks!(clock)
+    assert %{instant: 1, paused: true} = now!("w-freeze-paused")
+    row = clock_row("w-freeze-paused")
+
+    assert {row.instant_minutes, row.remainder_numerator, row.remainder_denominator} ==
+             {1, 1, 2}
+
+    assert same_instant?(row.anchor_utc, utc(clock))
   end
 
   test "uses monotonic elapsed time across delayed and skipped scheduler ticks without moving backward",
@@ -131,14 +136,14 @@ defmodule AlchemyCalendar.WorldClockTest do
     start_clocks!(clock)
     view!(clock(:start_world, ["w-ticks", 1]))
 
-    steps = [1, 999, 0, 4_000, 37, 963, 60_000, 0, 1]
+    steps = [1, 14_999, 0, 15_000, 7_500, 7_500, 30_000, 0, 1, 45_000, 60_000]
     scheduler = Process.whereis(AlchemyCore.TickScheduler)
 
     run = fn start ->
       Enum.map_reduce(steps, start, fn step, total ->
         advance_monotonic(clock, step)
         total = total + step
-        {{now!("w-ticks").instant, div(total, 1000)}, total}
+        {{now!("w-ticks").instant, div(total, 15_000)}, total}
       end)
     end
 
@@ -160,14 +165,19 @@ defmodule AlchemyCalendar.WorldClockTest do
     # Tick delivery resumes and catches up (skipping missed slots); the clock
     # only follows its own monotonic source.
     restart_tick_scheduler!()
-    assert now!("w-ticks").instant == div(total, 1000)
+    assert now!("w-ticks").instant == div(total, 15_000)
 
     {running, _} = run.(total)
     {after_resume, _} = Enum.unzip(running)
-    assert Enum.all?(after_resume, &(&1 >= div(total, 1000)))
+    assert Enum.all?(after_resume, &(&1 >= div(total, 15_000)))
     assert after_resume == Enum.sort(after_resume)
 
     for {actual, expected} <- running, do: assert(actual == expected)
+
+    advance_utc(clock, 3_600_000)
+    assert now!("w-ticks").instant == div(total + Enum.sum(steps), 15_000)
+    advance_monotonic(clock, 15_000)
+    assert now!("w-ticks").instant == div(total + Enum.sum(steps), 15_000) + 1
   end
 
   test "returns game instant and structured calendar view at the configured epoch", %{
@@ -176,7 +186,8 @@ defmodule AlchemyCalendar.WorldClockTest do
     create_revision!("w-view")
     start_clocks!(clock)
 
-    started = view!(clock(:start_world, ["w-view", 1, [epoch_year: 12]]))
+    # This explicit rate preserves the epoch-view arithmetic; it is not the default.
+    started = view!(clock(:start_world, ["w-view", 1, [epoch_year: 12, rate: {1, 1}]]))
     assert started.instant == 0
     assert started.moment.year == 12
     assert {started.moment.month, started.moment.day} == {1, 1}
@@ -222,11 +233,14 @@ defmodule AlchemyCalendar.WorldClockTest do
     assert get_revision("w-calendar-only", 1).used_at == nil
   end
 
-  test "clamps and reports a backward UTC jump on restart", %{clock: clock} do
+  test "clamps offline elapsed to zero on both backward and forward UTC jumps at restart", %{
+    clock: clock
+  } do
     attach_utc_jump()
     create_revision!("w-backward")
     start_clocks!(clock)
-    view!(clock(:start_world, ["w-backward", 1]))
+    # This explicit rate preserves the remainder arithmetic; it is not the default.
+    view!(clock(:start_world, ["w-backward", 1, [rate: {1, 1}]]))
 
     advance_monotonic(clock, 2_500)
     advance_utc(clock, 2_500)
@@ -264,8 +278,7 @@ defmodule AlchemyCalendar.WorldClockTest do
     advance_monotonic(clock, 1_500)
     assert now!("w-backward").instant == 4
 
-    # A checkpoint followed by a UTC interval shorter than the monotonic
-    # interval that preceded the restart never drops below the checkpoint.
+    # A checkpoint discards later unpersisted monotonic progress on restart.
     advance_monotonic(clock, 58_500)
     assert now!("w-backward").instant == 62
     checkpoint!("w-backward")
@@ -278,28 +291,43 @@ defmodule AlchemyCalendar.WorldClockTest do
     start_clocks!(clock)
 
     after_short_utc = now!("w-backward")
-    assert after_short_utc.instant >= 62
-    assert after_short_utc.instant == 72
+    assert after_short_utc.instant == 62
+    row = clock_row("w-backward")
+
+    assert {row.instant_minutes, row.remainder_numerator, row.remainder_denominator} ==
+             {62, 1, 2}
+
+    assert same_instant?(row.anchor_utc, utc(clock))
     refute_received {:utc_jump, _, _, _}
   end
 
-  test "reports a large forward UTC jump for review", %{clock: clock} do
+  test "reports a large forward UTC jump at restart without advancing game time", %{
+    clock: clock
+  } do
     assert Application.get_env(:alchemy_calendar, :large_forward_utc_seconds) == @day_seconds
 
     attach_utc_jump()
     create_revision!("w-jump-run")
     create_revision!("w-jump-paused")
     start_clocks!(clock)
-    view!(clock(:start_world, ["w-jump-run", 1]))
-    view!(clock(:start_world, ["w-jump-paused", 1]))
+    # This explicit rate isolates jump reporting; it is not the default.
+    view!(clock(:start_world, ["w-jump-run", 1, [rate: {1, 1}]]))
+    view!(clock(:start_world, ["w-jump-paused", 1, [rate: {1, 1}]]))
+    advance_monotonic(clock, 1_500)
+    checkpoint!("w-jump-run")
+    checkpoint!("w-jump-paused")
     assert view!(clock(:pause, ["w-jump-paused"])).paused
 
     # Exactly the threshold is not "above" it.
     stop_clocks!()
     advance_utc(clock, @day_seconds * 1_000)
     start_clocks!(clock)
-    assert now!("w-jump-run").instant == @day_seconds
-    assert now!("w-jump-paused").instant == 0
+    assert now!("w-jump-run").instant == 1
+    assert now!("w-jump-paused").instant == 1
+
+    assert {clock_row("w-jump-run").remainder_numerator,
+            clock_row("w-jump-run").remainder_denominator} == {1, 2}
+
     refute_received {:utc_jump, _, _, _}
 
     jump_seconds = 2 * @day_seconds + 30
@@ -315,19 +343,27 @@ defmodule AlchemyCalendar.WorldClockTest do
 
     assert_received {:views, running, paused}
 
-    # The approved policy applies the full offline elapsed time.
-    assert running.instant == @day_seconds + jump_seconds
-    assert clock_row("w-jump-run").instant_minutes == @day_seconds + jump_seconds
+    assert running.instant == 1
+    assert clock_row("w-jump-run").instant_minutes == 1
+
+    assert {clock_row("w-jump-run").remainder_numerator,
+            clock_row("w-jump-run").remainder_denominator} == {1, 2}
+
     assert same_instant?(clock_row("w-jump-run").anchor_utc, jumped_utc)
 
     # A paused clock does not advance, but its anchor moves and it reports.
-    assert paused.instant == 0
+    assert paused.instant == 1
     assert paused.paused
-    assert clock_row("w-jump-paused").instant_minutes == 0
+    assert clock_row("w-jump-paused").instant_minutes == 1
+
+    assert {clock_row("w-jump-paused").remainder_numerator,
+            clock_row("w-jump-paused").remainder_denominator} == {1, 2}
+
     assert same_instant?(clock_row("w-jump-paused").anchor_utc, jumped_utc)
 
     assert log =~ "w-jump-run"
     assert log =~ "w-jump-paused"
+    refute log =~ "full offline time was applied"
 
     reports =
       for _ <- 1..2 do
@@ -344,6 +380,42 @@ defmodule AlchemyCalendar.WorldClockTest do
     end
 
     refute_received {:utc_jump, _, _, _}
+
+    stop_clocks!()
+    advance_utc(clock, 1_000)
+    start_clocks!(clock)
+    assert now!("w-jump-run").instant == 1
+    assert now!("w-jump-paused").instant == 1
+    assert same_instant?(clock_row("w-jump-run").anchor_utc, utc(clock))
+    assert same_instant?(clock_row("w-jump-paused").anchor_utc, utc(clock))
+    refute_received {:utc_jump, _, _, _}
+  end
+
+  test "applies the 4x default rate equal to one game day per six real hours", %{
+    clock: clock
+  } do
+    create_revision!("w-four-times", %{hours_per_day: 24, minutes_per_hour: 60})
+    start_clocks!(clock)
+    view!(clock(:start_world, ["w-four-times", 1]))
+
+    row = clock_row("w-four-times")
+    assert {row.rate_numerator, row.rate_denominator} == {1, 15}
+
+    advance_monotonic(clock, 15_000)
+    view = now!("w-four-times")
+    assert view.instant == 1
+    assert view.moment == expected_moment("w-four-times", 1, 1, 1)
+
+    advance_monotonic(clock, 21_600_000 - 15_000)
+    view = now!("w-four-times")
+    assert view.instant == 1440
+    assert view.moment == expected_moment("w-four-times", 1, 1440, 1)
+
+    advance_monotonic(clock, 86_400_000 - 21_600_000)
+    view = now!("w-four-times")
+    assert view.instant == 5760
+    assert view.moment == expected_moment("w-four-times", 1, 5760, 1)
+    assert div(view.instant, 1440) == 4
   end
 
   test "applies default rate and epoch while isolating per-world overrides", %{clock: clock} do
@@ -355,7 +427,7 @@ defmodule AlchemyCalendar.WorldClockTest do
     custom = view!(clock(:start_world, ["w-custom", 1, [epoch_year: 250, rate: {3, 2}]]))
 
     assert default.instant == 0
-    assert rate_and_paused(default) == {{1, 1}, false}
+    assert rate_and_paused(default) == {{1, 15}, false}
     assert default.moment.year == 1
     assert {default.moment.month, default.moment.day} == {1, 1}
     assert default.moment == expected_moment("w-default", 1, 0, 1)
@@ -365,62 +437,20 @@ defmodule AlchemyCalendar.WorldClockTest do
     assert custom.moment.year == 250
     assert {custom.moment.month, custom.moment.day} == {1, 1}
 
-    # One real second (1000 monotonic ms) is one game minute by default.
-    advance_monotonic(clock, 1_000)
+    advance_monotonic(clock, 15_000)
     assert now!("w-default").instant == 1
-    assert now!("w-custom").instant == 1
+    assert now!("w-custom").instant == 22
 
-    advance_monotonic(clock, 1_000)
-    assert now!("w-default").instant == 2
-    assert now!("w-custom").instant == 3
-
-    assert now!("w-default").moment == expected_moment("w-default", 1, 2, 1)
-    assert now!("w-custom").moment == expected_moment("w-custom", 1, 3, 250)
+    assert now!("w-default").moment == expected_moment("w-default", 1, 1, 1)
+    assert now!("w-custom").moment == expected_moment("w-custom", 1, 22, 250)
 
     default_row = clock_row("w-default")
     custom_row = clock_row("w-custom")
+
     assert {default_row.epoch_year, default_row.rate_numerator, default_row.rate_denominator} ==
-             {1, 1, 1}
+             {1, 1, 15}
 
     assert {custom_row.epoch_year, custom_row.rate_numerator, custom_row.rate_denominator} ==
              {250, 3, 2}
-  end
-
-  test "uses injected monotonic and UTC sources for running and offline calculations", %{
-    clock: clock
-  } do
-    create_revision!("w-sources")
-    start_clocks!(clock)
-    view!(clock(:start_world, ["w-sources", 1]))
-
-    # UTC alone does not move a running clock.
-    advance_utc(clock, 3_600_000)
-    assert now!("w-sources").instant == 0
-
-    advance_monotonic(clock, 5_000)
-    assert now!("w-sources").instant == 5
-
-    checkpoint!("w-sources")
-    checkpoint_anchor = utc(clock)
-    row = clock_row("w-sources")
-    assert row.instant_minutes == 5
-    assert same_instant?(row.anchor_utc, checkpoint_anchor)
-
-    # Offline, only UTC counts.
-    stop_clocks!()
-    advance_monotonic(clock, 10_000_000)
-    advance_utc(clock, 120_000)
-    start_clocks!(clock)
-
-    assert now!("w-sources").instant == 125
-    row = clock_row("w-sources")
-    assert row.instant_minutes == 125
-    assert same_instant?(row.anchor_utc, utc(clock))
-
-    # Running again: UTC is ignored, monotonic counts from the new baseline.
-    advance_utc(clock, 600_000)
-    assert now!("w-sources").instant == 125
-    advance_monotonic(clock, 2_000)
-    assert now!("w-sources").instant == 127
   end
 end
