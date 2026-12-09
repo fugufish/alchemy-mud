@@ -115,14 +115,14 @@ defmodule AlchemyCore.TestPluginStartup do
 
   @doc """
   S8: resolves the `{:plugin, :alchemy_web}` `PluginWorkerSupervisor` subtree
-  under `AlchemyCore.PluginSupervisor`, then kills the named
-  `AlchemyWeb.Supervisor` process `times` times, waiting for each kill's
-  `:DOWN` and (after kills 1 through `times - 1`) for a newly-registered
-  replacement pid before the next kill, all inside a single monotonic 5
-  second deadline and without `Process.sleep/1`. Reports whether the plugin
-  subtree itself then shut down, whether the outer plugin supervisor dropped
-  it, and whether `AlchemyCore.TcpListener` is still alive and accepting
-  connections. Runs inside the peer via `:peer.call/4`.
+  under `AlchemyCore.PluginSupervisor`. It kills only a live web child whose
+  pid agrees with the `AlchemyWeb.Supervisor` registration, records each
+  killed pid's `:DOWN` reason, and waits for a confirmed replacement or the
+  subtree's `:DOWN`. Each kill/replacement cycle has 1,500 ms; after at most
+  eight issued kills, the final subtree wait has 1,000 ms. `times` is the
+  expected kill count, with up to four extra attempts for restart races.
+  Returns `down`, `children`, `listener_alive`, `tcp_connect`, and diagnostic
+  `issued_kills`. Runs inside the peer via `:peer.call/4`.
   """
   def observe_web_supervisor_crash(times \\ 4) do
     plugin_supervisor = Process.whereis(AlchemyCore.PluginSupervisor)
@@ -135,59 +135,220 @@ defmodule AlchemyCore.TestPluginStartup do
       |> Enum.filter(fn {id, _pid, _type, _mods} -> id == {:plugin, :alchemy_web} end)
 
     subtree_ref = Process.monitor(subtree)
-    deadline = System.monotonic_time(:millisecond) + 5_000
+    max_kills = min(times + 4, 8)
 
-    for n <- 1..times do
-      pid = Process.whereis(web_supervisor)
-      true = is_pid(pid)
-
-      kill_ref = Process.monitor(pid)
-      Process.exit(pid, :kill)
-
-      receive do
-        {:DOWN, ^kill_ref, :process, ^pid, _reason} -> :ok
-      after
-        remaining_ms(deadline) ->
-          raise "timed out waiting for AlchemyWeb.Supervisor kill #{n} to register :DOWN"
-      end
-
-      if n < times, do: await_replacement(web_supervisor, pid, deadline)
-    end
-
-    down =
-      receive do
-        {:DOWN, ^subtree_ref, :process, ^subtree, reason} -> {:down, reason}
-      after
-        10_000 -> :timeout
-      end
+    {down, issued_kills} =
+      await_replacement(subtree, subtree_ref, web_supervisor, max_kills, 0, [])
 
     %{
       down: down,
       children: Supervisor.which_children(plugin_supervisor),
       listener_alive: is_pid(listener) and Process.alive?(listener),
-      tcp_connect: tcp_connect?(listener)
+      tcp_connect: tcp_connect?(listener),
+      issued_kills: issued_kills
     }
   end
 
-  defp await_replacement(name, old_pid, deadline) do
-    case Process.whereis(name) do
-      pid when is_pid(pid) and pid != old_pid ->
-        :ok
-
-      _ ->
-        if remaining_ms(deadline) <= 0 do
-          raise "timed out waiting for a replacement #{inspect(name)} after a kill"
+  defp await_replacement(subtree, subtree_ref, name, max_kills, issued, exits)
+       when issued == max_kills do
+    receive do
+      {:DOWN, ^subtree_ref, :process, ^subtree, reason} ->
+        {{:down, reason}, issued}
+    after
+      1_000 ->
+        case subtree_down_now(subtree, subtree_ref) do
+          {:down, reason} -> {{:down, reason}, issued}
+          :alive -> raise_web_wait_failure(:kill_cap, subtree, name, issued, exits)
         end
-
-        # Yield without a fixed delay; the restart is expected within
-        # microseconds, so this busy-polls the deadline instead of sleeping.
-        receive do
-        after
-          0 -> :ok
-        end
-
-        await_replacement(name, old_pid, deadline)
     end
+  end
+
+  defp await_replacement(subtree, subtree_ref, name, max_kills, issued, exits) do
+    deadline = System.monotonic_time(:millisecond) + 1_500
+    await_replacement(subtree, subtree_ref, name, max_kills, issued, exits, deadline)
+  end
+
+  defp await_replacement(subtree, subtree_ref, name, max_kills, issued, exits, deadline) do
+    case await_web_child(subtree, subtree_ref, name, deadline, issued, exits) do
+      {:down, reason} ->
+        {{:down, reason}, issued}
+
+      {:child, pid} ->
+        ref = Process.monitor(pid)
+
+        # Recheck after monitoring: a child confirmed by the parent can die
+        # before the observer gets to issue its kill.
+        if Process.alive?(pid) and Process.whereis(name) == pid do
+          if remaining_ms(deadline) == 0 do
+            Process.demonitor(ref, [:flush])
+
+            case subtree_down_now(subtree, subtree_ref) do
+              {:down, reason} -> {{:down, reason}, issued}
+              :alive -> raise_web_wait_failure(:cycle_timeout, subtree, name, issued, exits)
+            end
+          else
+            Process.exit(pid, :kill)
+
+            {reason, subtree_down} =
+              await_web_kill(subtree, subtree_ref, name, pid, ref, deadline, issued + 1, exits)
+
+            exits = [{pid, reason} | exits]
+
+            if subtree_down do
+              {{:down, subtree_down}, issued + 1}
+            else
+              await_replacement(subtree, subtree_ref, name, max_kills, issued + 1, exits)
+            end
+          end
+        else
+          if Process.alive?(pid) do
+            Process.demonitor(ref, [:flush])
+            await_replacement(subtree, subtree_ref, name, max_kills, issued, exits, deadline)
+          else
+            receive do
+              {:DOWN, ^ref, :process, ^pid, reason} ->
+                await_replacement(
+                  subtree,
+                  subtree_ref,
+                  name,
+                  max_kills,
+                  issued,
+                  [{pid, reason} | exits],
+                  deadline
+                )
+
+              {:DOWN, ^subtree_ref, :process, ^subtree, reason} ->
+                Process.demonitor(ref, [:flush])
+                {{:down, reason}, issued}
+            after
+              remaining_ms(deadline) ->
+                Process.demonitor(ref, [:flush])
+
+                case subtree_down_now(subtree, subtree_ref) do
+                  {:down, reason} -> {{:down, reason}, issued}
+                  :alive -> raise_web_wait_failure(:stale_child, subtree, name, issued, exits)
+                end
+            end
+          end
+        end
+    end
+  end
+
+  defp await_web_child(subtree, subtree_ref, name, deadline, issued, exits) do
+    case subtree_down_now(subtree, subtree_ref) do
+      {:down, reason} ->
+        {:down, reason}
+
+      :alive ->
+        child = web_child_pid(subtree, max(remaining_ms(deadline), 1))
+        registered = Process.whereis(name)
+
+        # The which_children call can overlap the subtree's exit. Its monitor
+        # takes precedence over both a child snapshot and the cycle deadline.
+        case subtree_down_now(subtree, subtree_ref) do
+          {:down, reason} ->
+            {:down, reason}
+
+          :alive when child == :subtree_gone ->
+            receive do
+              {:DOWN, ^subtree_ref, :process, ^subtree, reason} -> {:down, reason}
+            end
+
+          :alive ->
+            if is_pid(child) and child == registered and Process.alive?(child) do
+              {:child, child}
+            else
+              if remaining_ms(deadline) == 0 do
+                case subtree_down_now(subtree, subtree_ref) do
+                  {:down, reason} ->
+                    {:down, reason}
+
+                  :alive ->
+                    raise_web_wait_failure(:replacement_timeout, subtree, name, issued, exits)
+                end
+              else
+                receive do
+                  {:DOWN, ^subtree_ref, :process, ^subtree, reason} -> {:down, reason}
+                after
+                  0 -> await_web_child(subtree, subtree_ref, name, deadline, issued, exits)
+                end
+              end
+            end
+        end
+    end
+  end
+
+  defp await_web_kill(subtree, subtree_ref, name, pid, ref, deadline, issued, exits) do
+    receive do
+      {:DOWN, ^ref, :process, ^pid, reason} ->
+        {reason, nil}
+
+      {:DOWN, ^subtree_ref, :process, ^subtree, reason} ->
+        killed_reason =
+          receive do
+            {:DOWN, ^ref, :process, ^pid, killed_reason} -> killed_reason
+          after
+            0 -> :down_pending
+          end
+
+        Process.demonitor(ref, [:flush])
+        {killed_reason, reason}
+    after
+      remaining_ms(deadline) ->
+        case subtree_down_now(subtree, subtree_ref) do
+          {:down, reason} ->
+            killed_reason =
+              receive do
+                {:DOWN, ^ref, :process, ^pid, killed_reason} -> killed_reason
+              after
+                0 -> :down_pending
+              end
+
+            Process.demonitor(ref, [:flush])
+            {killed_reason, reason}
+
+          :alive ->
+            raise_web_wait_failure(:kill_timeout, subtree, name, issued, [
+              {pid, :down_pending} | exits
+            ])
+        end
+    end
+  end
+
+  defp subtree_down_now(subtree, subtree_ref) do
+    receive do
+      {:DOWN, ^subtree_ref, :process, ^subtree, reason} -> {:down, reason}
+    after
+      0 ->
+        if Process.alive?(subtree) do
+          :alive
+        else
+          receive do
+            {:DOWN, ^subtree_ref, :process, ^subtree, reason} -> {:down, reason}
+          end
+        end
+    end
+  end
+
+  defp web_child_pid(subtree, timeout) do
+    case List.keyfind(
+           GenServer.call(subtree, :which_children, timeout),
+           {:alchemy_web, AlchemyWeb.Supervisor},
+           0
+         ) do
+      {_, pid, _, _} -> pid
+      nil -> nil
+    end
+  catch
+    :exit, {:noproc, _} -> :subtree_gone
+    :exit, {:timeout, _} -> nil
+    :exit, reason -> {:which_children_exit, reason}
+  end
+
+  defp raise_web_wait_failure(cause, subtree, name, issued, exits) do
+    raise "web supervisor observation #{cause}: issued_kills=#{issued}, " <>
+            "exit_reasons=#{inspect(Enum.reverse(exits))}, " <>
+            "child=#{inspect(web_child_pid(subtree, 500))}, registered=#{inspect(Process.whereis(name))}"
   end
 
   defp remaining_ms(deadline) do
