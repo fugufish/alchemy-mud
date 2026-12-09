@@ -1,5 +1,5 @@
 # Plan: Flaky TickScheduler unsubscribe test — wait for reconcile/cleanup instead of a tick budget
-**Status:** Draft
+**Status:** Approved
 **Task:** T83 Flaky TickScheduler unsubscribe test (#83)
 **PRD:** GitHub issue #83@742c202
 
