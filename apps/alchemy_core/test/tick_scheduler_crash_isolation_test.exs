@@ -83,6 +83,10 @@ defmodule AlchemyCore.TickSchedulerCrashIsolationTest do
     assert_receive {:tick_telemetry, _pid, @failed, %{count: 1},
                     %{system_id: ^killer, tick_number: 2}}
 
+    refute_received {:tick_telemetry, _pid, @failed, _, %{system_id: ^healthy}}
+
+    assert Sched.drain_system_events(@failed, killer) == []
+
     assert Process.alive?(scheduler)
   end
 

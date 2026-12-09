@@ -729,9 +729,18 @@ Changing the list requires a release change; hot loading is not supported.
 
 The manifest module implements `Alchemy.Plugin` and returns an
 `Alchemy.Plugin.Manifest`. Its `contract_version` must equal
-`Alchemy.Plugin.contract_version/0`. For example:
+`Alchemy.Plugin.contract_version/0`. Declare commands with
+`Alchemy.Command`; it records command metadata and requires the plugin module
+to implement `run/2`:
 
 ```elixir
+defmodule MyPlugin.Hello do
+  use Alchemy.Command, name: :hello, verbs: ["hello", "hi"], syntax: "[name]"
+
+  @impl true
+  def run(_context, _args), do: :ok
+end
+
 defmodule MyPlugin.Manifest do
   @behaviour Alchemy.Plugin
 
@@ -741,16 +750,7 @@ defmodule MyPlugin.Manifest do
       id: :my_plugin,
       version: "1.0.0",
       contract_version: Alchemy.Plugin.contract_version(),
-      registrations: [
-        %Alchemy.Plugin.Registration{
-          type: :commands,
-          key: :hello,
-          owner: :my_plugin,
-          module: MyPlugin.Hello,
-          contract_version: Alchemy.Plugin.contract_version(),
-          metadata: %{}
-        }
-      ]
+      registrations: Alchemy.Command.registrations(:my_plugin, [MyPlugin.Hello])
     }
   end
 end
@@ -771,6 +771,40 @@ contracts before the listener stage. Missing dependencies, dependency cycles,
 duplicate plugin IDs or `{type, key}` entries, and contract mismatches stop
 startup. Plugin child workers run under a per-plugin supervisor; exhausting
 that supervisor's restart limit stops the plugin subtree without stopping core.
+
+### Commands
+
+Each command's `name` is a non-nil atom; its key is `{owner, name}`, and its
+`verbs` are explicit, exact strings. Optional `syntax` defaults to `nil`,
+`overrides` to `nil`, and `variant` to `false`. `overrides: {owner, name}`
+wins only when that key is the sole other claimant and that owner is on the
+declaring manifest's direct `requires` list. An override cannot settle a
+verb between two commands of the same plugin. Three or more claimants need
+`command_overrides` or `variant: true` on every claimant. All claimants may
+instead declare `variant: true` to retain a shared verb as an ordered list.
+Load order never selects a winner. Unresolved conflicts stop startup with
+`{:verb_conflict, verb, claimants}` before the listener opens; malformed
+command metadata also stops startup.
+
+To choose a claimant at runtime, configure a map from verb strings to command
+keys `{owner, name}`. The named command must already claim the verb. A
+runtime choice cannot contradict a valid command-level override, and it
+cannot name a claimant of a verb whose claimants are all `variant: true`.
+That entry is
+`{:command_override_conflict, verb, details}` and does not drop the other
+variants. `details` includes the configured key and the variant keys.
+
+```elixir
+config :alchemy_runtime, :command_overrides, %{"look" => {:my_plugin, :look}}
+```
+
+This setting is read when the plugin supervisor starts. Commands currently
+declare metadata only: parsing, alias expansion, guard evaluation, and
+`run/2` dispatch are not implemented by this registration contract. See
+[`Alchemy.Command`](apps/alchemy_core/lib/alchemy/command.ex),
+[`Alchemy.Plugin`](apps/alchemy_core/lib/alchemy/plugin.ex), and
+[`AlchemyCore.CommandVerbTable`](apps/alchemy_core/lib/alchemy_core/command_verb_table.ex)
+for the implementation details and structured startup errors.
 
 ### Rulesets
 
