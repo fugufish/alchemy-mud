@@ -180,20 +180,33 @@ defmodule AlchemyCore.TickSchedulerUnsubscribeTest do
     assert {:ok, ^id} = Sched.subscribe_system(ctx, old_spec)
 
     # The removing caller takes the lease and dies before removing anything.
+    # Suspend the scheduler once the lease is granted so its :DOWN cannot
+    # start reconcile until the bus has been read. That task removes the
+    # leftover subscription, and a fast run was winning the race.
     test_pid = self()
+    on_exit(fn -> resume(scheduler) end)
 
     remover =
       spawn(fn ->
         reply = GenServer.call(scheduler, {:unsubscribe_system, id})
+        :ok = :sys.suspend(scheduler)
         send(test_pid, {:leased, reply})
       end)
 
     assert_receive {:leased, {:ok, namespace, _lease}}, 5_000
-    ref = Process.monitor(remover)
-    assert_receive {:DOWN, ^ref, :process, ^remover, _}, 5_000
-    assert bus_config(namespace, id) == old_spec.config
 
-    # Once the scheduler has seen the death the id is free again.
+    try do
+      ref = Process.monitor(remover)
+      assert_receive {:DOWN, ^ref, :process, ^remover, _}, 5_000
+      assert bus_config(namespace, id) == old_spec.config
+    after
+      resume(scheduler)
+    end
+
+    # Resume lets the scheduler take the remover's :DOWN: the lease drops and
+    # the cleanup reconcile removes the leftover subscription. Settle first so
+    # the new subscribe does not race that removal.
+    :ok = Sched.await_settled(ctx, id)
     assert {:ok, ^id} = await_resubscribed(ctx, new_spec)
 
     # The cleanup reconcile never leaves the old handler installed.
@@ -290,11 +303,13 @@ defmodule AlchemyCore.TickSchedulerUnsubscribeTest do
     end
   end
 
-  # Ticks (bounded) until system `id` delivers to the handler tagged `tag`.
-  # Withheld ticks must be :reconciling, and a dispatch that found no handler
-  # just continues; a delivery to `stale_tag` fails the test.
+  # Settles scheduler-side reconcile and cleanup work before each tick, then
+  # ticks until system `id` delivers to the handler tagged `tag`. The range
+  # is a safety cap. Withheld ticks must be :reconciling, and a dispatch that
+  # found no handler just continues; a delivery to `stale_tag` fails the test.
   defp tick_until_delivered(%{scheduler: scheduler} = ctx, id, tag, stale_tag, range) do
     Enum.find_value(range, fn n ->
+      Sched.await_settled(ctx, id)
       Sched.tick(ctx)
 
       receive do
