@@ -1,5 +1,5 @@
 # Plan: Fix flaky S8 supervisor restart observation
-**Status:** Draft
+**Status:** Approved
 **Task:** T116 Fix flaky S8 in AlchemyCore.PluginSupervisorCrashTest (#116)
 **PRD:** GitHub issue #116@382fbb5 (task brief; no separate PRD)
 **User-visible:** no — this changes test observation only
