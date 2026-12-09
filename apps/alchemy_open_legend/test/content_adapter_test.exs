@@ -56,6 +56,68 @@ defmodule AlchemyOpenLegend.ContentAdapterTest do
     end)
   end
 
+  test "includes an optional actor in the intent" do
+    with_peer(fn peer, registration ->
+      content = sample_content()
+      capability = hd(content.capabilities)
+
+      for module <- [AlchemyOpenLegend.Content.Adapter, AlchemyOpenLegend.Content] do
+        assert {:ok, ^content, intent} =
+                 call(peer, module, :adapt, [content, capability, registration, [actor: :hero]])
+
+        assert intent.actor == :hero
+        assert intent.tags == capability.tags
+      end
+    end)
+  end
+
+  test "reports no active ruleset for a nil registration" do
+    content = sample_content()
+
+    for module <- [AlchemyOpenLegend.Content.Adapter, AlchemyOpenLegend.Content] do
+      assert {:error, %AlchemyOpenLegend.Content.Error{} = error} =
+               apply(module, :adapt, [content, hd(content.capabilities), nil])
+
+      assert error.reason == :no_active_ruleset
+      assert error.id == content.id
+      assert Exception.message(error) =~ "no active ruleset"
+    end
+  end
+
+  test "includes the rejected capability in an unknown capability error" do
+    with_peer(fn peer, registration ->
+      content = sample_content()
+      rejected = %{action: %{id: :other, version: 1}}
+
+      assert {:error, %AlchemyOpenLegend.Content.Error{} = error} =
+               call(peer, AlchemyOpenLegend.Content.Adapter, :adapt, [
+                 content,
+                 rejected,
+                 registration
+               ])
+
+      assert error.reason == :unknown_capability
+      assert error.capability == rejected
+    end)
+  end
+
+  defp sample_content do
+    %{
+      id: :sample_spell,
+      kind: :spell,
+      content_version: 7,
+      ruleset_id: :open_legend,
+      capabilities: [
+        %{
+          action: %{id: :cast, version: 1},
+          effects: [%{id: :harm, version: 1}],
+          tags: [:arcane],
+          target: %{kind: :entity, count: 1}
+        }
+      ]
+    }
+  end
+
   defp call(peer, module, function, args), do: :peer.call(peer, module, function, args, @timeout)
 
   defp with_peer(callback) do
