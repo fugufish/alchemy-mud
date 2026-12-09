@@ -88,6 +88,11 @@ defmodule AlchemyGmcp.DataTermTest do
     test "encode/2 passes an unencodable payload" do
       assert :pass = Handler.encode({:data, "Room.Info", self()}, room_state())
     end
+
+    test "encode/2 passes when option 201 is off even if supports lists the package" do
+      assert :pass =
+               Handler.encode(data_term(), %{disabled_state() | supports: %{"room" => 1}})
+    end
   end
 
   defp data_term, do: {:data, "Room.Info", %{"name" => "Plaza"}}
