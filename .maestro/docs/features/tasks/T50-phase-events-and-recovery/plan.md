@@ -14,8 +14,9 @@
 
 - (a) Every phase event and sync is emitted only after the state it reports is committed.
 - (b) A failure the emitter reports (`{:error, _}`, raise, throw, exit) is reported through telemetry and the log, and recovery happens on the next check.
-- (c) A restart of the calendar topic's route is detected, and every running world re-emits `:calendar_state_synced` with `reason: :resync`. This covers events that were accepted but lost.
+- (c) The coordinator observes the calendar topic's route itself, with no bookkeeping at emit time. It watches on init, through a monitor, and on every phase-check tick. Any observation gap counts as a restart, and every running world then re-emits `:calendar_state_synced` with `reason: :resync`. Loss of accepted events is therefore bounded to one check interval.
 - (d) The authoritative state is always `AlchemyCalendar.now/1`. Consumers treat any sync as "drop derived phase state and re-read `now/1`".
+- (e) Syncs are idempotent and may repeat. For example, a gap can produce both a pending-sync retry and a coordinator resync. Consumers must match on event `type`, because the topic also carries the coordinator's `:calendar_route_probe`.
 
 **Verified project facts.** Checked on this worktree at `d829573`, which is base `8042787` plus the QA docs.
 
@@ -74,16 +75,29 @@
      - `await_sweep/1` (`@doc false`, for tests) replies at once when no sweep is running. Otherwise it defers the reply until the sweep ends.
      - A coordinator or supervisor restart starts again at `:pending`, so a plugin restart sweeps again.
      - Each worker start (`:started` or `:restore`) emits `:calendar_state_synced`. Lazy start on first `now/1` or admin call is kept.
-   - **Route watch (closes the accepted-but-lost gap).**
-     - After every accepted emit, a worker casts `{:watch_route, Route.whereis({:topic, :calendar})}` to the coordinator, unless the pid is `nil`.
-     - The coordinator keeps `route: nil | {pid, monitor_ref}`.
-     - Watching the pid it already monitors does nothing. Watching a pid while `route` is `nil` monitors it.
-     - Watching a *different* pid while it monitors another, or a `:DOWN` for the monitored pid, counts as a route restart. The coordinator sets `route` to the new pid (monitoring it) or to `nil`, emits `:calendar_route_restarted` telemetry, and casts `:resync` to every registered worker.
-     - A pid that is already dead when monitored yields an immediate `:DOWN`, so a route that dies between the emit and the watch is still caught.
-     - Each world sends one resync per route incarnation. The resync emits themselves start the new route, which the coordinator then monitors with no further resync.
+   - **Route observation: proactive, owned by the coordinator.** Workers do no route bookkeeping. The coordinator keeps `route: :absent | {pid, monitor_ref}`.
+     - **`observe(reason)`** is a single procedure.
+       1. Emit one probe event, `%{type: :calendar_route_probe, schema_version: 1, source: {:world_clock, :coordinator}, topic: :calendar, payload: %{}}`, through `AlchemyCore.EventBus.emit/1` directly (not `config.emit`). Emitting starts the route worker if none is running.
+       2. Resolve `AlchemyCore.EventBus.Route.whereis({:topic, :calendar})`. Monitor the pid, or set `:absent` if it is `nil` or the probe failed.
+       3. Cast `:resync` to every registered worker.
+       4. Execute `:calendar_route_restarted` with `reason`, `old_pid`, `new_pid`, and `worlds`.
+       The casts come before the telemetry, so a test that receives the telemetry knows the casts are already queued.
+       A pid that is already dead when monitored yields an immediate `:DOWN`, which runs `observe(:down)` again.
+     - **Triggers.** Each of these is a gap, treated as a restart:
+       - `init/1`. If no worker is registered at init (the fresh supervisor case), step 3 casts nothing and step 4 is skipped. `init/1` runs the probe and monitor in `handle_continue`, so it never blocks the supervisor.
+       - A `:DOWN` for the monitored pid → `observe(:down)`.
+       - On every `:tick`:
+         - `route == :absent` → `observe(:absent)`, which covers a `nil` → pid transition and a pid that died before it was observed;
+         - a monitored pid that differs from the current `whereis` (another pid, or `nil`) → demonitor with flush, then `observe(:changed)`;
+         - the same pid → nothing.
+       - A coordinator restart with workers already running is caught by the init rule. Its reason is `:coordinator_init` whenever workers exist.
+     - **Why a resync after every gap closes the loss window.** Every route that ever accepted a calendar event is in one of two states. Either it is monitored, so its death raises `:DOWN`. Or it lived inside an observation gap, and every gap ends in a resync issued *after* the next route is monitored. That resync reports current state, so anything lost in the gap is superseded. A gap lasts at most one check interval (≈1 s) plus the probe.
+     - **Steady state.** The probe at init means the route already exists and is monitored before the first worker emits, so normal ticks see the same pid and do nothing. A route that stays down (probe fails) is re-probed on each tick until it comes back. Each such tick re-casts `:resync`, and those fail with `:emit_failed` and keep `pending_sync` set.
    - Rejected: bulk restore inside the tick handler (the timeout problem in Decision 3).
    - Rejected: starting every worker in `Supervisor.init/1`. That does database I/O at plugin boot, before migrations are guaranteed, and the manifest doc says boot reads nothing.
    - Rejected: a bus-level ack or redelivery, which would change core, and which the issue rules out.
+   - Rejected: workers reporting the route pid after each emit (the d9bbf27 design). A route can die before `whereis/1` runs, which returns `nil` and skips the watch, and a coordinator restart loses its monitor.
+   - Rejected: no probe, relying only on `nil` → pid on ticks. The first emits of every new world would then land in an unobserved route, and steady-state startup would always cost a spurious resync.
 5. *Event envelopes (one topic, version 1).* Both events use `topic: :calendar`, `schema_version: 1` (the only envelope version core accepts), and `source: {:world_clock, world_id}`. The payload is the v1 contract for each type. Fields may be added but never renamed or removed; a breaking change needs a new `type`.
    - `:calendar_phase_changed` payload: `%{world_id, revision, instant, previous_phase, phase, boundary: %{phase, instant}, crossed}` with `crossed >= 1`. `previous_phase` is `cursor.phase`. `phase` may equal `previous_phase` after a whole-cycle skip; the event is still emitted because a boundary was crossed.
    - `:calendar_state_synced` payload: `%{world_id, revision, instant, phase, paused, rate: {n, d}, reason}`, where `reason` is `:started | :restored | :set_time | :set_rate | :pause | :resume | :rebase | :resync`. `instant`, `revision`, and `phase` come from the committed `View` (`view.instant`, `view.revision`, `view.moment.phase`).
@@ -108,7 +122,7 @@
    - `:emit_failed`: measurements `%{count: 1}`, metadata `%{world_id, type, reason}`.
    - `:check_failed`: measurements `%{count: 1}`, metadata `%{world_id, reason}`. The commit before an emission failed; the cursor is unchanged and nothing is emitted.
    - `:restore_failed`: measurements `%{count: 1}`, metadata `%{world_id, reason}`. One per failed world. `world_id` is `nil` when the list read failed or the sweep crashed.
-   - `:calendar_route_restarted`: measurements `%{worlds: n}` (workers told to resync), metadata `%{old_pid, new_pid}`. It logs at `:info`, because a route restart is recoverable by design.
+   - `:calendar_route_restarted`: measurements `%{worlds: n}` (workers told to resync), metadata `%{reason, old_pid, new_pid}`. `reason` is `:down | :changed | :absent | :coordinator_init`, and `new_pid` is `nil` while the route stays down. It logs at `:info`, because a route gap is recoverable by design.
 
 **Out of scope.** Persisting the cursor; bus acknowledgements or redelivery; migrations; changes to admin API signatures or return values; changes to core (`AlchemyCore.*`, `Alchemy.Event`); weather or other consumers; season and holiday events; changes to `world_clock_race_test.exs`; changes to the existing T48/T124 assertions, except the two manifest `registrations` assertions that S14 replaces.
 
@@ -142,7 +156,8 @@ Use the QA plan's test names exactly.
 - `WorldClockFixtures.GateSink`: a sync handler with `order: -1`, subscribed by `subscribe_gate!/0` with filter `%{topic: :calendar, type: :calendar_phase_changed}`. On its first event it sends `{:gated, event}` to the test and blocks in `receive do :release -> :ok end`.
 - `flush_calendar!/0` is the barrier. It asserts `{:ok, _, _} = EventBus.dispatch(%{type: :calendar_test_barrier, schema_version: 1, source: :test, topic: :calendar})`.
 - `coordinator/0`: `AlchemyCalendar.WorldClock.Supervisor.coordinator()`, resolved at runtime.
-- `sync_coordinator!/0`: `:sys.get_state(coordinator())`, which forces the coordinator to drain already-delivered messages such as `:DOWN` and `:watch_route`.
+- `sync_coordinator!/0`: `:sys.get_state(coordinator())`, which forces the coordinator to drain already-delivered messages such as `:tick` and `:DOWN`. Where the coordinator's work is triggered by another process, tests wait on its `:calendar_route_restarted` telemetry instead.
+- `kill_coordinator!/0`: monitors `coordinator()`, calls `Process.exit(pid, :kill)`, and `assert_receive {:DOWN, …}`.
 - `tick!(world_ids, opts \\ [])`, in order:
   1. Builds the tick event with `Alchemy.Event.new(SystemSubscription.event({:calendar, :phase_check}, 1))`.
   2. Calls `AlchemyCalendar.WorldClock.PhaseCheck.handle_event(event, nil)` and asserts `:ok`.
@@ -153,7 +168,7 @@ Use the QA plan's test names exactly.
 - `calendar_events/0` returns the `{:calendar_event, e}` messages already in the mailbox, collected with `receive … after 0`. `drain_calendar!/0` discards them.
 - `attach_clock_telemetry(names)` forwards each `[:alchemy_calendar, :world_clock, name]` as `{:clock_telemetry, name, measurements, metadata}`, with `on_exit` detach.
 - `WorldClockFixtures.FailingEmitter`:
-  - `mode!/1` stores `:ok | :error | :raise | :exit` in `:persistent_term`, erased `on_exit`.
+  - `mode!/1` stores `:ok | :error | :raise | :exit` in `:persistent_term`, erased `on_exit`. An unset mode means `:ok`.
   - `emit/1` forwards to `EventBus.emit/1` in `:ok` mode. Otherwise it returns `{:error, :injected_emit_failure}`, raises, or exits.
   - Use it via `start_clocks!(clock, emit: &WorldClockFixtures.FailingEmitter.emit/1)`.
 - `WorldClockFixtures.SelectiveStorage`: like `FailingStorage`, but raises `DBConnection.ConnectionError` only for `lock_clock/1` of a world ID in the set stored by `fail_worlds!/1` (`:persistent_term`, erased `on_exit`). Every other call forwards.
@@ -212,18 +227,28 @@ In every test, call `subscribe_calendar!/0` before the action under test. Call `
 
 **`world_clock_event_recovery_test.exs`.**
 - **S9** "reports a failed emission via telemetry and recovers on the next check by re-deriving and emitting current state, without losing or resetting durable time". Attach `[:emit_failed, :calendar_route_restarted]`, start `w-r` and `w-q`, subscribe, and drain.
+  - Syncs may repeat (Global constraints (e)). Wherever this test expects a resync, assert **at least one** `reason: :resync` sync per world, and that the **last** one per world equals `now!/1` on `instant`, `revision`, and `phase`.
+  - **Recovery barrier.** After every `restart_route_supervisor!`:
+    1. Call `tick!(worlds, flush: false)`.
+    2. `assert_receive {:clock_telemetry, :calendar_route_restarted, _, %{new_pid: pid}} when is_pid(pid)`, with timeout `1_000`. This waits on the coordinator's own signal and is not a sleep. Skip any earlier `new_pid: nil` reports.
+    3. Only then call `now!/1` for each world, then `flush_calendar!`, then assert.
   - (a) Bus down at a crossing:
-    1. Advance 6_000 and `stop_route_supervisor!`. The coordinator sees its monitored route `:DOWN` and casts `:resync`.
-    2. Run `tick!(["w-r", "w-q"], flush: false)` under `capture_log`. Expect `:calendar_route_restarted`, then `:emit_failed` for `w-r` with `type: :calendar_state_synced` and `reason` matching `{:route_down, _}`.
-    3. The `w-r` row is the committed instant 6: the commit happened and was not rolled back or reset.
-    4. `restart_route_supervisor!` and `tick!` with no elapsed time. Exactly one sync per world arrives with `reason: :resync`. `w-r` reports `instant: 6`, `phase: :dawn`, matching `now!/1`.
-    5. No `:calendar_phase_changed` arrives for the missed dawn crossing (the current state was re-derived; nothing buffered was replayed). The row is still 6.
-  - (b) Admin change during an outage: `stop_route_supervisor!`. `set_time("w-r", 20)` returns `{:ok, _}`, and `:emit_failed` reports `type: :calendar_state_synced`. `restart_route_supervisor!`, advance 2_000, and `tick!`. Exactly one `w-r` sync arrives with `reason: :resync` and `instant: 22`, not a `:set_time` copy. The row is 22.
+    1. Advance 6_000 and `stop_route_supervisor!`. Wait for `:calendar_route_restarted` with `reason: :down`.
+    2. Under `capture_log`, receive `:emit_failed` for `w-r` with `type: :calendar_state_synced` and `reason` matching `{:route_down, _}`, from the resync the gap triggered.
+    3. `tick!(["w-r", "w-q"], flush: false)`. The `w-r` row is the committed instant 6: the check's commit happened, and the failed emission did not roll it back or reset it.
+    4. `restart_route_supervisor!`, then the recovery barrier, with no elapsed time.
+    5. The resync rule above holds, and `w-r`'s last sync reports `instant: 6`, `phase: :dawn`.
+    6. No `:calendar_phase_changed` arrives for the missed dawn crossing: current state was re-derived, and nothing buffered was replayed. The row is still 6.
+  - (b) Admin change during an outage:
+    1. `stop_route_supervisor!` and wait for `reason: :down`.
+    2. `set_time("w-r", 20)` returns `{:ok, _}`, and `:emit_failed` reports `type: :calendar_state_synced`.
+    3. `restart_route_supervisor!`, advance 2_000, and run the recovery barrier.
+    4. `w-r`'s last sync has `reason: :resync` and `instant: 22`. No sync with `reason: :set_time` arrives, because the failed `:set_time` sync was never buffered. The row is 22.
   - (c) Accepted but lost:
-    1. `subscribe_gate!`, advance until `w-r` crosses its next boundary, and `tick!(["w-r", "w-q"], flush: false)`.
+    1. `subscribe_gate!`. Advance until `w-r` crosses its next boundary, then `tick!(["w-r", "w-q"], flush: false)`.
     2. `assert_receive {:gated, %{type: :calendar_phase_changed}}`. The emit was accepted and the worker's cursor advanced, but the route is blocked before `CalendarSink`.
-    3. `stop_route_supervisor!`, `restart_route_supervisor!`, `sync_coordinator!`, then `tick!` with no elapsed time.
-    4. Expect `:calendar_route_restarted`, and exactly one `reason: :resync` sync each for `w-r` and `w-q`, with instants equal to `now!/1`. The gated phase event never reached `CalendarSink`.
+    3. `stop_route_supervisor!`, `restart_route_supervisor!`, and the recovery barrier. The coordinator reports `reason: :down` or `:absent`, depending on scheduling, and the barrier waits for whichever report carries a live `new_pid`.
+    4. The resync rule holds for both `w-r` and `w-q`. The gated phase event never reached `CalendarSink`.
 - **S10** "keeps the worker alive and its cursor correct after a stubbed emission failure": run with `FailingEmitter`, start in mode `:ok`, and drain.
   - Mode `:raise`: advance 6_000 and `tick!`. The worker pid is unchanged and `:emit_failed` fires.
   - Mode `:exit`: same result.
@@ -234,6 +259,20 @@ In every test, call `subscribe_calendar!/0` before the action under test. Call `
   2. `advance_utc(clock, -60_000)`, `start_clocks!`, `subscribe_calendar!`, and `now!` under `capture_log`. Expect `utc_jump` with `direction: :backward`, and one sync with `reason: :restored`, `instant: 3`, `phase: :night`. `tick!` emits no phase event.
   3. `stop_clocks!`, `advance_utc(clock, (2 * 86_400 + 30) * 1000)`, `start_clocks!`, `subscribe_calendar!`, and `now!`. Expect `:forward`, and a sync at instant 3 with no phase event.
   4. Advance 2_000 and `tick!`. Exactly one dawn@5 event arrives with `crossed: 1`.
+- Additional test (covers S9), "resyncs running worlds when the calendar route dies before the coordinator observes it":
+  1. `stop_route_supervisor!`, then `restart_clocks!(clock)`. The new coordinator's init probe fails, so the route is `:absent`. No workers are running, so there is no telemetry.
+  2. Attach `[:calendar_route_restarted]`, `restart_route_supervisor!`, and `subscribe_calendar!`.
+  3. `start_world("w-o", 1, rate: {1, 1})`. Its `:started` sync starts a route that nobody has observed.
+  4. Immediately run `AlchemyCore.EventBus.stop_route({:topic, :calendar})`. That route dies unobserved, and its sync may be lost.
+  5. `tick!(["w-o"], flush: false)`. Assert `:calendar_route_restarted` with `reason: :absent`, `new_pid` a pid, and `worlds: 1`.
+  6. `now!` and `flush_calendar!`. At least one `:resync` sync for `w-o` arrives, and the last one equals `now!/1`.
+  7. A further `tick!` emits no sync and no telemetry, because the coordinator has reached its steady state.
+- Additional test (covers S9), "resyncs running worlds when the coordinator restarts while workers are live":
+  1. Start `w-c1` and `w-c2`, subscribe, drain, and attach `[:calendar_route_restarted]`.
+  2. `kill_coordinator!`: monitor the coordinator, `Process.exit(pid, :kill)`, and `assert_receive {:DOWN, …}`. `:rest_for_one` restarts only the coordinator, because it is the last child, so the workers stay alive with the same pids.
+  3. Assert `:calendar_route_restarted` with `reason: :coordinator_init` and `worlds: 2` (timeout `1_000`).
+  4. `now!` both worlds and `flush_calendar!`. At least one `:resync` per world arrives, and the last one equals `now!/1`.
+  5. A further `tick!` emits no sync.
 
 **`manifest_test.exs`.**
 - In the existing test, replace only the two `registrations == []` assertions. `snapshot.registrations` and `manifest.registrations` each equal one `%Alchemy.Plugin.Registration{type: :scheduled_systems, key: :phase_check, owner: :calendar, module: AlchemyCalendar.WorldClock.PhaseCheck, contract_version: Alchemy.Plugin.contract_version(), metadata: %{every: 10}}`, with the module resolved at runtime.
@@ -243,7 +282,8 @@ In every test, call `subscribe_calendar!/0` before the action under test. Call `
   3. Subscribe a runtime subscription with that filter, handler, and config under a test ID, with `on_exit` unsubscribe. Do not call `install_plugin_handlers/1`.
   4. Check out the sandbox, start the clocks, start a world at `{1, 1}`, subscribe, drain, and advance 6_000.
   5. `EventBus.dispatch(SystemSubscription.event({:calendar, :phase_check}, 1))` returns `{:ok, _, [{_id, :ok}]}`.
-  6. `now!` and `flush_calendar!`. Exactly one dawn `:calendar_phase_changed` arrives.
+  6. The dispatch returns once the handler has *cast* `:check`, and the check itself runs later in the worker. So first `assert_receive {:calendar_event, %{type: :calendar_phase_changed} = event}, 1_000`, which waits for the worker's own emission and is not a sleep.
+  7. Only then call `now!` and `flush_calendar!`. Assert that `event` is dawn (`instant: 6`, `crossed: 1`), that its `instant` equals `now!/1`'s instant, and that no second phase event was received.
 
 Run the five files. Every new test fails on current code with an assertion failure or an `UndefinedFunctionError`, never with a compile error. The other calendar tests stay green; the edited manifest test fails on `registrations`. `mix compile` passes.
 
@@ -281,7 +321,7 @@ Create `AlchemyCalendar.WorldClock.Events`, a functions-only module:
 - `topic/0` returns `:calendar`.
 - `phase_changed(world_id, revision, instant, previous_phase, crossing)` and `state_synced(world_id, view, reason)` build the attrs from Decision 5.
 - `emit(config, attrs)` calls `config.emit`. It returns `:ok` on `{:ok, _}`. On any other result, raise, throw, or exit, it returns `{:error, reason}` and calls `report_emit_failed/3`.
-- `report_skipped(metadata, crossed)`, `report_invalid_definition/3`, `report_emit_failed/3`, `report_check_failed/2`, `report_restore_failed/2`, and `report_route_restarted(old_pid, new_pid, worlds)` each run `:telemetry.execute` with the names, measurements, and metadata in Decision 8, and write one log line at the level given there.
+- `report_skipped(metadata, crossed)`, `report_invalid_definition/3`, `report_emit_failed/3`, `report_check_failed/2`, `report_restore_failed/2`, and `report_route_restarted(reason, old_pid, new_pid, worlds)`, `probe/0` (the probe attrs of Decision 4) each run `:telemetry.execute` with the names, measurements, and metadata in Decision 8, and write one log line at the level given there.
 
 In `WorldClock.Supervisor`, add the `:emit` option: default `&AlchemyCore.EventBus.emit/1`, validated with `is_function(&1, 1)`, and documented. Add the name helpers `task_supervisor/1` and `coordinator/1`, derived from the supervisor name like `registry/1`. Do not add the children yet; Task 4 does that.
 
@@ -316,7 +356,7 @@ Do not edit `worker.ex`.
   - When `crossings(cursor.instant, Calculation.current_instant(state, elapsed))` is `nil`, do nothing.
   - Otherwise run `change(data, :checkpoint)` and then `observe`. If the change fails, run `report_check_failed`, leave the cursor alone, and emit nothing.
 - `handle_cast(:resync)`: set `pending_sync: :resync`, then run the pending path.
-- After every `:ok` emit, cast `{:watch_route, pid}` to the coordinator when `AlchemyCore.EventBus.Route.whereis({:topic, Events.topic()})` returns a pid. Skip the cast when the coordinator is not running.
+- Workers do no route bookkeeping and never message the coordinator.
 - Never emit inside `transact/2`.
 - Update the `@moduledoc` to cover events, the cursor, and best-effort delivery.
 
@@ -325,7 +365,12 @@ Do not edit `worker.ex`.
 - The task lists the IDs, calls `WorldClock.ensure_restored/1` for each unregistered ID, reports `:restore_failed` per failure, and returns `{:ok, failed_ids}`. A list-read error is reported with `world_id: nil` and returned as `:error`.
 - On the task result, the coordinator moves to `:done` only when `failed_ids == []`; otherwise it returns to `:pending`. A task `:DOWN` reports and returns to `:pending`. The task ref is demonitored with flush.
 - `await_sweep/1` (`@doc false`) defers its reply until the running sweep ends.
-- `handle_cast({:watch_route, pid})` and the route `:DOWN` follow Decision 4. On a restart, report `:calendar_route_restarted` and cast `:resync` to every registered worker.
+- Route observation follows Decision 4 exactly:
+  - `init/1` returns `{:ok, state, {:continue, :observe}}`. The continue runs `observe(:coordinator_init)` when workers are registered. Otherwise it only probes and monitors, sets `route`, and sends no telemetry.
+  - The monitored route's `:DOWN` runs `observe(:down)`.
+  - `handle_cast(:tick)` compares `Route.whereis({:topic, :calendar})` with `route` before it touches the sweep. `:absent` runs `observe(:absent)`. A different pid or `nil` demonitors with flush, then runs `observe(:changed)`. The same pid does nothing.
+  - `observe/2` probes, resolves, monitors, casts `:resync` to every registered worker, and *then* calls `report_route_restarted`.
+  - Route `:DOWN`s and task `:DOWN`s are told apart by monitor ref.
 
 **Supervisor:** append `{Task.Supervisor, name: task_supervisor(name)}` and `{Coordinator, config}`, named `coordinator(name)`, after the worker `DynamicSupervisor`. The strategy stays `:rest_for_one`. Update the moduledoc.
 
@@ -353,7 +398,8 @@ Add a "Phase and sync events" section to the README covering:
 - best-effort delivery, and that a sync means "re-read `AlchemyCalendar.now/1`";
 - ticks only prompt checks (about 1 s, `every: 10`);
 - the first-tick restore sweep and its retry;
-- route-restart resync;
+- route observation and resync after any gap, bounded to one check interval;
+- the `:calendar_route_probe` event, and that consumers must match on `type` and may receive repeated syncs;
 - admin changes emit only a sync;
 - there is no queue or replay;
 - the seven telemetry event names with their measurements and metadata.
