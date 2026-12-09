@@ -84,13 +84,17 @@
        The casts come before the telemetry, so a test that receives the telemetry knows the casts are already queued.
        A pid that is already dead when monitored yields an immediate `:DOWN`, which runs `observe(:down)` again.
      - **Triggers.** Each of these is a gap, treated as a restart:
-       - `init/1`. If no worker is registered at init (the fresh supervisor case), step 3 casts nothing and step 4 is skipped. `init/1` runs the probe and monitor in `handle_continue`, so it never blocks the supervisor.
+       - `init/1` always runs `observe(:coordinator_init)` from `handle_continue`, so it never blocks the supervisor. The steps run in a fixed order: probe, then resolve and monitor, then snapshot the registered workers, then resync them, then report.
+         - The worker snapshot is taken only *after* the monitor is established, and the resync is unconditional. Any worker that started before or during the probe is resynced, even if its startup sync went to a route that died unobserved.
+         - With zero workers, step 3 casts nothing, and step 4 still reports `worlds: 0`.
+         - Rejected: snapshotting workers before the probe and skipping the resync when there are none. A worker started in that window can send its startup sync to a route that dies, and the coordinator would then monitor the replacement without resyncing.
        - A `:DOWN` for the monitored pid → `observe(:down)`.
        - On every `:tick`:
          - `route == :absent` → `observe(:absent)`, which covers a `nil` → pid transition and a pid that died before it was observed;
          - a monitored pid that differs from the current `whereis` (another pid, or `nil`) → demonitor with flush, then `observe(:changed)`;
          - the same pid → nothing.
-       - A coordinator restart with workers already running is caught by the init rule. Its reason is `:coordinator_init` whenever workers exist.
+       - A coordinator restart with workers already running is caught by the init rule. Its reason is always `:coordinator_init`.
+       - Test seam: a supervisor option `:before_init_observe`, a zero-arity function defaulting to `fn -> :ok end`. It is called first in `handle_continue`, before the probe and before the worker snapshot. Tests use it to hold the coordinator inside that startup window.
      - **Why a resync after every gap closes the loss window.** Every route that ever accepted a calendar event is in one of two states. Either it is monitored, so its death raises `:DOWN`. Or it lived inside an observation gap, and every gap ends in a resync issued *after* the next route is monitored. That resync reports current state, so anything lost in the gap is superseded. A gap lasts at most one check interval (≈1 s) plus the probe.
      - **Steady state.** The probe at init means the route already exists and is monitored before the first worker emits, so normal ticks see the same pid and do nothing. A route that stays down (probe fails) is re-probed on each tick until it comes back. Each such tick re-casts `:resync`, and those fail with `:emit_failed` and keep `pending_sync` set.
    - Rejected: bulk restore inside the tick handler (the timeout problem in Decision 3).
@@ -260,7 +264,7 @@ In every test, call `subscribe_calendar!/0` before the action under test. Call `
   3. `stop_clocks!`, `advance_utc(clock, (2 * 86_400 + 30) * 1000)`, `start_clocks!`, `subscribe_calendar!`, and `now!`. Expect `:forward`, and a sync at instant 3 with no phase event.
   4. Advance 2_000 and `tick!`. Exactly one dawn@5 event arrives with `crossed: 1`.
 - Additional test (covers S9), "resyncs running worlds when the calendar route dies before the coordinator observes it":
-  1. `stop_route_supervisor!`, then `restart_clocks!(clock)`. The new coordinator's init probe fails, so the route is `:absent`. No workers are running, so there is no telemetry.
+  1. `stop_route_supervisor!`, then `restart_clocks!(clock)`. The new coordinator's init probe fails, so the route is `:absent`. No workers are running, so its init report has `worlds: 0`. Drain that report before attaching in step 2, or ignore `reason: :coordinator_init`.
   2. Attach `[:calendar_route_restarted]`, `restart_route_supervisor!`, and `subscribe_calendar!`.
   3. `start_world("w-o", 1, rate: {1, 1})`. Its `:started` sync starts a route that nobody has observed.
   4. Immediately run `AlchemyCore.EventBus.stop_route({:topic, :calendar})`. That route dies unobserved, and its sync may be lost.
@@ -273,6 +277,18 @@ In every test, call `subscribe_calendar!/0` before the action under test. Call `
   3. Assert `:calendar_route_restarted` with `reason: :coordinator_init` and `worlds: 2` (timeout `1_000`).
   4. `now!` both worlds and `flush_calendar!`. At least one `:resync` per world arrives, and the last one equals `now!/1`.
   5. A further `tick!` emits no sync.
+- Additional test (covers S9), "resyncs a world whose worker started while the coordinator was still observing the route at init":
+  1. Attach `[:calendar_route_restarted]`, then `subscribe_calendar!`.
+  2. `restart_clocks!(clock, before_init_observe: fn -> send(test, {:observe_paused, self()}); receive do :resume -> :ok end end)`. Capture `test = self()` beforehand.
+  3. `assert_receive {:observe_paused, coordinator}`. The coordinator is now held before its probe and before its worker snapshot.
+  4. During the pause, `start_world("w-init", 1, rate: {1, 1})`. Its `:started` sync goes to the current route. Then `AlchemyCore.EventBus.stop_route({:topic, :calendar})`, so that route dies unobserved and the startup sync may be lost.
+  5. `send(coordinator, :resume)`.
+  6. Assert `:calendar_route_restarted` with `reason: :coordinator_init`, `worlds: 1`, and `new_pid` a pid (timeout `1_000`).
+  7. `now!("w-init")` and `flush_calendar!`. At least one `reason: :resync` sync for `w-init` arrives, and the last one equals `now!/1`.
+  8. A further `tick!(["w-init"])` emits no sync and no route telemetry.
+
+  With a snapshot taken before the probe, or with the resync skipped for an empty snapshot, this test fails: the report would show `worlds: 0` and no resync would arrive.
+- Wherever a test waits for `:calendar_route_restarted`, it matches on `reason` (and on `worlds` when stated). Every `start_clocks!` now produces a `reason: :coordinator_init, worlds: 0` report, and that report must not satisfy another wait.
 
 **`manifest_test.exs`.**
 - In the existing test, replace only the two `registrations == []` assertions. `snapshot.registrations` and `manifest.registrations` each equal one `%Alchemy.Plugin.Registration{type: :scheduled_systems, key: :phase_check, owner: :calendar, module: AlchemyCalendar.WorldClock.PhaseCheck, contract_version: Alchemy.Plugin.contract_version(), metadata: %{every: 10}}`, with the module resolved at runtime.
@@ -323,7 +339,7 @@ Create `AlchemyCalendar.WorldClock.Events`, a functions-only module:
 - `emit(config, attrs)` calls `config.emit`. It returns `:ok` on `{:ok, _}`. On any other result, raise, throw, or exit, it returns `{:error, reason}` and calls `report_emit_failed/3`.
 - `report_skipped(metadata, crossed)`, `report_invalid_definition/3`, `report_emit_failed/3`, `report_check_failed/2`, `report_restore_failed/2`, and `report_route_restarted(reason, old_pid, new_pid, worlds)`, `probe/0` (the probe attrs of Decision 4) each run `:telemetry.execute` with the names, measurements, and metadata in Decision 8, and write one log line at the level given there.
 
-In `WorldClock.Supervisor`, add the `:emit` option: default `&AlchemyCore.EventBus.emit/1`, validated with `is_function(&1, 1)`, and documented. Add the name helpers `task_supervisor/1` and `coordinator/1`, derived from the supervisor name like `registry/1`. Do not add the children yet; Task 4 does that.
+In `WorldClock.Supervisor`, add the `:emit` option: default `&AlchemyCore.EventBus.emit/1`, validated with `is_function(&1, 1)`, and documented. Also add `:before_init_observe`: default `fn -> :ok end`, validated with `is_function(&1, 0)`, and documented as a test seam. Add the name helpers `task_supervisor/1` and `coordinator/1`, derived from the supervisor name like `registry/1`. Do not add the children yet; Task 4 does that.
 
 Add `Storage.list_world_ids/0` (`SELECT world_id … ORDER BY world_id`) with `@doc` and `@spec`.
 
@@ -366,7 +382,7 @@ Do not edit `worker.ex`.
 - On the task result, the coordinator moves to `:done` only when `failed_ids == []`; otherwise it returns to `:pending`. A task `:DOWN` reports and returns to `:pending`. The task ref is demonitored with flush.
 - `await_sweep/1` (`@doc false`) defers its reply until the running sweep ends.
 - Route observation follows Decision 4 exactly:
-  - `init/1` returns `{:ok, state, {:continue, :observe}}`. The continue runs `observe(:coordinator_init)` when workers are registered. Otherwise it only probes and monitors, sets `route`, and sends no telemetry.
+  - `init/1` returns `{:ok, state, {:continue, :observe}}`. The continue calls `config.before_init_observe.()` and then always runs `observe(:coordinator_init)`. Inside `observe/2`, take the registered-worker snapshot only after the probe and monitor are done. Never take it earlier, and never skip the resync because the snapshot was empty.
   - The monitored route's `:DOWN` runs `observe(:down)`.
   - `handle_cast(:tick)` compares `Route.whereis({:topic, :calendar})` with `route` before it touches the sweep. `:absent` runs `observe(:absent)`. A different pid or `nil` demonitors with flush, then runs `observe(:changed)`. The same pid does nothing.
   - `observe/2` probes, resolves, monitors, casts `:resync` to every registered worker, and *then* calls `report_route_restarted`.
