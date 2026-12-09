@@ -1,5 +1,5 @@
 # QA Plan: W1 — World plugin and hierarchy types
-**Status:** Draft
+**Status:** Approved
 **Task:** T97 W1 — World plugin and hierarchy types (#97)
 **PRD:** https://github.com/fugufish/alchemy-mud/issues/23#issuecomment-7559988627@2dc05ff
 
