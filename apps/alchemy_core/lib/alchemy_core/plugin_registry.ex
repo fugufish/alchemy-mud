@@ -21,11 +21,14 @@ defmodule AlchemyCore.PluginRegistry do
 
   Resolved command verbs are stored as `{{:__verb__, verb}, entry}` rows,
   built by `AlchemyCore.CommandVerbTable`. `fetch_verb/1` reads them;
-  `fetch/2,3` and `all/1,2` never return them.
+  validated content is stored as `{{:__content__, id}, record}` rows by
+  `AlchemyCore.ContentRegistry`. `fetch/2,3` and `all/1,2` never return
+  either internal row type.
   """
 
   @default_table __MODULE__
   @verb_tag :__verb__
+  @content_tag :__content__
 
   @doc """
   Production ETS table name.
@@ -49,6 +52,7 @@ defmodule AlchemyCore.PluginRegistry do
   """
   @spec fetch(atom(), term(), atom()) :: {:ok, Alchemy.Plugin.Registration.t()} | :error
   def fetch(@verb_tag, _key, table_name) when is_atom(table_name), do: :error
+  def fetch(@content_tag, _key, table_name) when is_atom(table_name), do: :error
 
   def fetch(type, key, table_name) when is_atom(type) and is_atom(table_name) do
     case lookup(table_name, {type, key}) do
@@ -84,6 +88,7 @@ defmodule AlchemyCore.PluginRegistry do
   """
   @spec all(atom(), atom()) :: [Alchemy.Plugin.Registration.t()]
   def all(@verb_tag, table_name) when is_atom(table_name), do: []
+  def all(@content_tag, table_name) when is_atom(table_name), do: []
 
   def all(type, table_name) when is_atom(type) and is_atom(table_name) do
     case :ets.whereis(table_name) do
