@@ -37,7 +37,7 @@ Source of truth: [issue #125](https://github.com/fugufish/alchemy-mud/issues/125
   *Rejected:* making the package name alone the key. A cross-owner repeat would then surface as `{:duplicate_key, :data_packages}` and could never produce the required `{:data_package_conflict, …}`.
 - **Same-owner vs cross-owner duplicates.**
   - An exact same-owner repeat has an identical `{owner, name}` key. The existing check reports `%Error{reason: {:duplicate_key, :data_packages}, plugins: [owner, owner], key: {owner, "Room"}}` (S7).
-  - Every other repeat has distinct keys and passes that check. A new `reject_data_package_conflicts/1` step, placed right after `reject_duplicate_keys/1`, groups packages by **downcased** name, because GMCP supports compare case-insensitively. Any group with **more than one registration** is a conflict, even when every registration has the same owner. For example, `{owner, "Room"}` plus `{owner, "room"}` has distinct keys, slips past the duplicate-key check, and is reported as `{:data_package_conflict, "Room", [owner, owner]}`.
+  - Every other repeat has distinct keys and passes that check. A new `reject_data_package_conflicts/1` step, placed right after `reject_duplicate_keys/1`, groups only `:data_packages` registrations by **downcased** `metadata.name`, because GMCP supports compare case-insensitively. Any group with **more than one registration** is a conflict, even when every registration has the same owner. For example, `{owner, "Room"}` plus `{owner, "room"}` has distinct keys, slips past the duplicate-key check, and is reported as `{:data_package_conflict, "Room", [owner, owner]}`.
   - The error is `%Error{reason: {:data_package_conflict, name, owners}, plugins: owners, key: name}`. `owners` has one entry per registration, in load (dependency) order, and `name` is spelled as the first registrant spelled it.
   - There is no override mechanism. *Rejected:* `requires`-based overrides like #86 verbs. No AC asks for them, and a single publisher per package is the point of the design.
 - **Notifier presentation payload shape.** `%{"package" => name, "data" => data}` (JSON, string keys) becomes `{:ok, {:data, name, data}}` when `Alchemy.Data.valid_name?(name)` holds and the `"data"` key is present. Any JSON value is allowed, including `null`. The existing `"text"` clause is matched first. Any other shape, including an invalid name or a missing `"data"`, still returns `{:error, :unsupported_presentation}`. `"package"` follows the approved QA plan's example and the envelope's `"p"` field. Here it carries the full message name (`"Room.Info"`), not the bare package.
@@ -74,9 +74,18 @@ Task 1 asserts the S3, S6 and S7 errors both directly from `PluginLoader.load/1`
 - **S1** asserts `:ok` and exactly `sb(~s(Room.Info {"name":"Plaza"}))`.
 - **S2** sets supports without `Room`. **S8** uses a wire with option 201 off (`open/1`, no `DO 201`). Both wrap the push in `ExUnit.CaptureLog.capture_log/1` and assert `:ok`, `no_bytes/1`, and that the log does **not** contain `"dropping output no protocol handler encodes"`. That refutation is what makes them red before Task 2. Each also calls `AlchemyGmcp.Handler.encode/2` directly on a handler state built through `init/1` and `negotiate/2`/`decode/2` and asserts `:pass`.
 - **S9** pushes once (bytes arrive), sends `Core.Supports.Remove ["Room"]`, pushes again, and asserts `no_bytes/1` with the same log refutation.
-- Add direct `encode/2` cases returning `:pass` for an invalid name, a non-UTF-8 name (`<<"Room.", 0xFF>>`, which must not raise), and an unencodable payload.
+- **Already-green regressions:** add direct `encode/2` cases returning `:pass` for an invalid name, a non-UTF-8 name (`<<"Room.", 0xFF>>`, which must not raise), and an unencodable payload. These already pass today because the current catch-all returns `:pass` for every unknown term. They guard Task 4's new clause, so the rule at the end of this task about rewriting passing tests does not apply to them. Group them in their own `describe "regressions"` block.
 
-**Loader and boot (`plugin_loader_data_packages_test.exs`: S3, S6, S7).** Use `TestFixtures.manifest/2` with `:data_packages` registrations keyed `{owner, name}`. Every scenario asserts at two levels:
+**Loader and boot (`plugin_loader_data_packages_test.exs`: S3, S6, S7).** Use `TestFixtures.manifest/2` with `:data_packages` registrations keyed `{owner, name}`. `with_peer` and `TestFixtures.load/1` resolve fixtures by name through `@modules` in `fixture_plugins.ex`. The existing `:a` and `:b` fixtures are taken (`:b` requires `:a`, and both register `:commands`), so add new manifest modules and `@modules` entries, for example:
+- `pkg_a` and `pkg_b`, two independent owners that each register `"Room"`;
+- `pkg_same`, one owner registering `{:pkg_same, "Room"}` twice;
+- `pkg_case`, one owner registering `"Room"` and `"room"`;
+- `pkg_invalid_*` variants for S6;
+- `pkg_valid`, the positive case.
+
+Add one shared snapshot module exporting `snapshot/1` for them to point at.
+
+Every scenario asserts at two levels:
 1. **Directly:** `PluginLoader.load/1` returns `{:error, %AlchemyCore.PluginLoader.Error{reason: …, plugins: …, key: …}}`.
 2. **Booted:** call `TestPluginStartup.with_peer/4` with `[{:alchemy_core, AlchemyCore.TcpListener, [port: mud_port]}]` on the assigned `MUD_PORT`, after probing that the port is free. Inside the callback, match the full structured reason as `listener_startup_gate_test.exs:42-48` does, then assert `listener == nil` and that `:gen_tcp.connect` to `mud_port` returns `{:error, :econnrefused}`. Checking only that startup fails is not enough, because today's `{:invalid_registration_type, :data_packages}` already makes boot fail. The match is:
 
@@ -85,20 +94,24 @@ Task 1 asserts the S3, S6 and S7 errors both directly from `PluginLoader.load/1`
   {:shutdown, %AlchemyCore.PluginLoader.Error{reason: REASON}}}}, _}}}
 ```
 
-- **S3:** two owners `a` and `b` both register `"Room"`. `REASON` is `{:data_package_conflict, "Room", [a, b]}`, with `plugins == [a, b]` and `key == "Room"`. Add a load-level case where `"room"` and `"Room"` from different owners conflict.
+- **S3:** two owners, `:pkg_a` and `:pkg_b`, both register `"Room"`. `REASON` is `{:data_package_conflict, "Room", [:pkg_a, :pkg_b]}`, with `plugins == [:pkg_a, :pkg_b]` and `key == "Room"`. Add a load-level case where `"room"` and `"Room"` from different owners conflict.
 - **S6:** a non-ASCII name, an empty segment (`"Room."`), a bad version, and a bad snapshot each give `REASON = {:invalid_data_package, detail}`, with `plugins: [owner]` and `key: {owner, name}`. The boot match covers at least the non-ASCII name; the rest may assert at load level only.
 - **S7:** one owner registers `{owner, "Room"}` twice. `REASON` is `{:duplicate_key, :data_packages}` with `plugins: [owner, owner]` and `key: {owner, "Room"}`, asserted through `with_peer` as well as `load/1`. Refute `:data_package_conflict`. Add a load-level case where one owner registers `{owner, "Room"}` and `{owner, "room"}`, expecting `{:data_package_conflict, "Room", [owner, owner]}`.
 - **Positive case:** a valid package boots (`{:ok, _}` and a listener pid). Inside the `with_peer` callback, `:peer.call(peer, AlchemyCore.PluginRegistry, :fetch, [:data_packages, {owner, "Room"}])` returns `{:ok, %Registration{}}` with the expected metadata. Nothing references the snapshot module in the boot VM before the loader runs, so this proves the `Code.ensure_loaded/1` path.
 
 **Type lists.**
-- In `plugin_loader_unlisted_test.exs`, add `:data_packages` to `@types`, and assert `@types == Alchemy.Plugin.Registration.types()` so the list cannot drift. That assertion is red until Task 3.
-- In `fixture_plugins.ex`, add `data_packages: {:unlisted, "Unlisted"}` to `TestFixtures.Unlisted.keys/0`. Give that registration valid metadata: `name`, `version: 1`, and a snapshot pointing at an exported fixture function.
+- In `plugin_loader_unlisted_test.exs`, append `:data_packages` as the **last** element of `@types`, and assert `@types == Alchemy.Plugin.Registration.types()` so the list cannot drift. That assertion is red until Task 3. Task 3 also appends the type last, so the two lists compare equal in order.
+- In `fixture_plugins.ex`, add `data_packages: {:unlisted, "Unlisted"}` as the last entry of `TestFixtures.Unlisted.keys/0`. Adding the key is not enough. `Unlisted.manifest/0` builds every registration with `registration(type, key, :unlisted, __MODULE__)`, which defaults `metadata` to `%{}` (fixture_plugins.ex:324-326). Change that comprehension so the `:data_packages` entry gets valid metadata, `%{name: "Unlisted", version: 1, snapshot: {SnapshotModule, :snapshot}}`, with its module set to that snapshot module, while every other type keeps the default. The fixture then stays valid if any later test loads it.
 
 **Notifier.**
-- **S4** (`notifier_outbound_receiver_test.exs`): use `Code.Typespec.fetch_callbacks(Alchemy.Outbound)` to assert that the second argument of the `push/2` callback allows a three-tuple whose first element is the literal `:data`. Walk the typespec AST; if the callback refers to a local `frame` type, resolve it through `Code.Typespec.fetch_types/1`. This is red today. Keep, as a regression, a direct call that hands an `Alchemy.Outbound` double `{:data, "Room.Info", %{…}}` and checks it arrives unmodified. Leave every existing `{:text, _}` case unchanged.
+- **S4** (`notifier_outbound_receiver_test.exs`): use `Code.Typespec.fetch_callbacks(Alchemy.Outbound)` to assert that the second argument of the `push/2` callback allows a three-tuple whose first element is the literal `:data`. Walk the typespec AST recursively and expand both kinds of type reference:
+- a **local** user type (`{:user_type, _, name, args}`, such as `frame`) resolves through `Code.Typespec.fetch_types(Alchemy.Outbound)`;
+- a **remote** type (`{:remote_type, _, [{:atom, _, mod}, {:atom, _, name}, args]}`, such as `Alchemy.Data.t()`) resolves through `Code.Typespec.fetch_types(mod)`, and the walk continues inside that module's definition.
+
+Task 2 defines `frame :: {:text, String.t()} | Alchemy.Data.t()`, so the `:data` tag only appears after following `frame` into `Alchemy.Data.t/0`. Stop when a `{:type, _, :tuple, [{:atom, _, :data} | _]}` node appears. If a module has no typespecs (`fetch_types` returns `:error`, as for `Alchemy.Data` today), or a type was already visited, treat it as not found so the walk ends. Skip built-in remote types such as `String.t()` without failing. This is red today. Keep, as a regression, a direct call that hands an `Alchemy.Outbound` double `{:data, "Room.Info", %{…}}` and checks it arrives unmodified. Leave every existing `{:text, _}` case unchanged.
 - **S5** (`notifier_outbound_frame_test.exs`): `Delivery.deliver/2` on an outbound `:presentation` v1 row with `%{"package" => "Room.Info", "data" => %{…}}` and a bound double delivers `{:data, "Room.Info", %{…}}`. Add regressions where `%{"package" => "Room", "data" => 1}` (one segment), `%{"package" => "Room.Info"}` (no `"data"`) and `%{"foo" => 1}` all return `{:error, :unsupported_presentation}`.
 
-Run each file once. Confirm that every S1–S9 test fails for the intended missing behaviour, and list any that pass. If one passes, fix the assertion instead of weakening it.
+Run each file once. Confirm that every S1–S9 scenario test fails for the intended missing behaviour, and list any that pass. If one passes, fix the assertion instead of weakening it. This rule does not apply to tests labelled as already-green regressions: the GMCP `encode/2` cases above, the S4 direct double call, and the S5 `:unsupported_presentation` regressions.
 
 ### Task 2. Add the core data term contract
 **Role:** dev
@@ -122,7 +135,7 @@ Run each file once. Confirm that every S1–S9 test fails for the intended missi
 **Covers:** S3, S6, S7
 
 **Registration type.**
-- In `registration.ex`, add `:data_packages` to `@types` and to the `type` typespec. Change "seven" to "eight" in both places it appears (moduledoc line 5 and the `types/0` doc at line 230), and add `:data_packages` to the moduledoc's type list.
+- In `registration.ex`, append `:data_packages` as the **last** element of `@types` (after `:scheduled_systems`, matching Task 1's test list order) and add it to the `type` typespec. Change "seven" to "eight" in both places it appears (moduledoc line 5 and the `types/0` doc at line 230), and add `:data_packages` to the moduledoc's type list.
 - In `plugin.ex`, extend the third hard-coded type list (moduledoc lines 17–19).
 - Add a `## Data packages` section to the `Registration` moduledoc covering the key, the metadata and the error details from Decisions.
 
@@ -134,7 +147,7 @@ Run each file once. Confirm that every S1–S9 test fails for the intended missi
 - rejects unknown metadata keys;
 - validates the snapshot with `Code.ensure_loaded/1` followed by `function_exported?(m, f, 1)`.
 
-**Conflict check.** In `load/1`, add `reject_data_package_conflicts/1` right after `reject_duplicate_keys/1`. It groups registrations by downcased name and treats any group with more than one registration as a conflict, `[owner, owner]` included.
+**Conflict check.** In `load/1`, add `reject_data_package_conflicts/1` right after `reject_duplicate_keys/1`. It considers **only** `type: :data_packages` registrations, groups them by `String.downcase(registration.metadata.name)`, and treats any group with more than one registration as a conflict, `[owner, owner]` included. Validation has already accepted every name as ASCII, so downcasing is safe. Registrations of other types never take part, even when their keys look alike.
 
 **Errors and docs.**
 - Add `Error.message/1` clauses for `{:invalid_data_package, detail}` and `{:data_package_conflict, name, owners}`. The conflict message needs separate wording for the same-owner case.
