@@ -30,6 +30,7 @@ defmodule AlchemyCore.Entity.Server do
   alias Alchemy.Entity.Components
   alias AlchemyCore.Entity.Index
   alias AlchemyCore.Entity.Store
+  alias AlchemyCore.Entity.Loader
   alias AlchemyCore.EventBus.{Route, Subscription}
   alias AlchemyCore.PluginRegistry
 
@@ -97,6 +98,10 @@ defmodule AlchemyCore.Entity.Server do
           durable: durable,
           snapshot: snapshot,
           repo: Keyword.get(opts, :repo, Alchemy.Repo),
+          registry: Keyword.get(opts, :registry, PluginRegistry.table_name()),
+          launch_loader:
+            durable and Keyword.get(opts, :container, false) and
+              Keyword.get(opts, :origin) != :spawn_first,
           timer: timer,
           flush_interval: interval,
           flush_paused: false
@@ -118,6 +123,7 @@ defmodule AlchemyCore.Entity.Server do
     :ok = Index.track_parent(branch_parent(state.id))
     :ok = register_index(state.id)
     :ok = Index.mark_live()
+    if state.launch_loader, do: send(self(), :launch_loader)
     {:reply, :ok, %{state | phase: :live}}
   end
 
@@ -159,6 +165,18 @@ defmodule AlchemyCore.Entity.Server do
   @impl true
   def handle_info({:alchemy_entity_index, :reregister}, state) do
     if state.phase == :live, do: :ok = register_index(state.id)
+    {:noreply, state}
+  end
+
+  def handle_info(:launch_loader, state) do
+    _ = Loader.trigger(state.id, repo: state.repo, registry: state.registry)
+    {:noreply, state}
+  end
+
+  def handle_info({:loader_started, _ref, _pid}, state), do: {:noreply, state}
+
+  def handle_info({:loader_error, _ref, reason}, state) do
+    :logger.error("entity child loader failed to start: #{inspect(reason)}")
     {:noreply, state}
   end
 

@@ -29,7 +29,7 @@ defmodule AlchemyCore.Entity.Contents do
 
   use GenServer
 
-  alias AlchemyCore.Entity.Branch
+  alias AlchemyCore.Entity.{Branch, Loader}
   alias AlchemyCore.EventBus
 
   @registry AlchemyCore.Registry
@@ -67,7 +67,7 @@ defmodule AlchemyCore.Entity.Contents do
 
     case Registry.register(@registry, {__MODULE__, container_id}, nil) do
       {:ok, _owner} ->
-        {:ok, %{container_id: container_id, children: []}}
+        {:ok, %{container_id: container_id, children: [], loader: nil}}
 
       {:error, {:already_registered, _pid}} ->
         {:stop, {:already_started, container_id}}
@@ -105,15 +105,32 @@ defmodule AlchemyCore.Entity.Contents do
   end
 
   @impl true
-  def handle_info({:EXIT, pid, reason}, state) do
-    case List.keyfind(state.children, pid, 1) do
-      {child_id, ^pid, _shutdown} ->
-        children = List.keydelete(state.children, pid, 1)
-        emit_child_failed(state.container_id, child_id, failure_reason(reason))
-        {:noreply, %{state | children: children}}
+  def handle_info({:start_loader, caller, ref, opts}, state) do
+    if is_pid(state.loader) and Process.alive?(state.loader) do
+      send(caller, {:loader_started, ref, state.loader})
+      {:noreply, state}
+    else
+      {:ok, pid} = Loader.start_link(self(), state.container_id, opts)
+      send(caller, {:loader_started, ref, pid})
+      {:noreply, %{state | loader: pid}}
+    end
+  end
 
-      nil ->
-        {:noreply, state}
+  def handle_info({:EXIT, pid, reason}, state) do
+    cond do
+      pid == state.loader ->
+        {:noreply, %{state | loader: nil}}
+
+      true ->
+        case List.keyfind(state.children, pid, 1) do
+          {child_id, ^pid, _shutdown} ->
+            children = List.keydelete(state.children, pid, 1)
+            emit_child_failed(state.container_id, child_id, failure_reason(reason))
+            {:noreply, %{state | children: children}}
+
+          nil ->
+            {:noreply, state}
+        end
     end
   end
 
@@ -122,6 +139,7 @@ defmodule AlchemyCore.Entity.Contents do
   @impl true
   def terminate(_reason, state) do
     Registry.unregister(@registry, {__MODULE__, state.container_id})
+    if state.loader, do: Process.exit(state.loader, :shutdown)
     teardown(state.children)
   end
 
