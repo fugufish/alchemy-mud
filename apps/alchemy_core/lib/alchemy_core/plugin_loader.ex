@@ -8,7 +8,8 @@ defmodule AlchemyCore.PluginLoader.Error do
     * the registration key for a duplicate `{type, key}`, an invalid
       command, and a declared invalid command override
     * the registration key for an invalid event handler, scheduled system,
-      entity type, or component
+      entity type, component, or data package
+    * the package name for a data package conflict
     * the shared `exclusive` term for a duplicate exclusive event handler
     * the verb string for `{:verb_conflict, _, _}`,
       `{:command_override_conflict, _, _}`, and a runtime
@@ -134,6 +135,20 @@ defmodule AlchemyCore.PluginLoader.Error do
     "#{named(plugins)} has an invalid component #{inspect(key)}: #{inspect(detail)}"
   end
 
+  def message(%__MODULE__{reason: {:invalid_data_package, detail}, plugins: plugins, key: key}) do
+    "#{named(plugins)} has an invalid data package #{inspect(key)}: #{inspect(detail)}"
+  end
+
+  def message(%__MODULE__{reason: {:data_package_conflict, name, owners}}) do
+    case Enum.uniq(owners) do
+      [owner] ->
+        "plugin #{inspect(owner)} registers data package #{inspect(name)} more than once with different casing"
+
+      _ ->
+        "#{named(owners)} register conflicting data package #{inspect(name)}"
+    end
+  end
+
   def message(%__MODULE__{reason: {:invalid_command, detail}, plugins: plugins, key: key}) do
     "#{named(plugins)} has an invalid command #{inspect(key)}: #{inspect(detail)}"
   end
@@ -221,8 +236,10 @@ defmodule AlchemyCore.PluginLoader do
   detail}`), an `:entity_types` registration whose key, module, or metadata
   fails the contract (`{:invalid_entity_type, detail}`), a `:components`
   registration whose key or `Alchemy.Component` callbacks fail the contract
-  (`{:invalid_component, detail}`), an entity type that names a component key
-  no configured plugin registers
+  (`{:invalid_component, detail}`), a malformed `:data_packages` registration
+  (`{:invalid_data_package, detail}`), a repeated package name ignoring case
+  (`{:data_package_conflict, name, owners}`), an entity type that names a
+  component key no configured plugin registers
   (`{:invalid_entity_type, {:unknown_component, type_key, component_key}}`), a
   `:commands` registration with a `:verbs` metadata key whose key is not
   `{manifest_id, name}` or whose `verbs`, `syntax`, `overrides`, or `variant`
@@ -236,6 +253,8 @@ defmodule AlchemyCore.PluginLoader do
 
   `load/1` does not write the registry, start workers, call
   `Application.ensure_all_started/1`, or scan loaded applications and modules.
+  `AlchemyCore.Migrator.sources/1` also uses this loader and sees package
+  validation and conflict errors.
   """
 
   alias Alchemy.Plugin
@@ -273,6 +292,7 @@ defmodule AlchemyCore.PluginLoader do
          :ok <- reject_missing_requirements(manifests),
          {:ok, ordered} <- order_manifests(manifests),
          :ok <- reject_duplicate_keys(ordered),
+         :ok <- reject_data_package_conflicts(ordered),
          :ok <- reject_unknown_components(ordered),
          :ok <- reject_scheduled_id_collisions(ordered),
          :ok <- reject_duplicate_exclusive_keys(ordered),
@@ -465,6 +485,9 @@ defmodule AlchemyCore.PluginLoader do
 
       registration.type == :components ->
         validate_component(manifest, registration)
+
+      registration.type == :data_packages ->
+        validate_data_package(manifest, registration)
 
       registration.type == :commands and is_map(registration.metadata) and
           is_map_key(registration.metadata, :verbs) ->
@@ -734,6 +757,60 @@ defmodule AlchemyCore.PluginLoader do
   defp validate_component_persistence(value) when value in [:durable, :transient], do: :ok
   defp validate_component_persistence(value), do: {:error, {:invalid_persistence, value}}
 
+  defp validate_data_package(manifest, %Registration{key: key, metadata: metadata} = registration) do
+    with :ok <- validate_data_package_metadata(manifest.id, key, metadata) do
+      {:ok, registration}
+    else
+      {:error, detail} ->
+        {:error, error({:invalid_data_package, detail}, [manifest.id], key)}
+    end
+  end
+
+  defp validate_data_package_metadata(_owner, _key, metadata) when not is_map(metadata),
+    do: {:error, {:invalid_metadata, metadata}}
+
+  defp validate_data_package_metadata(owner, key, metadata) do
+    name = Map.get(metadata, :name)
+    version = Map.get(metadata, :version)
+    snapshot = Map.get(metadata, :snapshot)
+
+    cond do
+      not Alchemy.Data.valid_package?(name) ->
+        {:error, {:invalid_name, name}}
+
+      key != {owner, name} ->
+        {:error, {:invalid_key, key}}
+
+      not valid_version?(version) ->
+        {:error, {:invalid_version, version}}
+
+      Map.has_key?(metadata, :owner) and metadata.owner != owner ->
+        {:error, {:owner_mismatch, metadata.owner}}
+
+      unknown = Enum.find(Map.keys(metadata), &(&1 not in [:name, :version, :snapshot, :owner])) ->
+        {:error, {:unknown_metadata_key, unknown}}
+
+      true ->
+        validate_data_package_snapshot(snapshot)
+    end
+  end
+
+  defp validate_data_package_snapshot({module, function})
+       when is_atom(module) and not is_nil(module) and is_atom(function) and
+              not is_nil(function) do
+    case Code.ensure_loaded(module) do
+      {:module, ^module} ->
+        if function_exported?(module, function, 1),
+          do: :ok,
+          else: {:error, {:snapshot_not_exported, {module, function, 1}}}
+
+      {:error, _reason} ->
+        {:error, {:snapshot_not_exported, {module, function, 1}}}
+    end
+  end
+
+  defp validate_data_package_snapshot(snapshot), do: {:error, {:invalid_snapshot, snapshot}}
+
   defp invoke_callback(module, function, args) do
     try do
       {:ok, apply(module, function, args)}
@@ -942,6 +1019,25 @@ defmodule AlchemyCore.PluginLoader do
       {type, key, owners} ->
         {:error, error({:duplicate_key, type}, owners, key)}
     end
+  end
+
+  defp reject_data_package_conflicts(ordered) do
+    registrations =
+      ordered
+      |> Enum.flat_map(fn {_app, manifest} -> manifest.registrations end)
+      |> Enum.filter(&(&1.type == :data_packages))
+
+    groups = Enum.group_by(registrations, &String.downcase(&1.metadata.name))
+
+    Enum.find_value(registrations, :ok, fn registration ->
+      group = Map.fetch!(groups, String.downcase(registration.metadata.name))
+
+      if length(group) > 1 do
+        name = hd(group).metadata.name
+        owners = Enum.map(group, & &1.owner)
+        {:error, error({:data_package_conflict, name, owners}, owners, name)}
+      end
+    end)
   end
 
   defp first_duplicate_key(registrations) do
