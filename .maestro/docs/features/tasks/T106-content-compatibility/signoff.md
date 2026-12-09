@@ -1,0 +1,13 @@
+# Sign-off: T106 Content compatibility
+**Feature:** T106 Content compatibility (#106)
+**Readiness:** Unverified
+
+| Id | Scenario | Mode | User-facing | QA | User | Note |
+|---|---|---|---|---|---|---|
+| S1 | A spell, item, or NPC described with neutral tags, targets, and versioned effect ids is translated by the Open Legend adapter into an intent `AlchemyCore.Ruleset.resolve/3` accepts, and the resulting content record and intent name no Open Legend module. | automated | n | Pass |  | QA run 20261209T234252-qa-069157 verified assertions; focused tests at 642e1c5: core 18/18, adapter 4/4 |
+| S2 | Content that cites an Open Legend attribute, boon, bane, or feat id and declares `:open_legend` compatibility is accepted by startup validation when the active ruleset is `:open_legend`. | automated | n | Pass |  | QA run 20261209T234252-qa-069157 verified assertions; focused tests at 642e1c5: core 18/18, adapter 4/4 |
+| S3 | The same Open Legend-declared content is rejected by startup validation when the active ruleset is a different registered ruleset, and the error names both the content id and the active ruleset key. | automated | n | Pass |  | QA run 20261209T234252-qa-069157 verified assertions; focused tests at 642e1c5: core 18/18, adapter 4/4 |
+| S4 | Content that cites ruleset-specific attribute, boon, bane, or feat ids but declares no ruleset compatibility fails startup validation, and the error names the content. | automated | n | Pass |  | QA run 20261209T234252-qa-069157 verified assertions; focused tests at 642e1c5: core 18/18, adapter 4/4 |
+| S5 | A plugin installed only because another plugin's manifest `requires` it is not selected as the active ruleset even though its registration key matches the configured key, unless it is itself the single `:rulesets` registration. | automated | n | Pass |  | QA run 20261209T234252-qa-069157 verified assertions; focused tests at 642e1c5: core 18/18, adapter 4/4 |
+| S6 | Validating content that names an unknown action or effect identifier, or whose content version does not match the active ruleset's `content_version/0`, returns an actionable error and the content is not marked active. | automated | n | Pass |  | QA run 20261209T234252-qa-069157 verified assertions; focused tests at 642e1c5: core 18/18, adapter 4/4 |
+| S7 | Validating content whose declared `:ruleset_id` does not match any loaded ruleset's `id/0` returns an actionable error naming the content id and the configured active ruleset key, mirroring S3 for a ruleset that was never selected rather than merely different. | automated | n | Pass |  | QA run 20261209T234252-qa-069157 verified assertions; focused tests at 642e1c5: core 18/18, adapter 4/4 |
