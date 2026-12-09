@@ -18,7 +18,7 @@ defmodule AlchemyAccounts.MixProject do
 
   def application do
     [
-      extra_applications: [:logger],
+      extra_applications: [:logger, :crypto],
       env: [plugin_manifest: AlchemyAccounts.Manifest]
     ]
   end
