@@ -1,5 +1,5 @@
 # QA Plan: Flaky TickScheduler unsubscribe test can exhaust virtual tick budget during reconciliation
-**Status:** Approved
+**Status:** Draft
 **Task:** T83 Flaky TickScheduler unsubscribe test (#83)
 **PRD:** GitHub issue #83@382fbb5
 
@@ -69,8 +69,8 @@ should be fixed by the same change and can close #73 alongside #83.
 | S7 | Run the whole `tick_scheduler_unsubscribe_test.exs` file repeatedly under full-suite-style parallel load (other test modules running concurrently), approximating the merge-queue retest conditions that originally surfaced the 1/20 failure. Expected: zero failures in this file across all runs. | AC4 | automated | n | 20 separate full-suite invocations of `mix test --max-cases 32` from the umbrella root, tallying only failures in `tick_scheduler_unsubscribe_test.exs`: `failures=0; for run in $(seq 1 20); do mix test --max-cases 32; rc=$?; if [ "$rc" -ne 0 ]; then failures=$((failures + 1)); printf 'run %s failed (exit %s)\n' "$run" "$rc"; fi; done; printf 'failed runs: %s/20\n' "$failures"` — a failure is only chargeable to this AC if it names `tick_scheduler_unsubscribe_test.exs`; failures in unrelated already-tracked flaky tests (e.g. #79 `connection_lifecycle_test.exs:6`, #58 `notifier_poll_fallback_test.exs:11`) do not count against this scenario. |
 | S8 | Run the full project test suite once, clean, after the fix lands. Expected: `mix test` exits `0` with no failures anywhere in the suite. | AC5 | automated | n | Whole suite — `mix test`, run from the umbrella root. |
 | S9 | Read `tick_until_delivered/3` (`tick_scheduler_bus_restart_test.exs:122-136`) and `tick_until_resumed/3` (`tick_scheduler_overrun_test.exs:275-302`) after the fix and confirm each one either (a) now synchronizes on the same deterministic recovery/reconcile-completion signal used for AC1, with no remaining fixed virtual-tick range or flat per-iteration `after 5_000` as its only bound, or (b) is explicitly left unchanged with a documented reason the AC1 mechanism does not apply to it and a follow-up ticket filed for #73's remaining scope. Expected: no helper left silently depending on a tick-count/timeout race while claiming to be fixed. | AC6 | manual | n | n/a — code read of `tick_scheduler_bus_restart_test.exs:122-136` and `tick_scheduler_overrun_test.exs:275-302`, diffed against `382fbb5`. |
-| S10 | Run "runtime systems are re-subscribed after EventBus.Subscriptions restarts" in a tight repeat loop. Expected: zero failures across every repetition. | AC6 | automated | n | `apps/alchemy_core/test/tick_scheduler_bus_restart_test.exs:15` — `mix test apps/alchemy_core/test/tick_scheduler_bus_restart_test.exs:15 --repeat-until-failure 500 --max-failures 1`, run from the umbrella root. |
-| S11 | Re-run the same bus-restart test under constrained BEAM scheduler availability. Expected: zero failures. | AC6 | automated | n | `apps/alchemy_core/test/tick_scheduler_bus_restart_test.exs:15` — `elixir --erl "+S 2:2" -S mix test apps/alchemy_core/test/tick_scheduler_bus_restart_test.exs:15 --repeat-until-failure 200 --max-failures 1`. |
+| S10 | Run "runtime systems are re-subscribed after EventBus.Subscriptions restarts" across 501 total runs in fresh VMs, 3 runs per VM (under the restart-intensity limit — see Risk areas). Expected: zero failures across every run. | AC6 | automated | n | `apps/alchemy_core/test/tick_scheduler_bus_restart_test.exs:15` — `failures=0; for i in $(seq 1 167); do mix test apps/alchemy_core/test/tick_scheduler_bus_restart_test.exs:15 --repeat-until-failure 2 --max-failures 1; rc=$?; if [ "$rc" -ne 0 ]; then failures=$((failures + 1)); printf 'vm %s failed (exit %s)\n' "$i" "$rc"; fi; done; printf 'failed vms: %s/167\n' "$failures"`, run from the umbrella root (167 VMs × 3 runs = 501 runs; a failure is any non-zero exit). |
+| S11 | Re-run the same bus-restart test under constrained BEAM scheduler availability, across 201 total runs in fresh VMs, 3 runs per VM. Expected: zero failures across every run. | AC6 | automated | n | `apps/alchemy_core/test/tick_scheduler_bus_restart_test.exs:15` — `failures=0; for i in $(seq 1 67); do elixir --erl "+S 2:2" -S mix test apps/alchemy_core/test/tick_scheduler_bus_restart_test.exs:15 --repeat-until-failure 2 --max-failures 1; rc=$?; if [ "$rc" -ne 0 ]; then failures=$((failures + 1)); printf 'vm %s failed (exit %s)\n' "$i" "$rc"; fi; done; printf 'failed vms: %s/67\n' "$failures"` (67 VMs × 3 runs = 201 runs; a failure is any non-zero exit). |
 | S12 | Run "an abnormal dispatch task exit cleans up the route before the system resumes" in a tight repeat loop. Expected: zero failures across every repetition. | AC6 | automated | n | `apps/alchemy_core/test/tick_scheduler_overrun_test.exs:171` — `mix test apps/alchemy_core/test/tick_scheduler_overrun_test.exs:171 --repeat-until-failure 500 --max-failures 1`, run from the umbrella root. |
 | S13 | Re-run the same dispatch-task-exit test under constrained BEAM scheduler availability. Expected: zero failures. | AC6 | automated | n | `apps/alchemy_core/test/tick_scheduler_overrun_test.exs:171` — `elixir --erl "+S 2:2" -S mix test apps/alchemy_core/test/tick_scheduler_overrun_test.exs:171 --repeat-until-failure 200 --max-failures 1`. |
 | S14 | Run "a failed route teardown keeps the system busy until a retried cleanup succeeds" in a tight repeat loop. Expected: zero failures across every repetition. | AC6 | automated | n | `apps/alchemy_core/test/tick_scheduler_overrun_test.exs:206` — `mix test apps/alchemy_core/test/tick_scheduler_overrun_test.exs:206 --repeat-until-failure 500 --max-failures 1`, run from the umbrella root. |
@@ -123,3 +123,18 @@ should be fixed by the same change and can close #73 alongside #83.
   same signal added for AC1 rather than adding a second, bespoke one —
   watch for an unnecessarily large diff to `tick_scheduler.ex` as a sign the
   fix has outgrown "test timing."
+- **S10/S11 cannot run as plain in-VM `--repeat-until-failure` loops — this
+  is a restart-intensity artifact, not a test or fix defect.** The bus-restart
+  test (`tick_scheduler_bus_restart_test.exs:15`) kills
+  `AlchemyCore.EventBus.Subscriptions` once per run. `AlchemyCore.EventBus`
+  is `:rest_for_one` with the default 3-restarts-in-5s intensity limit
+  (`event_bus.ex:135`), supervised itself under the `:one_for_one`
+  `AlchemyCore.Supervisor` (`application.ex:22`) at the same default limit.
+  In a single VM, repeating this test with `--repeat-until-failure N`
+  exhausts that limit and shuts the application down at exactly run 16,
+  observed every time on both the unfixed and fixed code — it is unrelated
+  to the race this task is fixing. A single full-suite run only kills
+  `Subscriptions` twice, so S8 and S16 are unaffected. S10/S11 instead run
+  the test in short bursts (`--repeat-until-failure 2`, i.e. 3 runs per VM,
+  under the limit) across many fresh VMs via an outer shell loop, so each
+  VM's restart budget resets before the next batch.
