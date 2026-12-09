@@ -138,6 +138,7 @@ defmodule AlchemyRuntime.AccountAuthReleaseTest do
     repo_config = Application.fetch_env!(:alchemy_core, Alchemy.Repo)
     refuse_remote!(repo_config)
     recreate_database!(repo_config, @database)
+    on_exit(fn -> drop_database!(repo_config, @database) end)
 
     env = [
       {"MIX_ENV", "prod"},
@@ -237,11 +238,25 @@ defmodule AlchemyRuntime.AccountAuthReleaseTest do
   end
 
   test "auth works through the shared repo", %{result: result} do
-    assert {:ok, _} = result.register
-    assert {:ok, _} = result.authenticate_ok
-    assert {:error, :invalid_credentials} = result.authenticate_bad
-    assert result.availability == :taken
+    # Results may hold an account, so failures name the outcome shape only.
+    assert match?({:ok, _}, result.register), "register: #{shape(result.register)}"
+
+    assert match?({:ok, _}, result.authenticate_ok),
+           "authenticate_ok: #{shape(result.authenticate_ok)}"
+
+    assert match?({:error, :invalid_credentials}, result.authenticate_bad),
+           "authenticate_bad: #{shape(result.authenticate_bad)}"
+
+    assert result.availability == :taken, "availability: #{shape(result.availability)}"
   end
+
+  defp shape({:error, {kind, module}}) when kind in [:raised, :caught],
+    do: "{:error, {#{inspect(kind)}, #{inspect(module)}}}"
+
+  defp shape({:error, reason}) when is_atom(reason), do: "{:error, #{inspect(reason)}}"
+  defp shape({:ok, _}), do: "{:ok, _}"
+  defp shape(value) when is_atom(value), do: inspect(value)
+  defp shape(_), do: "unexpected value (hidden)"
 
   defp application_modes do
     assert {:ok, [{:release, _name, _erts, apps}]} = :file.consult(String.to_charlist(@rel))
@@ -265,6 +280,19 @@ defmodule AlchemyRuntime.AccountAuthReleaseTest do
   end
 
   defp recreate_database!(config, database) do
+    with_maintenance_conn(config, fn conn ->
+      Postgrex.query!(conn, "DROP DATABASE IF EXISTS #{quote_ident(database)} WITH (FORCE)", [])
+      Postgrex.query!(conn, "CREATE DATABASE #{quote_ident(database)}", [])
+    end)
+  end
+
+  defp drop_database!(config, database) do
+    with_maintenance_conn(config, fn conn ->
+      Postgrex.query!(conn, "DROP DATABASE IF EXISTS #{quote_ident(database)} WITH (FORCE)", [])
+    end)
+  end
+
+  defp with_maintenance_conn(config, fun) do
     opts =
       config
       |> Keyword.take([:hostname, :port, :socket_dir, :username, :password])
@@ -273,8 +301,7 @@ defmodule AlchemyRuntime.AccountAuthReleaseTest do
     {:ok, conn} = Postgrex.start_link(opts)
 
     try do
-      Postgrex.query!(conn, "DROP DATABASE IF EXISTS #{quote_ident(database)} WITH (FORCE)", [])
-      Postgrex.query!(conn, "CREATE DATABASE #{quote_ident(database)}", [])
+      fun.(conn)
     after
       GenServer.stop(conn)
     end

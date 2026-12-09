@@ -3,7 +3,7 @@ defmodule AlchemyAccounts.MigrationTest do
 
   @insert """
   INSERT INTO accounts (id, name, email, password_hash, inserted_at)
-  VALUES ($1::uuid, $2, $3, $4, NOW())
+  VALUES (gen_random_uuid(), $1, $2, $3, NOW())
   """
 
   setup do
@@ -50,7 +50,7 @@ defmodule AlchemyAccounts.MigrationTest do
   end
 
   defp insert_account!(name, email) do
-    Alchemy.Repo.query!(@insert, [Ecto.UUID.generate(), name, email, "stored-hash"])
+    Alchemy.Repo.query!(@insert, [name, email, "stored-hash"])
   end
 
   defp account_count do

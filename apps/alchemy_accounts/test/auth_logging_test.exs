@@ -3,6 +3,7 @@ defmodule AlchemyAccounts.AuthLoggingTest do
   use ExUnit.Case, async: false
 
   import ExUnit.CaptureLog
+  import AlchemyAccounts.AccountFixtures, only: [assert_safe: 2, assert_safe: 3, call_safely: 2]
 
   alias AlchemyAccounts.AccountFixtures
 
@@ -25,41 +26,40 @@ defmodule AlchemyAccounts.AuthLoggingTest do
     unknown = "nobody_" <> String.slice(AccountFixtures.unique_name(), 1, 8)
     assert byte_size(password) in 8..128
     assert byte_size(dummy) in 8..128
-    assert String.contains?(unknown, "nobody_")
 
     log =
       capture_log([level: :debug], fn ->
-        assert {:ok, _} =
-                 register(%{name: AccountFixtures.unique_name(), password: password}, @peer)
+        assert_safe(
+          {:ok, _},
+          register(%{name: AccountFixtures.unique_name(), password: password}, @peer),
+          "register did not return {:ok, _}"
+        )
 
-        assert {:error, :invalid_credentials} = authenticate(unknown, dummy, @peer)
-        assert :available = availability(unknown, @peer)
+        assert_safe(
+          {:error, :invalid_credentials},
+          authenticate(unknown, dummy, @peer),
+          "unknown authenticate did not return :invalid_credentials"
+        )
+
+        assert_safe(:available, availability(unknown, @peer), "availability not :available")
       end)
 
-    assert log =~ "FROM \"accounts\""
-    assert log =~ "INSERT INTO \"accounts\""
-    assert log =~ unknown
-    refute_secret(log, dummy)
-    refute_secret(log, password)
+    # Secret checks come first. No assertion below prints the log.
+    refute String.contains?(log, dummy), "log contains the unknown-name password"
+    refute String.contains?(log, password), "log contains the registered password"
+
+    assert String.contains?(log, "FROM \"accounts\""), "log is missing the SELECT query"
+    assert String.contains?(log, "INSERT INTO \"accounts\""), "log is missing the INSERT query"
+    assert String.contains?(log, unknown), "log is missing the canonical unknown name"
   end
 
-  defp register(attrs, peer) do
-    apply(Module.concat([AlchemyAccounts, Auth]), :register, [attrs, peer])
-  end
+  defp register(attrs, peer), do: auth(:register, [attrs, peer])
+  defp authenticate(name, password, peer), do: auth(:authenticate, [name, password, peer])
+  defp availability(name, peer), do: auth(:availability, [name, peer])
 
-  defp authenticate(name, password, peer) do
-    apply(Module.concat([AlchemyAccounts, Auth]), :authenticate, [name, password, peer])
-  end
-
-  defp availability(name, peer) do
-    apply(Module.concat([AlchemyAccounts, Auth]), :availability, [name, peer])
-  end
-
-  defp refute_secret(text, secret) do
-    if String.contains?(text, secret) do
-      flunk("log contains a secret")
-    else
-      :ok
-    end
+  defp auth(fun, args) do
+    call_safely("Auth.#{fun}", fn ->
+      apply(Module.concat([AlchemyAccounts, Auth]), fun, args)
+    end)
   end
 end
