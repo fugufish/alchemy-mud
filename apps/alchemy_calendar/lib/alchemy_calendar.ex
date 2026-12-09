@@ -142,6 +142,12 @@ defmodule AlchemyCalendar do
   end
 
   @doc """
+  The current game time of `world_id`; see `AlchemyCalendar.WorldClock.now/1`.
+  """
+  @spec now(String.t()) :: {:ok, AlchemyCalendar.WorldClock.View.t()} | {:error, term()}
+  defdelegate now(world_id), to: AlchemyCalendar.WorldClock
+
+  @doc """
   Returns the hydrated revision, or `nil` when no row matches.
   """
   @spec get_revision(term(), term()) :: Definition.t() | nil
