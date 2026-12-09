@@ -102,6 +102,82 @@ defmodule AlchemyCore.Entity.Store do
     end
   end
 
+  @doc """
+  Sets `quarantined_at` on an unquarantined entity and advances its
+  `lock_version` in one atomic update. Returns `{:ok, :unchanged}` when the
+  row is already quarantined.
+  """
+  @spec set_quarantine(module(), String.t()) ::
+          {:ok, {:set, String.t() | nil} | :unchanged}
+          | {:error, :not_found | :conflict | {:db, Exception.t()}}
+  def set_quarantine(repo, id) do
+    update_quarantine(
+      repo,
+      id,
+      """
+      UPDATE entities SET quarantined_at = now(), lock_version = lock_version + 1
+      WHERE id = $1::text::uuid AND quarantined_at IS NULL
+      RETURNING parent_id::text
+      """,
+      :set
+    )
+  end
+
+  @doc """
+  Clears `quarantined_at` on a quarantined entity and advances its
+  `lock_version` in one atomic update. Returns `{:ok, :unchanged}` when the
+  row is not quarantined.
+  """
+  @spec clear_quarantine(module(), String.t()) ::
+          {:ok, {:cleared, String.t() | nil} | :unchanged}
+          | {:error, :not_found | :conflict | {:db, Exception.t()}}
+  def clear_quarantine(repo, id) do
+    update_quarantine(
+      repo,
+      id,
+      """
+      UPDATE entities SET quarantined_at = NULL, lock_version = lock_version + 1
+      WHERE id = $1::text::uuid AND quarantined_at IS NOT NULL
+      RETURNING parent_id::text
+      """,
+      :cleared
+    )
+  end
+
+  @quarantine_attempts 3
+
+  defp update_quarantine(repo, id, sql, transition) do
+    with {:ok, id} <- cast_id(id) do
+      update_quarantine(repo, id, sql, transition, @quarantine_attempts)
+    end
+  end
+
+  # A zero-row update means the row is missing, already in the target state,
+  # or was flipped back between the update and this re-read; only the second
+  # is `:unchanged`, and the last is retried.
+  defp update_quarantine(repo, id, sql, transition, attempts) do
+    case repo.query(sql, [id]) do
+      {:ok, %{rows: [[parent_id]]}} ->
+        {:ok, {transition, parent_id}}
+
+      {:ok, %{rows: []}} ->
+        case load_entity(repo, id) do
+          {:ok, %Snapshot{quarantined_at: at}} ->
+            cond do
+              transition == :set == (at != nil) -> {:ok, :unchanged}
+              attempts > 1 -> update_quarantine(repo, id, sql, transition, attempts - 1)
+              true -> {:error, :conflict}
+            end
+
+          error ->
+            error
+        end
+
+      {:error, error} ->
+        {:error, {:db, error}}
+    end
+  end
+
   defp cast_id(id) do
     case Ecto.UUID.cast(id) do
       {:ok, canonical} -> {:ok, canonical}

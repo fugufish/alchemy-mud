@@ -51,9 +51,10 @@ defmodule AlchemyCore.EntityWorldOfflineTest do
                    name: nil
                  )
 
-        on_exit(fn ->
-          if Process.alive?(boot), do: GenServer.stop(boot)
-        end)
+        # Unlinked so the test process's :shutdown exit cannot kill it while
+        # cleanup is stopping it; cleanup alone stops it.
+        Process.unlink(boot)
+        on_exit(fn -> stop_boot_loader(boot) end)
 
         assert Process.alive?(boot)
         assert_one_offline(world.id)
@@ -65,12 +66,35 @@ defmodule AlchemyCore.EntityWorldOfflineTest do
     assert EntitySupervisor.whereis(world.id) == nil
   end
 
+  defp stop_boot_loader(boot) do
+    ref = Process.monitor(boot)
+
+    try do
+      GenServer.stop(boot)
+    catch
+      :exit, _already_gone -> :ok
+    end
+
+    receive do
+      {:DOWN, ^ref, :process, ^boot, _reason} -> :ok
+    after
+      5_000 -> flunk("BootLoader #{inspect(boot)} did not stop")
+    end
+  end
+
+  # Matches only this world's event, so another BootLoader's alert cannot
+  # satisfy or break the assertion.
   defp assert_one_offline(entity_id) do
-    {measurements, meta} = H.await_telemetry([:alchemy, :entity, :world, :offline])
-    assert measurements == %{count: 1}
-    assert meta.entity_id == entity_id
-    assert meta.severity == :critical
-    assert Map.has_key?(meta, :reason)
+    receive do
+      {:entity_telemetry, [:alchemy, :entity, :world, :offline], measurements,
+       %{entity_id: ^entity_id} = meta} ->
+        assert measurements == %{count: 1}
+        assert meta.entity_id == entity_id
+        assert meta.severity == :critical
+        assert Map.has_key?(meta, :reason)
+    after
+      5_000 -> flunk("timed out waiting for [:alchemy, :entity, :world, :offline]")
+    end
 
     refute_receive {:entity_telemetry, [:alchemy, :entity, :world, :offline], _,
                     %{entity_id: ^entity_id}},

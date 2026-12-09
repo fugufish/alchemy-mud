@@ -1,11 +1,23 @@
 defmodule AlchemyCore.Entity.BootLoader do
-  @moduledoc "Attaches the configured saved world after plugin registrations are installed."
+  @moduledoc """
+  Attaches the configured saved world after plugin registrations are installed.
+
+  It monitors every world it loads and emits one
+  `[:alchemy, :entity, :world, :offline]` event, with severity `:critical`,
+  when the world Branch gives up, when a first attach fails, or when
+  EntitySupervisor goes down with the world. An intentional detach emits
+  nothing. A lost world is not reattached automatically.
+  """
 
   use GenServer
+
+  require Logger
 
   alias AlchemyCore.Entity.Store
   alias AlchemyCore.EntitySupervisor
   alias AlchemyCore.PluginRegistry
+
+  @registry AlchemyCore.Registry
 
   def start_link(opts) do
     opts = Keyword.merge(Application.get_env(:alchemy_core, __MODULE__, []), opts)
@@ -15,8 +27,22 @@ defmodule AlchemyCore.Entity.BootLoader do
   def load(world_id, opts \\ []),
     do: GenServer.call(__MODULE__, {:load, world_id, opts}, :infinity)
 
+  @doc false
+  # Called by `EntitySupervisor.detach/1` before it stops a root Branch, so
+  # each BootLoader monitoring that world treats the coming `:shutdown` as
+  # intentional. A send per watcher; a no-op when none is running.
+  @spec notify_detached(term()) :: :ok
+  def notify_detached(entity_id) do
+    spec = [{{{__MODULE__, :_}, :"$1", :"$2"}, [{:==, :"$2", {:const, entity_id}}], [:"$1"]}]
+
+    for pid <- Registry.select(@registry, spec), do: send(pid, {:detached, entity_id})
+    :ok
+  end
+
   @impl true
   def init(opts) do
+    {:ok, _owner} = Registry.register(@registry, {__MODULE__, self()}, nil)
+
     state = %{
       world_id: Keyword.get(opts, :world_id),
       repo: Keyword.get(opts, :repo, Alchemy.Repo),
@@ -38,7 +64,7 @@ defmodule AlchemyCore.Entity.BootLoader do
   @impl true
   def handle_call({:load, id, opts}, _from, state) do
     case state.monitored do
-      {other, _, _} when other != id ->
+      %{id: other} when other != id ->
         {:reply, {:error, {:already_monitoring, other}}, state}
 
       _ ->
@@ -50,28 +76,116 @@ defmodule AlchemyCore.Entity.BootLoader do
   end
 
   @impl true
-  def handle_info({:DOWN, ref, :process, pid, _reason}, %{monitored: {_, pid, ref}} = state) do
-    {:noreply, %{state | monitored: nil}}
+  def handle_info({:detached, id}, %{monitored: %{id: id} = monitored} = state) do
+    {:noreply, %{state | monitored: %{monitored | detaching: true}}}
+  end
+
+  def handle_info(
+        {:DOWN, ref, :process, pid, reason},
+        %{monitored: %{branch: pid, ref: ref}} = state
+      ) do
+    case {reason, state.monitored.detaching} do
+      {:shutdown, true} ->
+        {:noreply, unmonitor(state)}
+
+      {{:shutdown, :max_restarts}, _detaching} ->
+        offline(state, :max_restarts)
+
+      _other ->
+        offline(state, reason)
+    end
+  end
+
+  def handle_info(
+        {:DOWN, ref, :process, pid, reason},
+        %{monitored: %{supervisor: pid, supervisor_ref: ref}} = state
+      ) do
+    offline(state, {:entity_supervisor_down, reason})
   end
 
   def handle_info(_message, state), do: {:noreply, state}
 
+  defp offline(%{monitored: monitored} = state, reason) do
+    Logger.critical("world #{monitored.id} is offline: #{inspect(reason)}")
+    emit_offline(monitored.id, reason)
+    {:noreply, unmonitor(state)}
+  end
+
+  defp unmonitor(%{monitored: nil} = state), do: state
+
+  defp unmonitor(%{monitored: monitored} = state) do
+    Process.demonitor(monitored.ref, [:flush])
+    Process.demonitor(monitored.supervisor_ref, [:flush])
+    Registry.update_value(@registry, {__MODULE__, self()}, fn _ -> nil end)
+    %{state | monitored: nil}
+  end
+
+  defp emit_offline(id, reason) do
+    :telemetry.execute([:alchemy, :entity, :world, :offline], %{count: 1}, %{
+      entity_id: id,
+      severity: :critical,
+      reason: reason
+    })
+  end
+
+  # A world already attached at the root is returned before any DB read, so a
+  # redundant load cannot report a live world offline.
   defp load_world(id, repo, registry, state) do
+    result =
+      case live_root(id) do
+        nil -> do_load_world(id, repo, registry)
+        branch -> {:ok, branch}
+      end
+
+    case result do
+      {:ok, branch} ->
+        {{:ok, branch}, monitor_world(state, id, branch)}
+
+      {:error, reason} ->
+        if live_root(id) == nil do
+          Logger.critical("world #{id} failed to attach: #{inspect(reason)}")
+          emit_offline(id, reason)
+        end
+
+        {{:error, reason}, state}
+    end
+  end
+
+  defp live_root(id) do
+    case Registry.lookup(@registry, {AlchemyCore.Entity.Branch, id}) do
+      [{pid, %{parent: nil}}] -> pid
+      _ -> nil
+    end
+  end
+
+  defp monitor_world(%{monitored: %{id: id, branch: branch}} = state, id, branch), do: state
+
+  defp monitor_world(state, id, branch) do
+    state = unmonitor(state)
+    supervisor = Process.whereis(EntitySupervisor)
+    Registry.update_value(@registry, {__MODULE__, self()}, fn _ -> id end)
+
+    monitored = %{
+      id: id,
+      branch: branch,
+      ref: Process.monitor(branch),
+      supervisor: supervisor,
+      supervisor_ref: Process.monitor(supervisor),
+      detaching: false
+    }
+
+    %{state | monitored: monitored}
+  end
+
+  defp do_load_world(id, repo, registry) do
     with {:ok, row} <- preflight(repo, id),
          true <- row.quarantined_at == nil,
          {:ok, registration} <- resolve_type(registry, row),
-         {:ok, snapshot} <- load_snapshot(repo, registry, id),
-         {:ok, branch} <- attach(id, registration, snapshot, repo, registry) do
-      monitored =
-        case state.monitored do
-          {^id, ^branch, ref} -> {id, branch, ref}
-          _ -> {id, branch, Process.monitor(branch)}
-        end
-
-      {{:ok, branch}, %{state | monitored: monitored}}
+         {:ok, snapshot} <- load_snapshot(repo, registry, id) do
+      attach(id, registration, snapshot, repo, registry)
     else
       false ->
-        {{:error, :quarantined}, state}
+        {:error, :quarantined}
 
       {:unknown_type, row} ->
         :telemetry.execute([:alchemy, :entity, :unknown_type], %{count: 1}, %{
@@ -81,10 +195,10 @@ defmodule AlchemyCore.Entity.BootLoader do
           type: row.type
         })
 
-        {{:error, :unknown_type}, state}
+        {:error, :unknown_type}
 
       {:error, reason} ->
-        {{:error, reason}, state}
+        {:error, reason}
     end
   end
 
@@ -121,26 +235,27 @@ defmodule AlchemyCore.Entity.BootLoader do
   end
 
   defp attach(id, registration, snapshot, repo, registry) do
-    case Registry.lookup(AlchemyCore.Registry, {AlchemyCore.Entity.Branch, id}) do
-      [{pid, %{parent: nil}}] ->
-        {:ok, pid}
+    {max_restarts, max_seconds} = registration.metadata.restart
 
-      _ ->
-        {max_restarts, max_seconds} = registration.metadata.restart
+    case EntitySupervisor.attach(
+           id,
+           registration.module,
+           %{id: id, type: registration.key, components: snapshot.components, parent: nil},
+           durable: true,
+           repo: repo,
+           registry: registry,
+           origin: :stored,
+           snapshot: snapshot,
+           container: registration.metadata.container,
+           max_restarts: max_restarts,
+           max_seconds: max_seconds
+         ) do
+      {:error, {:already_attached, ^id}} = error ->
+        # Attached by another caller since the first lookup.
+        if branch = live_root(id), do: {:ok, branch}, else: error
 
-        EntitySupervisor.attach(
-          id,
-          registration.module,
-          %{id: id, type: registration.key, components: snapshot.components, parent: nil},
-          durable: true,
-          repo: repo,
-          registry: registry,
-          origin: :stored,
-          snapshot: snapshot,
-          container: registration.metadata.container,
-          max_restarts: max_restarts,
-          max_seconds: max_seconds
-        )
+      result ->
+        result
     end
   end
 end

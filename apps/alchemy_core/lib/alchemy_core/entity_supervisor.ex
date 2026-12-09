@@ -148,6 +148,7 @@ defmodule AlchemyCore.EntitySupervisor do
         {:error, :not_found}
 
       {pid, %{parent: nil}} ->
+        AlchemyCore.Entity.BootLoader.notify_detached(entity_id)
         DynamicSupervisor.terminate_child(__MODULE__, pid)
 
       {_pid, %{parent: parent_id}} ->
