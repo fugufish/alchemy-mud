@@ -21,6 +21,8 @@ defmodule Alchemy.Dice.Trace do
   `to_map/1` gives a JSON-safe form for persistence.
   """
 
+  alias Alchemy.JsonSafe
+
   @enforce_keys [
     :ruleset_version,
     :action_id,
@@ -79,26 +81,6 @@ defmodule Alchemy.Dice.Trace do
     trace
     |> Map.from_struct()
     |> Map.put(:rng, rng)
-    |> json_safe()
+    |> JsonSafe.encode()
   end
-
-  defp json_safe(value) when value in [nil, true, false], do: value
-  defp json_safe(value) when is_atom(value), do: Atom.to_string(value)
-  defp json_safe(value) when is_tuple(value), do: value |> Tuple.to_list() |> json_safe()
-  defp json_safe(value) when is_list(value), do: Enum.map(value, &json_safe/1)
-  defp json_safe(%_{} = value), do: value |> Map.from_struct() |> json_safe()
-
-  defp json_safe(value) when is_map(value),
-    do: Map.new(value, fn {key, inner} -> {json_key(key), json_safe(inner)} end)
-
-  defp json_safe(value) when is_binary(value) do
-    if String.valid?(value), do: value, else: Base.encode16(value, case: :lower)
-  end
-
-  defp json_safe(value) when is_number(value), do: value
-  defp json_safe(value), do: inspect(value)
-
-  defp json_key(key) when is_binary(key), do: key
-  defp json_key(key) when is_atom(key), do: Atom.to_string(key)
-  defp json_key(key), do: inspect(key)
 end

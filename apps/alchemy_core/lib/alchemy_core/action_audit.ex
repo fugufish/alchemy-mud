@@ -23,6 +23,8 @@ defmodule AlchemyCore.ActionAudit do
 
   import Ecto.Query
 
+  alias Alchemy.JsonSafe
+
   @primary_key {:id, :binary_id, autogenerate: true}
 
   schema "action_audits" do
@@ -215,31 +217,7 @@ defmodule AlchemyCore.ActionAudit do
   such as pids and functions are inspected.
   """
   @spec json_safe(term()) :: term()
-  def json_safe(term) when term in [nil, true, false], do: term
-  def json_safe(term) when is_atom(term), do: Atom.to_string(term)
-  def json_safe(term) when is_number(term), do: term
-
-  def json_safe(term) when is_binary(term) do
-    if String.valid?(term), do: term, else: Base.encode16(term, case: :lower)
-  end
-
-  def json_safe(term) when is_tuple(term), do: term |> Tuple.to_list() |> json_safe()
-  def json_safe(term) when is_list(term), do: Enum.map(term, &json_safe/1)
-  def json_safe(%_{} = struct), do: struct |> Map.from_struct() |> json_safe()
-
-  def json_safe(term) when is_map(term) do
-    Map.new(term, fn {key, value} -> {json_key(key), json_safe(value)} end)
-  end
-
-  def json_safe(term), do: inspect(term)
-
-  defp json_key(key) do
-    case json_safe(key) do
-      string when is_binary(string) -> string
-      other when is_integer(other) or is_float(other) -> to_string(other)
-      other -> inspect(other)
-    end
-  end
+  defdelegate json_safe(term), to: JsonSafe, as: :encode
 
   @doc "Encodes `term` for a binary term column."
   @spec encode_term(term()) :: binary()

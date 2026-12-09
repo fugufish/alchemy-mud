@@ -59,4 +59,28 @@ defmodule AlchemyCore.RollAuditApplyTest do
 
     assert RollFixtures.entity_view(id).applications == 1
   end
+
+  test "malformed intents fail before resolve, audit, or dispatch" do
+    intent = RollFixtures.intent("actor-id")
+
+    for {invalid, field} <- [
+          {Map.delete(intent, :ruleset_id), :ruleset_id},
+          {Map.delete(intent, :ruleset_version), :ruleset_version},
+          {Map.delete(intent, :content_version), :content_version},
+          {Map.delete(intent, :action), :action},
+          {put_in(intent.action, %{version: 1}), :action},
+          {put_in(intent.action, %{id: :strike}), :action}
+        ] do
+      key = RollFixtures.idempotency_key()
+
+      assert {:error, %{reason: :invalid_options, detail: {:intent, ^field}}} =
+               RollFixtures.perform(invalid, RollFixtures.snapshot(:invalid_intent), key,
+                 seed: RollFixtures.fixed_seed()
+               )
+
+      refute_receive {:roll_fixture_resolve, _, _, _}
+      refute_receive {:applied, ^key}
+      assert RollFixtures.count_audits(key) == 0
+    end
+  end
 end

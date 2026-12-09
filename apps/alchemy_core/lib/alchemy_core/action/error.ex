@@ -2,8 +2,9 @@ defmodule AlchemyCore.Action.Error do
   @moduledoc """
   Failure from the audited action pipeline.
 
-  `:invalid_options` rejects input before resolution, or reports an unknown
-  idempotency key with `detail: :not_found` from `apply/2` and `replay/2`.
+  `:invalid_options` rejects input before resolution; malformed intent fields
+  use `detail: {:intent, field}`. It also reports an unknown idempotency key
+  with `detail: :not_found` from `apply/2` and `replay/2`.
   `:resolve_failed` leaves no audit row. `:audit_insert_failed` and
   `:audit_update_failed` mean the
   audit write failed. `:dispatch_failed` leaves a recorded, unapplied attempt;

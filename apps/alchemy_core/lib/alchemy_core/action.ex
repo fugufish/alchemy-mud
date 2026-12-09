@@ -8,6 +8,9 @@ defmodule AlchemyCore.Action do
   for reconciliation, because the entity may already have handled it.
   A concurrent call with the same idempotency key while the first dispatch is
   still in progress returns `:needs_reconciliation` and does not apply again.
+  If two `perform/3` calls race to insert the same key, the insert loser can
+  dispatch the winner's stored resolution; the winner then gets
+  `:needs_reconciliation`. The action is never applied twice.
   An unknown idempotency key returns `:invalid_options` with `detail: :not_found`
   from both `apply/2` and `replay/2`.
   """
@@ -161,6 +164,7 @@ defmodule AlchemyCore.Action do
 
   defp validate_options(intent, opts) do
     key = Keyword.get(opts, :idempotency_key)
+    intent_field = if is_map(intent), do: invalid_intent_field(intent)
 
     cond do
       not is_binary(key) or byte_size(key) == 0 ->
@@ -172,16 +176,47 @@ defmodule AlchemyCore.Action do
       Keyword.has_key?(opts, :seed) ->
         case Rng.validate_seed(opts[:seed]) do
           :ok ->
-            :ok
+            validate_intent_field(key, intent, intent_field)
 
           {:error, reason} ->
             error(:invalid_options, key, nil, stringify(intent.actor), {:seed, reason})
         end
 
       true ->
-        :ok
+        validate_intent_field(key, intent, intent_field)
     end
   end
+
+  defp validate_intent_field(_key, _intent, nil), do: :ok
+
+  defp validate_intent_field(key, intent, field),
+    do: error(:invalid_options, key, nil, stringify(intent.actor), {:intent, field})
+
+  defp invalid_intent_field(intent) do
+    cond do
+      not is_atom(Map.get(intent, :ruleset_id)) or is_nil(Map.get(intent, :ruleset_id)) ->
+        :ruleset_id
+
+      not positive_integer?(Map.get(intent, :ruleset_version)) ->
+        :ruleset_version
+
+      not positive_integer?(Map.get(intent, :content_version)) ->
+        :content_version
+
+      not valid_action?(Map.get(intent, :action)) ->
+        :action
+
+      true ->
+        nil
+    end
+  end
+
+  defp valid_action?(%{id: id, version: version}) do
+    is_atom(id) and not is_nil(id) and positive_integer?(version)
+  end
+
+  defp valid_action?(_), do: false
+  defp positive_integer?(value), do: is_integer(value) and value > 0
 
   defp audit_attrs(intent, snapshot, opts, key, action_id, actor_id, rng, resolution) do
     %{
