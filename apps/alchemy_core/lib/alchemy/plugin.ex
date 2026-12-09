@@ -16,10 +16,11 @@ defmodule Alchemy.Plugin do
 
   Supported registration types are `:protocol_handlers`, `:entity_types`,
   `:components`, `:commands`, `:rulesets`, `:event_handlers`, and
-  `:scheduled_systems` (`Alchemy.Plugin.Registration.types/0`). Commands
-  include aliases and event handlers include subscriptions. Command aliases
-  and other metadata are stored on the registration's `metadata` and are not
-  executed here.
+  `:scheduled_systems` (`Alchemy.Plugin.Registration.types/0`). Event
+  handlers include subscriptions. A `:commands` module uses
+  `Alchemy.Command`; its metadata is stored on the registration and is not
+  parsed or executed here. Legacy command entries may still store aliases
+  in `metadata`.
 
   `:entity_types` registrations are validated at startup. The key is exactly
   `{owner, name}`: `name` is a non-nil atom and `owner` equals the manifest
@@ -51,9 +52,37 @@ defmodule Alchemy.Plugin do
   documented in `Alchemy.Plugin.Registration`. An invalid event handler
   stops startup.
 
-  There is no replacement policy. Duplicate plugin IDs, duplicate
-  `{type, key}` registrations, and two `:event_handlers` registrations that
-  share a non-nil `exclusive` term are startup errors, never last-wins.
+  `:commands` verb resolution runs at startup, before any listener opens.
+  `Alchemy.Command.registrations/2` stores exactly `%{verbs: verbs, syntax:
+  syntax, overrides: overrides, variant: variant}`. The loader also accepts
+  compatible direct registrations: omitted `:syntax` and `:overrides`
+  default to `nil`, omitted `:variant` defaults to `false`, and extra keys
+  are ignored. `verbs` is a non-empty list of non-empty strings with no
+  whitespace. `syntax` is a string or `nil`. `overrides` is `nil` or
+  `{owner, name}`. `variant` is a boolean. Two commands that claim the same
+  verb fail with `{:verb_conflict, verb, claimants}` unless one command's
+  `overrides` names every other claimant and its plugin directly `requires`
+  each of those owners. A mix of variant and ordinary claimants still
+  conflicts, even with an override. Runtime application env
+  `:alchemy_runtime`, `:command_overrides` is a map of verb strings to
+  `{owner, name}` and may select a claimant that is still in conflict. A
+  runtime choice that contradicts a valid command-level override fails with
+  `{:command_override_conflict, verb, detail}`. A malformed command
+  registration fails with `{:invalid_command, detail}`. A malformed runtime
+  override, or a target that is missing or does not claim the verb, fails
+  with `{:invalid_command_override, detail}`. Claimants may share a verb
+  when every one sets `variant: true`; they stay in plugin dependency order
+  and must not also set `overrides`. Mixing variant and ordinary claimants
+  is `{:verb_conflict, verb, claimants}`, even with an override. Load order
+  never selects a winner, and there is no last-loaded-wins or numeric
+  priority. Entries without
+  `:verbs` are legacy and add no verb rows. `Alchemy.Plugin.Registration`
+  records the same contract.
+
+  Duplicate plugin IDs and duplicate `{type, key}` registrations are
+  startup errors. So are two `:event_handlers` registrations that share a
+  non-nil `exclusive` term. An override does not change the command key
+  `{owner, name}`, and it does not replace the duplicate-key failure.
   """
 
   @contract_version 2

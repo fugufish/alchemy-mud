@@ -4,8 +4,9 @@ defmodule Alchemy.Plugin.Registration do
 
   The seven supported `type` atoms are `:protocol_handlers`, `:entity_types`,
   `:components`, `:commands`, `:rulesets`, `:event_handlers`, and
-  `:scheduled_systems`. Commands include aliases, which are stored in
-  `metadata` and are not executed by the registry or by this struct.
+  `:scheduled_systems`. A `:commands` entry declared with `Alchemy.Command`
+  stores verb metadata. The registry does not parse or execute it. Legacy
+  command entries may still store aliases in `metadata`.
 
   `owner` must match the declaring manifest's plugin ID. `module` is the
   implementation module. `contract_version` is the core contract version this
@@ -119,10 +120,64 @@ defmodule Alchemy.Plugin.Registration do
   `{type, key}` path (`{:duplicate_key, :components}`), naming both owners
   and the key. There is no second duplicate check for components.
 
-  There is no replacement policy. A duplicate `{type, key}` is a startup
-  error, never last-wins, and so are two `:event_handlers` registrations that
-  share a non-nil `:exclusive` term
-  (`{:duplicate_exclusive_key, :event_handlers}`).
+  ## Commands
+
+  `:commands` names a module that uses `Alchemy.Command`. The key is exactly
+  `{owner, name}`: `name` is a non-nil atom and `owner` equals the manifest
+  ID. `Alchemy.Command.registrations/2` builds these entries.
+  `contract_version` is `Alchemy.Plugin.contract_version/0`. The module
+  supplies `run/2`. Core does not parse input, expand aliases, evaluate
+  guards, or call `run/2` from this registration.
+
+  `Alchemy.Command.registrations/2` emits `metadata` as exactly this
+  four-field map:
+
+    * `:verbs` - a non-empty list of unique non-empty strings with no
+      whitespace. Matching is exact. `"l"` matches only when it is listed.
+      `"lo"` does not gain a prefix meaning.
+    * `:syntax` - a string or `nil`.
+    * `:overrides` - `nil`, or `{owner, name}` of another command. An
+      override does not change the registration key.
+    * `:variant` - a boolean. A variant must not also set `:overrides`.
+
+  The loader accepts compatible direct registrations as well. Omitted
+  `:syntax` and `:overrides` default to `nil`, and omitted `:variant`
+  defaults to `false`. Extra keys are ignored.
+
+  A registration without `:verbs` is a legacy entry. It stays addressable
+  under `:commands` and contributes no verb-table row.
+
+  The verb table is built at startup, before any listener opens. Load order
+  never selects a winner, and there is no numeric priority. A duplicate
+  `{type, key}` still fails before verb resolution.
+
+  When two or more commands claim the same verb:
+
+    * the startup error is `{:verb_conflict, verb, claimants}`
+    * unless one command's `:overrides` names every other claimant and its
+      plugin directly `requires` each of those owners, in which case that
+      command wins. A mix of `variant: true` and ordinary claimants still
+      conflicts, even with an override.
+    * or runtime config `:command_overrides` under `:alchemy_runtime`, a map
+      of verb strings to `{owner, name}`, selects a claimant of that verb
+
+  A runtime entry that names a different claimant from a valid
+  command-level winner fails with `{:command_override_conflict, verb, detail}`.
+  A wrong-owner key or malformed command metadata fails with
+  `{:invalid_command, detail}`. Malformed runtime config, or a target that
+  is absent or does not claim the verb, fails with
+  `{:invalid_command_override, detail}`.
+
+  Commands may share a verb when every claimant sets `variant: true`. The
+  verb table keeps them in plugin dependency order, including the loader's
+  configured-order tie-break among unrelated plugins. A mix of
+  `variant: true` and ordinary claimants conflicts with
+  `{:verb_conflict, verb, claimants}`, even with an override.
+
+  A duplicate `{type, key}` is a startup error, and so are two
+  `:event_handlers` registrations that share a non-nil `:exclusive` term
+  (`{:duplicate_exclusive_key, :event_handlers}`). Verb overrides never
+  replace that duplicate-key failure.
   """
 
   @types [
