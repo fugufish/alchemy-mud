@@ -89,6 +89,7 @@ defmodule AlchemyCore.Ruleset do
 
     with {:ok, action} <- fetch_descriptor(intent, :action, registration),
          {:ok, effects} <- fetch_effects(intent, registration),
+         :ok <- check_ruleset_id(intent, module.id(), registration),
          :ok <- check_version(intent, :ruleset_version, module.version(), registration),
          :ok <- check_version(intent, :content_version, module.content_version(), registration),
          :ok <- check_known(action, module.action_kinds(), :unknown_action, registration) do
@@ -125,6 +126,24 @@ defmodule AlchemyCore.Ruleset do
 
       :error ->
         error(registration, reason: :invalid_intent, field: :effects, detail: :missing)
+    end
+  end
+
+  defp check_ruleset_id(intent, expected, registration) do
+    case Map.fetch(intent, :ruleset_id) do
+      {:ok, ^expected} ->
+        :ok
+
+      {:ok, actual} ->
+        error(registration,
+          reason: :ruleset_mismatch,
+          field: :ruleset_id,
+          expected: expected,
+          actual: actual
+        )
+
+      :error ->
+        error(registration, reason: :invalid_intent, field: :ruleset_id, detail: :missing)
     end
   end
 

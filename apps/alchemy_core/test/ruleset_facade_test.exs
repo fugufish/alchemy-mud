@@ -198,6 +198,18 @@ defmodule AlchemyCore.RulesetFacadeTest do
          assert e.version == 1
          assert Exception.message(e) =~ "stub_unknown_effect"
        end},
+      {:invalid_intent, Map.delete(intent(), :ruleset_id),
+       fn e ->
+         assert e.field == :ruleset_id
+         assert Exception.message(e) =~ "ruleset_id"
+       end},
+      {:ruleset_mismatch, %{intent() | ruleset_id: :other_rules},
+       fn e ->
+         assert e.expected == :open_legend
+         assert e.actual == :other_rules
+         assert Exception.message(e) =~ "other_rules"
+         assert Exception.message(e) =~ "open_legend"
+       end},
       {:ruleset_version_mismatch, %{intent() | ruleset_version: @stub_version + 1},
        fn e ->
          assert e.expected == @stub_version

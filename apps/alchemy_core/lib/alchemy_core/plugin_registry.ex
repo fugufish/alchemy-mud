@@ -13,6 +13,8 @@ defmodule AlchemyCore.PluginRegistry do
   declares those entries from `manifest/0`. This module does not execute
   registration `metadata`; `AlchemyCore.EventBus` executes `:event_handlers`
   registrations. `all/1` and `all/2` list every registration of one type.
+  The table also holds internal `{{:__active__, role}, registration}` entries,
+  written at startup by `AlchemyCore.RulesetSelection` and read via `active/1`.
 
   There is no replacement policy in v1. Duplicate `{type, key}` entries are
   rejected before installation. Lookup does not overwrite an entry or choose

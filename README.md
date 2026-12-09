@@ -772,6 +772,41 @@ duplicate plugin IDs or `{type, key}` entries, and contract mismatches stop
 startup. Plugin child workers run under a per-plugin supervisor; exhausting
 that supervisor's restart limit stops the plugin subtree without stopping core.
 
+### Rulesets
+
+A game plugin registers its ruleset module with type `:rulesets` and a key
+matching the configured ruleset. The module implements `Alchemy.Ruleset`:
+
+```elixir
+%Alchemy.Plugin.Registration{
+  type: :rulesets,
+  key: :my_ruleset,
+  owner: :my_game,
+  module: MyGame.Ruleset,
+  contract_version: Alchemy.Plugin.contract_version(),
+  metadata: %{}
+}
+```
+
+Configure ruleset selection in `config/config.exs`:
+
+```elixir
+config :alchemy_runtime, :game_features_enabled, false
+config :alchemy_runtime, :ruleset, :open_legend
+```
+
+The defaults are `false` for `:game_features_enabled` and `:open_legend` for
+`:ruleset`. Selection runs during plugin-supervisor startup, before the
+listener starts. More than one `:rulesets` registration always stops boot.
+With game features enabled, boot also fails if no ruleset is registered or
+the single registration's key does not match `:ruleset`.
+
+Call `AlchemyCore.Ruleset` for creation steps, character validation, derived
+values, and intent resolution. The facade is pure: `resolve/3` returns
+component change requests and events without applying or emitting them. The
+calling entity handler is responsible for applying the returned requests;
+that integration is not implemented yet.
+
 ### Web health endpoint
 
 The `:alchemy_web` plugin serves an unauthenticated `GET /health` endpoint.

@@ -9,6 +9,7 @@ defmodule Alchemy.Ruleset.Error do
     * `:invalid_intent` - `field` of the intent is absent or malformed.
     * `:unknown_action` / `:unknown_effect` - `id` at `version` is not
       declared by the active ruleset.
+    * `:ruleset_mismatch` - intent `ruleset_id` `actual` is not `expected`.
     * `:ruleset_version_mismatch` / `:content_version_mismatch` - the
       caller supplied `actual`; the active ruleset declares `expected`.
     * `:invalid_resolution` - the ruleset returned a malformed result.
@@ -52,6 +53,9 @@ defmodule Alchemy.Ruleset.Error do
 
   defp describe(%{reason: :unknown_effect, id: id, version: version}),
     do: "unknown effect #{inspect(id)} at version #{inspect(version)}"
+
+  defp describe(%{reason: :ruleset_mismatch, expected: expected, actual: actual}),
+    do: "ruleset_id #{inspect(actual)} does not match active ruleset #{inspect(expected)}"
 
   defp describe(%{reason: :ruleset_version_mismatch, expected: expected, actual: actual}),
     do: "ruleset_version #{inspect(actual)} does not match active version #{inspect(expected)}"

@@ -23,6 +23,9 @@ defmodule AlchemyRuntime do
   Returns whether game features are enabled.
 
   Missing config, and any value other than `true`, is `false`.
+  `AlchemyCore.RulesetSelection` reads the same key with the same default
+  directly, because `alchemy_core` cannot depend on `alchemy_runtime`; keep
+  the two in step.
   """
   @spec game_features_enabled?() :: boolean()
   def game_features_enabled? do
@@ -32,7 +35,9 @@ defmodule AlchemyRuntime do
   @doc """
   Returns the ruleset registration key selected at boot.
 
-  Missing config is `:open_legend`.
+  Missing config is `:open_legend`. `AlchemyCore.RulesetSelection` reads the
+  same key with the same default directly, because `alchemy_core` cannot
+  depend on `alchemy_runtime`; keep the two in step.
   """
   @spec ruleset() :: atom()
   def ruleset, do: Application.get_env(:alchemy_runtime, :ruleset, @default_ruleset)
