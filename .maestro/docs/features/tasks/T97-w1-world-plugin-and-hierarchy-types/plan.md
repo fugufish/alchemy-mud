@@ -1,5 +1,5 @@
 # Plan: W1 — World plugin and hierarchy types
-**Status:** Draft
+**Status:** Approved
 **Task:** T97 W1 — World plugin and hierarchy types (#97)
 **PRD:** #23 architecture proposal comment 7559988627, sections 1 and 7@2dc05ff
 **User-visible:** no — this task adds plugin registrations, components and a programmatic spawn API; no player command or UI is exposed.
