@@ -8,11 +8,13 @@ defmodule AlchemyCore.PluginRegistry do
   explicitly selected table. A missing table or a missing key returns `:error`
   and never raises an ETS exception.
 
-  Each object is `{{type, key}, registration}`, where `registration` is an
-  `%Alchemy.Plugin.Registration{}`. A plugin's `:plugin_manifest` module
+  Registration objects are `{{type, key}, registration}`, where `registration`
+  is an `%Alchemy.Plugin.Registration{}`. A plugin's `:plugin_manifest` module
   declares those entries from `manifest/0`. This module does not execute
   registration `metadata`; `AlchemyCore.EventBus` executes `:event_handlers`
   registrations. `all/1` and `all/2` list every registration of one type.
+  The table also holds internal `{{:__active__, role}, registration}` entries,
+  written at startup by `AlchemyCore.RulesetSelection` and read via `active/1`.
 
   Duplicate `{type, key}` entries are rejected before installation. Lookup
   does not overwrite an entry or choose among duplicates.
@@ -50,6 +52,20 @@ defmodule AlchemyCore.PluginRegistry do
 
   def fetch(type, key, table_name) when is_atom(type) and is_atom(table_name) do
     case lookup(table_name, {type, key}) do
+      [{_stored_key, registration}] -> {:ok, registration}
+      _missing -> :error
+    end
+  end
+
+  @doc """
+  Returns the registration selected at boot for `role`, such as `:ruleset`.
+
+  The selection is stored under `{:__active__, role}`. Returns `:error` when
+  nothing is selected or the table is absent.
+  """
+  @spec active(atom()) :: {:ok, Alchemy.Plugin.Registration.t()} | :error
+  def active(role) when is_atom(role) do
+    case lookup(table_name(), {:__active__, role}) do
       [{_stored_key, registration}] -> {:ok, registration}
       _missing -> :error
     end

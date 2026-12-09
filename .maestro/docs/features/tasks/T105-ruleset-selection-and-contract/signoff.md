@@ -1,0 +1,14 @@
+# Sign-off: T105 Ruleset selection and contract
+**Feature:** T105 Ruleset selection and contract (#105)
+**Readiness:** Unverified
+
+| Id | Scenario | Mode | User-facing | QA | User | Note |
+|---|---|---|---|---|---|---|
+| S1 | With game features enabled and no loaded ruleset registration, boot fails before play begins and the actionable error identifies the missing ruleset. | automated | n | Pass |  | Named --trace results confirm every test listed for S1-S8 passed; full bin/queue-test result was 720 passed, 0 failed, exit 0. |
+| S2 | With game features disabled and no loaded ruleset registration, runtime boot succeeds without requiring or selecting a ruleset. | automated | n | Pass |  | Named --trace results confirm every test listed for S1-S8 passed; full bin/queue-test result was 720 passed, 0 failed, exit 0. |
+| S3 | With two loaded ruleset registrations, boot fails and the error identifies both registrations so the duplicate can be corrected. | automated | n | Pass |  | Named --trace results confirm every test listed for S1-S8 passed; full bin/queue-test result was 720 passed, 0 failed, exit 0. |
+| S4 | With exactly one `:open_legend` registration and runtime key set to `:open_legend`, or omitted to use its default, boot resolves that registration once; repeated facade calls use the same active ruleset for the process lifetime. | automated | n | Pass |  | Named --trace results confirm every test listed for S1-S8 passed; full bin/queue-test result was 720 passed, 0 failed, exit 0. |
+| S5 | Given a rules-owned character record missing its ruleset id, and separately one missing its ruleset version, facade validation rejects each and names the missing field. | automated | n | Pass |  | Named --trace results confirm every test listed for S1-S8 passed; full bin/queue-test result was 720 passed, 0 failed, exit 0. |
+| S6 | A stub ruleset resolves an intent against a snapshot and roll context; the facade result carries a typed outcome, component change requests, and events, while stored snapshot component values remain unchanged until an entity handler applies requests. | automated | n | Pass |  | Named --trace results confirm every test listed for S1-S8 passed; full bin/queue-test result was 720 passed, 0 failed, exit 0. |
+| S7 | An unknown versioned action identifier, mismatched ruleset version, and mismatched content version each return an actionable error with no component change requests. | automated | n | Pass |  | Named --trace results confirm every test listed for S1-S8 passed; full bin/queue-test result was 720 passed, 0 failed, exit 0. |
+| S8 | Inspect the core modules implementing `Alchemy.Ruleset` and the facade; none contains Open Legend attribute, defense, boon, bane, or feat formulas. | automated | n | Pass |  | Named --trace results confirm every test listed for S1-S8 passed; full bin/queue-test result was 720 passed, 0 failed, exit 0. |

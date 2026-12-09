@@ -21,7 +21,7 @@ defmodule AlchemyCalendar.WorldClockStorageTest do
     FailingStorage.fail!(false)
 
     view!(clock(:start_world, ["w-stored", 1, [epoch_year: 40]]))
-    advance_monotonic(clock, 1_500)
+    advance_monotonic(clock, 15_000)
     assert now!("w-stored").instant == 1
     before = persisted("w-stored")
 
@@ -41,7 +41,7 @@ defmodule AlchemyCalendar.WorldClockStorageTest do
     # The failed checkpoint did not publish a new monotonic baseline.
     advance_monotonic(clock, 500)
     view = now!("w-stored")
-    assert {view.instant, view.paused, view.rate} == {2, false, {1, 1}}
+    assert {view.instant, view.paused, view.rate} == {1, false, {1, 15}}
     assert view.moment.year == 40
 
     # A failed load at restart is a storage error, never a fresh epoch.
@@ -64,9 +64,12 @@ defmodule AlchemyCalendar.WorldClockStorageTest do
 
     # Once storage returns, the persisted clock is restored, not recreated.
     restored = now!("w-stored")
-    assert restored.instant == 65
+    assert restored.instant == 0
     assert restored.moment.year == 40
     assert clock_row("w-stored").epoch_year == 40
-    assert clock_row("w-stored").instant_minutes == 65
+    assert clock_row("w-stored").instant_minutes == 0
+
+    assert {clock_row("w-stored").rate_numerator, clock_row("w-stored").rate_denominator} ==
+             {1, 15}
   end
 end

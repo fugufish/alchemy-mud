@@ -10,7 +10,7 @@ defmodule AlchemyCalendar.WorldClock.Supervisor do
     * `:name` - the supervisor name; the registry and worker supervisor
       names derive from it. Defaults to this module.
     * `:monotonic_now` - `(-> integer)` milliseconds for running elapsed time.
-    * `:utc_now` - `(-> DateTime.t())` for UTC anchors and offline time.
+    * `:utc_now` - `(-> DateTime.t())` for UTC anchors and jump classification.
     * `:checkpoint_interval_ms` - positive integer, or `:infinity` to arm
       no checkpoint timer. Defaults to 1000.
     * `:storage` - the module used for clock reads and writes.

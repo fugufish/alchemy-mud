@@ -42,7 +42,8 @@ defmodule AlchemyCalendar.WorldClockAdminTest do
     create_revision!("w-admin")
     create_revision!("w-admin", %{hours_per_day: 5})
     start_clocks!(clock)
-    view!(clock(:start_world, ["w-admin", 1]))
+    # This explicit rate preserves the admin remainder sequence; it is not the default.
+    view!(clock(:start_world, ["w-admin", 1, [rate: {1, 1}]]))
     first_revision = get_revision("w-admin", 1)
     assert first_revision.used_at
     assert get_revision("w-admin", 2).used_at == nil
@@ -147,6 +148,18 @@ defmodule AlchemyCalendar.WorldClockAdminTest do
     assert unchanged.hours_per_day == 4
     assert unchanged.used_at == first_revision.used_at
     assert unchanged.updated_at == first_revision.updated_at
+
+    last_row = clock_row("w-admin")
+    stop_clocks!()
+    advance_utc(clock, 2 * 86_400_000)
+    start_clocks!(clock)
+    assert now!("w-admin").instant == last_row.instant_minutes
+
+    assert_row("w-admin",
+      instant_minutes: last_row.instant_minutes,
+      remainder: {last_row.remainder_numerator, last_row.remainder_denominator},
+      anchor_utc: utc(clock)
+    )
   end
 
   test "rejects invalid admin requests without changing persisted state", %{clock: clock} do
@@ -232,7 +245,8 @@ defmodule AlchemyCalendar.WorldClockAdminTest do
   test "allows explicit backward set_time and then advances monotonically", %{clock: clock} do
     create_revision!("w-rewind")
     start_clocks!(clock)
-    view!(clock(:start_world, ["w-rewind", 1]))
+    # This explicit rate preserves the set_time arithmetic; it is not the default.
+    view!(clock(:start_world, ["w-rewind", 1, [rate: {1, 1}]]))
 
     advance_monotonic(clock, 100_700)
     assert now!("w-rewind").instant == 100
@@ -274,11 +288,12 @@ defmodule AlchemyCalendar.WorldClockAdminTest do
     start_clocks!(clock, before_commit: before_commit_hook())
     view!(clock(:start_world, ["w-rollback", 1]))
 
-    advance_monotonic(clock, 1_500)
+    advance_monotonic(clock, 15_000)
     before = persisted("w-rollback")
     before_view = now!("w-rollback")
+
     assert {before_view.instant, before_view.paused, before_view.rate, before_view.revision} ==
-             {1, false, {1, 1}, 1}
+             {1, false, {1, 15}, 1}
 
     arm_rollback!(true)
 
@@ -295,8 +310,8 @@ defmodule AlchemyCalendar.WorldClockAdminTest do
       assert now!("w-rollback") == before_view, "#{fun} published uncommitted state"
     end
 
-    # The running baseline was not replaced: 1.5 + 0.5 minutes.
-    advance_monotonic(clock, 500)
+    # The running baseline was not replaced: another 15 seconds reaches minute 2.
+    advance_monotonic(clock, 15_000)
     assert now!("w-rollback").instant == 2
 
     arm_rollback!(false)

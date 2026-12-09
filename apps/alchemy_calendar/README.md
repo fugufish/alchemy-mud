@@ -99,8 +99,7 @@ calendar revision and marks that revision used in the same transaction:
 
 {:ok, view} =
   AlchemyCalendar.WorldClock.start_world("world-7", definition.revision,
-    epoch_year: 12,
-    rate: {1, 1}
+    epoch_year: 12
   )
 ```
 
@@ -109,7 +108,9 @@ Options:
 - `epoch_year:` positive integer, default `1`. Instant zero is day one of
   the world's epoch year. The epoch year is immutable after start.
 - `rate:` `{numerator, denominator}` game minutes per real second, both
-  positive integers, default `{1, 1}` (one game minute per real second).
+  positive integers, default `{1, 15}`: 4× real time, so one 24×60 game day
+  passes every 6 real hours. Pass `rate:` to override it per world, for
+  example `rate: {1, 60}` for real time.
 
 `start_world/3` returns `{:ok, %AlchemyCalendar.WorldClock.View{}}`. It
 returns `{:error, :already_started}` when the world already has a clock,
@@ -191,18 +192,15 @@ persisted clock fields and calendar revision unchanged.
 Running elapsed time uses a monotonic clock, not core scheduler ticks. The
 core tick scheduler is not the clock source and does not affect `now/1`.
 
-After a restart, the clock is restored lazily on first use. Offline game
-time advances by the UTC interval since the last persisted anchor at the
-world's configured rate. While paused, no game time advances, including
-across a restart or a large forward UTC jump.
+Game time does not advance while the node is down. After a restart, the
+clock is restored lazily on first use and resumes from the last checkpointed
+instant and sub-minute remainder. Progress made after that checkpoint and
+before the node stopped is not recovered from UTC. On restore, `anchor_utc`
+moves to the observed UTC.
 
-A backward UTC jump applies no offline time, preserves the last checkpointed
-instant and sub-minute remainder, re-anchors to the observed UTC, and is
-reported. A forward UTC jump above `:large_forward_utc_seconds` applies the
-full offline elapsed time and is reported for review. A paused large forward
-jump still moves the UTC anchor and is reported, but does not advance game
-time. Restarts never report an instant below the last checkpoint; running
-progress since the last checkpoint is recovered from UTC on restart.
+A backward UTC jump, or a forward UTC jump above
+`:large_forward_utc_seconds`, is still reported on restore, but neither
+advances game time. This holds whether the clock is running or paused.
 
 ### Configuration and anomaly reporting
 
