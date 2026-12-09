@@ -7,9 +7,14 @@ defmodule AlchemyCore.PluginSupervisor do
   `{:shutdown, %AlchemyCore.PluginLoader.Error{}}`, before any registry write
   or worker start, so the listener that follows this stage never starts.
 
+  After a successful load and before creating any table, it resolves command
+  verbs with `AlchemyCore.CommandVerbTable.build/2` and
+  `Application.get_env(:alchemy_runtime, :command_overrides, %{})`; an error
+  aborts startup with `{:shutdown, %AlchemyCore.PluginLoader.Error{}}`.
+
   On success this process creates the named `:protected` ETS table read by
   `AlchemyCore.PluginRegistry` and inserts the complete registration
-  snapshot. It then passes the `:event_handlers` registrations to
+  snapshot plus one `{{:__verb__, verb}, entry}` row per resolved verb. It then passes the `:event_handlers` registrations to
   `AlchemyCore.EventBus.install_plugin_handlers/1`, together with the
   synthetic handlers of its `:scheduled_systems` registrations; an error
   there aborts startup with `{:shutdown, reason}` before any worker start.
@@ -24,6 +29,7 @@ defmodule AlchemyCore.PluginSupervisor do
 
   use Supervisor, restart: :permanent
 
+  alias AlchemyCore.CommandVerbTable
   alias AlchemyCore.EventBus
   alias AlchemyCore.PluginLoader
   alias AlchemyCore.PluginRegistry
@@ -41,7 +47,8 @@ defmodule AlchemyCore.PluginSupervisor do
 
     case PluginLoader.load(Application.get_env(:alchemy_runtime, :plugins, [])) do
       {:ok, snapshot} ->
-        install(table, snapshot.registrations)
+        verbs = build_verb_table(snapshot)
+        install(table, snapshot.registrations, verbs)
         install_event_handlers(snapshot.registrations)
         activate_scheduled_systems(snapshot.registrations)
 
@@ -77,13 +84,30 @@ defmodule AlchemyCore.PluginSupervisor do
     :exit, _reason -> :ok
   end
 
-  defp install(table, registrations) do
+  # Runs before the registry table exists, so a conflict leaves nothing visible.
+  defp build_verb_table(snapshot) do
+    descriptors =
+      for %{type: :commands} = registration <- snapshot.registrations do
+        %{registration: registration, requires: Map.fetch!(snapshot.requires, registration.owner)}
+      end
+
+    case CommandVerbTable.build(
+           descriptors,
+           Application.get_env(:alchemy_runtime, :command_overrides, %{})
+         ) do
+      {:ok, verbs} -> verbs
+      {:error, error} -> exit({:shutdown, error})
+    end
+  end
+
+  defp install(table, registrations, verbs) do
     :ets.new(table, [:named_table, :protected, :set, read_concurrency: true])
 
     true =
       :ets.insert(
         table,
-        Enum.map(registrations, &{{&1.type, &1.key}, &1})
+        Enum.map(registrations, &{{&1.type, &1.key}, &1}) ++
+          Enum.map(verbs, fn {verb, entry} -> {{:__verb__, verb}, entry} end)
       )
 
     :ok
