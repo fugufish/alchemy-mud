@@ -125,6 +125,22 @@ defmodule AlchemyAccounts.TokenTest do
     end
   end
 
+  test "oversized id and MAC fields are rejected" do
+    put_secret(64)
+    id = Ecto.UUID.generate()
+    expiry = System.system_time(:second) + 3_600
+    assert {:ok, token} = issue(id, expiry)
+    [version, encoded_id, encoded_expiry, encoded_mac] = String.split(token, ".")
+    oversized = String.duplicate("A", 10_000)
+
+    for altered <- [
+          Enum.join([version, oversized, encoded_expiry, encoded_mac], "."),
+          Enum.join([version, encoded_id, encoded_expiry, oversized], ".")
+        ] do
+      assert {:error, :invalid_token} = verify(altered, now: fn -> expiry - 1 end)
+    end
+  end
+
   test "invalid ids and expiries are rejected and canonical encodings are required" do
     put_secret(64)
     id = Ecto.UUID.generate()

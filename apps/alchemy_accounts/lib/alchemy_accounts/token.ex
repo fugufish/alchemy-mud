@@ -31,6 +31,11 @@ defmodule AlchemyAccounts.Token do
   @min_secret_bytes 64
   @max_expiry 999_999_999_999
   @mac_bytes 32
+  @encoded_id_bytes 48
+  @encoded_mac_bytes 43
+  # "v1" + "." + id + "." + 1..12 expiry digits + "." + mac
+  @min_token_bytes byte_size(@version) + 3 + @encoded_id_bytes + 1 + @encoded_mac_bytes
+  @max_token_bytes @min_token_bytes + 11
 
   @type issue_error :: :invalid_secret | :invalid_input
   @type verify_error :: :invalid_secret | :invalid_token | :expired
@@ -83,9 +88,15 @@ defmodule AlchemyAccounts.Token do
     end
   end
 
-  defp parse(token) when is_binary(token) do
+  # Lengths are checked before any decoding so oversized input is rejected
+  # without being processed.
+  defp parse(token)
+       when is_binary(token) and byte_size(token) >= @min_token_bytes and
+              byte_size(token) <= @max_token_bytes do
     with [@version, encoded_id, encoded_expiry, encoded_mac] <-
            :binary.split(token, ".", [:global]),
+         true <- byte_size(encoded_id) == @encoded_id_bytes,
+         true <- byte_size(encoded_mac) == @encoded_mac_bytes,
          {:ok, account_id} <- decode(encoded_id),
          true <- canonical_uuid?(account_id),
          {:ok, expires_at} <- parse_expiry(encoded_expiry),
