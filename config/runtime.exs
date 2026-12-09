@@ -59,6 +59,36 @@ config :alchemy_core, :mud_port, mud_port
 config :alchemy_core, AlchemyCore.TcpListener,
   port: if(config_env() == :test, do: 0, else: mud_port)
 
+# Outside test, a set ALCHEMY_PLUGINS replaces the committed plugin list.
+# Unset or "" writes nothing, so config/config.exs ([:alchemy_telnet]) stands.
+# A set list that omits :alchemy_telnet also clears the telnet listener
+# handlers, which would otherwise keep MUD_PORT from opening.
+if config_env() != :test do
+  case System.get_env("ALCHEMY_PLUGINS") do
+    value when value in [nil, ""] ->
+      :ok
+
+    value ->
+      plugins =
+        for segment <- String.split(value, ",") do
+          name = String.trim(segment)
+
+          if Regex.match?(~r/^[a-z][a-z0-9_]*$/, name) do
+            String.to_atom(name)
+          else
+            raise "ALCHEMY_PLUGINS segment #{inspect(segment)} is blank or not a plugin name"
+          end
+        end
+
+      config :alchemy_runtime, :plugins, plugins
+
+      if :alchemy_telnet not in plugins do
+        config :alchemy_core, AlchemyCore.TcpListener,
+          connection: [protocol_handlers: [], handlers: []]
+      end
+  end
+end
+
 username = System.get_env("POSTGRES_USER") || "postgres"
 password = System.get_env("POSTGRES_PASSWORD") || "postgres"
 
