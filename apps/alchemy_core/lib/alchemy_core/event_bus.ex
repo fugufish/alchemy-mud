@@ -312,10 +312,11 @@ defmodule AlchemyCore.EventBus do
   defp route(%Event{topic: nil, target: target}), do: {:target, target}
   defp route(%Event{topic: topic}), do: {:topic, topic}
 
+  # Registry.lookup/2 can return a dead pid until the partition handles its :EXIT.
   defp route_pid(route) do
     case Route.whereis(route) do
       nil -> start_route(route)
-      pid -> {:ok, pid}
+      pid -> if Process.alive?(pid), do: {:ok, pid}, else: start_route(route)
     end
   end
 
