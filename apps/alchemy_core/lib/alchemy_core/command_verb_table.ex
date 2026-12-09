@@ -9,17 +9,22 @@ defmodule AlchemyCore.CommandVerbTable do
   `:verbs` key take part; others are ignored. It creates no ETS table.
 
   Verbs match exactly. A verb with one ordinary claimant maps to that
-  registration. Several claimants are settled only by:
+  registration. A verb whose claimants all declare `variant: true` maps to
+  that ordered list, including a single variant claimant. Several ordinary
+  claimants are settled only by:
 
     * a runtime override naming one of the verb's claimants, or
-    * a command whose `overrides` target is every other claimant, with each
-      target's owner in its direct `requires`, or
-    * every claimant declaring `variant: true`, which keeps all of them, in
-      descriptor order, as a list.
+    * a command whose `overrides` target is the sole other claimant, with
+      that owner on the declaring manifest's direct `requires`.
 
-  A verb claimed by both variant and ordinary commands is always
-  `{:verb_conflict, verb, claimants}`; no override settles it. A runtime
-  override may pick one variant from an all-variant verb.
+  Three or more ordinary claimants need a runtime override, or `variant:
+  true` on every claimant. An override cannot settle two commands of the
+  same plugin. A verb claimed by both variant and ordinary commands is
+  always `{:verb_conflict, verb, claimants}`; no override settles it. A
+  `command_overrides` entry whose target is a claimant of an all-variant
+  verb fails with `{:command_override_conflict, verb, details}` and does not
+  narrow the list. `details` includes the configured key and the variant
+  keys.
   Load order never selects a winner. Anything else is
   `{:verb_conflict, verb, claimants}`. A declared or runtime override whose
   target is missing or does not claim the verb is
@@ -49,7 +54,8 @@ defmodule AlchemyCore.CommandVerbTable do
   end
 
   @doc """
-  Exact-match lookup. Returns the registration, the ordered variant list, or `:error`.
+  Exact-match lookup. Returns one registration for an ordinary verb, the
+  ordered list for any variant verb (including a single claimant), or `:error`.
   """
   @spec lookup(t(), String.t()) :: entry() | :error
   def lookup(table, verb) when is_map(table), do: Map.get(table, verb, :error)
@@ -67,11 +73,14 @@ defmodule AlchemyCore.CommandVerbTable do
         nil
 
       {verb, target} ->
-        config_error({:invalid_entry, verb, target}, verb)
+        config_error({:invalid_entry, verb, target}, binary_key(verb))
     end)
   end
 
   defp validate_config(config), do: config_error({:invalid_config, config}, nil)
+
+  defp binary_key(verb) when is_binary(verb), do: verb
+  defp binary_key(_verb), do: nil
 
   defp validate_declarations(commands) do
     by_key = Map.new(commands, &{&1.registration.key, &1.registration})
@@ -139,12 +148,17 @@ defmodule AlchemyCore.CommandVerbTable do
   defp resolve_verb(verb, claimants, runtime) do
     registrations = Enum.map(claimants, & &1.registration)
     declared = declared_winner(claimants)
-    variants = Enum.count(registrations, &variant?/1)
+    variant_count = Enum.count(registrations, &variant?/1)
+    all_variants? = variant_count > 0 and variant_count == length(registrations)
 
     cond do
       # A mix of variant and ordinary claimants is never settled by any override.
-      variants > 0 and variants < length(registrations) ->
+      variant_count > 0 and not all_variants? ->
         verb_conflict(verb, registrations)
+
+      # Validate the target before refusing to narrow the variant list.
+      all_variants? and not is_nil(runtime) ->
+        resolve_variant_runtime(verb, registrations, runtime)
 
       not is_nil(runtime) ->
         resolve_runtime(verb, registrations, runtime, declared)
@@ -152,7 +166,7 @@ defmodule AlchemyCore.CommandVerbTable do
       declared ->
         {:ok, declared}
 
-      variants > 0 ->
+      all_variants? ->
         {:ok, registrations}
 
       match?([_one], registrations) ->
@@ -161,6 +175,25 @@ defmodule AlchemyCore.CommandVerbTable do
       true ->
         verb_conflict(verb, registrations)
     end
+  end
+
+  defp resolve_variant_runtime(verb, registrations, target) do
+    if Enum.any?(registrations, &(&1.key == target)) do
+      variant_runtime_conflict(verb, registrations, target)
+    else
+      config_error({:nonclaiming_target, verb, target}, verb)
+    end
+  end
+
+  defp variant_runtime_conflict(verb, registrations, target) do
+    {:error,
+     %Error{
+       reason:
+         {:command_override_conflict, verb,
+          %{configured: target, variants: Enum.map(registrations, & &1.key)}},
+       plugins: registrations |> Enum.map(& &1.owner) |> Enum.uniq(),
+       key: verb
+     }}
   end
 
   defp verb_conflict(verb, registrations) do
@@ -183,7 +216,8 @@ defmodule AlchemyCore.CommandVerbTable do
       _chosen ->
         {:error,
          %Error{
-           reason: {:command_override_conflict, verb, %{configured: target, declared: declared.key}},
+           reason:
+             {:command_override_conflict, verb, %{configured: target, declared: declared.key}},
            plugins: Enum.uniq([elem(target, 0), declared.owner]),
            key: verb
          }}

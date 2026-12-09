@@ -3,12 +3,24 @@ defmodule AlchemyCore.PluginLoader.Error do
   Failure while resolving the configured plugin list.
 
   `plugins` names the plugin IDs involved, or the application atom when no
-  manifest ID exists. `key` is the conflicting registry key for a duplicate
-  `{type, key}`, the shared `exclusive` term for a duplicate exclusive event
-  handler, and the registration key for an invalid event handler, scheduled
-  system, entity type, or component. It is `nil` otherwise. `reason` is a
-  tagged cause. The message names the plugins, the key, and the contract
-  versions when those are part of the failure.
+  manifest ID exists. `key` is:
+
+    * the registration key for a duplicate `{type, key}`, an invalid
+      command, and a declared invalid command override
+    * the registration key for an invalid event handler, scheduled system,
+      entity type, or component
+    * the shared `exclusive` term for a duplicate exclusive event handler
+    * the verb string for `{:verb_conflict, _, _}`,
+      `{:command_override_conflict, _, _}`, and a runtime
+      `{:invalid_command_override, _}` whose target is missing or does not
+      claim the verb
+    * for a malformed runtime `command_overrides` entry, the configured map
+      key when that key is a binary, and `nil` when it is not
+
+  `key` is `nil` when the runtime override config is not a map, and for
+  every other failure. `reason` is a tagged cause. The message names the
+  plugins, the key, and the contract versions when those are part of the
+  failure.
   """
 
   @type t :: %__MODULE__{
@@ -127,8 +139,15 @@ defmodule AlchemyCore.PluginLoader.Error do
   end
 
   def message(%__MODULE__{reason: {:verb_conflict, verb, claimants}, plugins: plugins}) do
-    "#{named(plugins)} claim command verb #{inspect(verb)} with no valid override: " <>
+    "#{named(plugins)} #{claim_word(plugins)} command verb #{inspect(verb)} with no valid override: " <>
       human_list(Enum.map(claimants, & &1.key))
+  end
+
+  def message(%__MODULE__{
+        reason: {:command_override_conflict, verb, %{variants: variants} = details}
+      }) do
+    "command_overrides selects #{inspect(details.configured)} for verb #{inspect(verb)}, " <>
+      "but variant claimants #{human_list(variants)} cannot be narrowed"
   end
 
   def message(%__MODULE__{reason: {:command_override_conflict, verb, details}}) do
@@ -140,7 +159,11 @@ defmodule AlchemyCore.PluginLoader.Error do
     "command_overrides entry for verb #{inspect(verb)} is invalid: #{inspect(detail)}"
   end
 
-  def message(%__MODULE__{reason: {:invalid_command_override, detail}, plugins: plugins, key: key}) do
+  def message(%__MODULE__{
+        reason: {:invalid_command_override, detail},
+        plugins: plugins,
+        key: key
+      }) do
     "#{named(plugins)} command #{inspect(key)} has an invalid override: #{inspect(detail)}"
   end
 
@@ -159,6 +182,9 @@ defmodule AlchemyCore.PluginLoader.Error do
   defp named([plugin]), do: "plugin #{inspect(plugin)}"
 
   defp named(plugins) when is_list(plugins), do: "plugins #{human_list(plugins)}"
+
+  defp claim_word([_plugin]), do: "claims"
+  defp claim_word(plugins) when is_list(plugins), do: "claim"
 
   defp child_spec_detail(detail) when is_binary(detail), do: detail
   defp child_spec_detail(detail), do: inspect(detail)
@@ -610,16 +636,23 @@ defmodule AlchemyCore.PluginLoader do
     end
   end
 
-  defp validate_command_key(%Manifest{id: id}, {id, name}) when is_atom(name) and not is_nil(name),
-    do: :ok
+  defp validate_command_key(%Manifest{id: id}, {id, name})
+       when is_atom(name) and not is_nil(name),
+       do: :ok
 
   defp validate_command_key(_manifest, key), do: {:error, {:invalid_key, key}}
 
   defp validate_command_verbs([_ | _] = verbs) do
     if proper_list?(verbs) do
       case Enum.reject(verbs, &valid_verb?/1) do
-        [] -> :ok
-        [bad | _] -> {:error, {:invalid_verb, bad}}
+        [] ->
+          case duplicate_verb(verbs) do
+            nil -> :ok
+            verb -> {:error, {:duplicate_verb, verb}}
+          end
+
+        [bad | _] ->
+          {:error, {:invalid_verb, bad}}
       end
     else
       {:error, {:invalid_verbs, verbs}}
@@ -628,11 +661,21 @@ defmodule AlchemyCore.PluginLoader do
 
   defp validate_command_verbs(verbs), do: {:error, {:invalid_verbs, verbs}}
 
+  defp duplicate_verb(verbs) do
+    verbs
+    |> Enum.frequencies()
+    |> Enum.find_value(fn {verb, count} -> if count > 1, do: verb end)
+  end
+
   defp valid_verb?(verb) do
     is_binary(verb) and verb != "" and String.valid?(verb) and not String.match?(verb, ~r/\s/u)
   end
 
-  defp validate_command_field(:syntax, value) when is_nil(value) or is_binary(value), do: :ok
+  defp validate_command_field(:syntax, nil), do: :ok
+
+  defp validate_command_field(:syntax, value) when is_binary(value) do
+    if String.valid?(value), do: :ok, else: {:error, {:invalid_syntax, value}}
+  end
 
   defp validate_command_field(:overrides, nil), do: :ok
 

@@ -108,6 +108,7 @@ defmodule AlchemyCore.CommandRegistriesTest do
       assert :peer.call(peer, AlchemyCore.PluginRegistry, :fetch_verb, ["lo"]) == :error
       commands = :peer.call(peer, AlchemyCore.PluginRegistry, :all, [:commands])
       refute Enum.any?(commands, fn row -> match?({:__verb__, _}, row.key) end)
+      assert :peer.call(peer, AlchemyCore.PluginRegistry, :all, [:__verb__]) == []
     end)
   end
 
@@ -128,8 +129,14 @@ defmodule AlchemyCore.CommandRegistriesTest do
   test "S5 malformed runtime override config is rejected" do
     a = F.command_descriptor(:a, :look, ["look"])
 
-    assert {:error, %{reason: {:invalid_command_override, _}}} =
+    assert {:error, %{reason: {:invalid_command_override, _}, key: nil}} =
              apply(@table, :build, [[a], %{:look => :bad}])
+
+    assert {:error, %{reason: {:invalid_command_override, _}, key: "look"}} =
+             apply(@table, :build, [[a], %{"look" => :bad}])
+
+    assert {:error, %{reason: {:invalid_command_override, _}, key: nil}} =
+             apply(@table, :build, [[a], :not_a_map])
   end
 
   test "S5 runtime override target must claim the verb" do

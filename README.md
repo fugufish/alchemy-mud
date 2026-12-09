@@ -774,17 +774,23 @@ that supervisor's restart limit stops the plugin subtree without stopping core.
 
 Each command's `name` is a non-nil atom; its key is `{owner, name}`, and its
 `verbs` are explicit, exact strings. Optional `syntax` defaults to `nil`,
-`overrides` to `nil`, and `variant` to `false`. A command-level override uses
-`overrides: {owner, name}` and only applies when its plugin directly requires
-every other plugin claiming that verb. All claimants may instead declare
-`variant: true` to retain a shared verb as an ordered list. Load order never
-selects a winner. Unresolved conflicts stop startup with
+`overrides` to `nil`, and `variant` to `false`. `overrides: {owner, name}`
+wins only when that key is the sole other claimant and that owner is on the
+declaring manifest's direct `requires` list. An override cannot settle a
+verb between two commands of the same plugin. Three or more claimants need
+`command_overrides` or `variant: true` on every claimant. All claimants may
+instead declare `variant: true` to retain a shared verb as an ordered list.
+Load order never selects a winner. Unresolved conflicts stop startup with
 `{:verb_conflict, verb, claimants}` before the listener opens; malformed
 command metadata also stops startup.
 
 To choose a claimant at runtime, configure a map from verb strings to command
-keys. A runtime choice must name a claimant and cannot contradict a valid
-command-level override:
+keys `{owner, name}`. The named command must already claim the verb. A
+runtime choice cannot contradict a valid command-level override, and it
+cannot name a claimant of a verb whose claimants are all `variant: true`.
+That entry is
+`{:command_override_conflict, verb, details}` and does not drop the other
+variants. `details` includes the configured key and the variant keys.
 
 ```elixir
 config :alchemy_runtime, :command_overrides, %{"look" => {:my_plugin, :look}}

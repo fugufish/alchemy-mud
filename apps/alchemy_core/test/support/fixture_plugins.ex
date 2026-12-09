@@ -5,6 +5,8 @@ defmodule AlchemyCore.TestFixtures do
     cmd_a: AlchemyCore.TestFixtures.CommandA,
     cmd_b: AlchemyCore.TestFixtures.CommandB,
     cmd_duplicate: AlchemyCore.TestFixtures.CommandDuplicate,
+    variant_a: AlchemyCore.TestFixtures.VariantA,
+    variant_b: AlchemyCore.TestFixtures.VariantB,
     a: AlchemyCore.TestFixtures.A,
     b: AlchemyCore.TestFixtures.B,
     missing: AlchemyCore.TestFixtures.Missing,
@@ -178,6 +180,31 @@ defmodule AlchemyCore.TestFixtures do
         registrations: [
           AlchemyCore.TestFixtures.command_registration(:cmd_duplicate, :look, ["look"]),
           AlchemyCore.TestFixtures.command_registration(:cmd_duplicate, :look, ["l"])
+        ]
+      )
+    end
+  end
+
+  defmodule VariantA do
+    def manifest do
+      AlchemyCore.TestFixtures.manifest(:variant_a,
+        registrations: [
+          AlchemyCore.TestFixtures.command_registration(:variant_a, :look, ["look"],
+            variant: true
+          )
+        ]
+      )
+    end
+  end
+
+  defmodule VariantB do
+    def manifest do
+      AlchemyCore.TestFixtures.manifest(:variant_b,
+        requires: [:variant_a],
+        registrations: [
+          AlchemyCore.TestFixtures.command_registration(:variant_b, :inspect, ["look"],
+            variant: true
+          )
         ]
       )
     end

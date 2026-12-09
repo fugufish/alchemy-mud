@@ -154,12 +154,19 @@ defmodule Alchemy.Plugin.Registration do
   When two or more commands claim the same verb:
 
     * the startup error is `{:verb_conflict, verb, claimants}`
-    * unless one command's `:overrides` names every other claimant and its
-      plugin directly `requires` each of those owners, in which case that
-      command wins. A mix of `variant: true` and ordinary claimants still
-      conflicts, even with an override.
+    * unless one command's `:overrides` names the sole other claimant and
+      that owner is on the declaring manifest's direct `requires` list, in
+      which case that command wins. An override cannot settle a verb between
+      two commands of the same plugin. Three or more claimants need
+      `:command_overrides` or `variant: true` on every claimant. A mix of
+      `variant: true` and ordinary claimants still conflicts, even with an
+      override.
     * or runtime config `:command_overrides` under `:alchemy_runtime`, a map
-      of verb strings to `{owner, name}`, selects a claimant of that verb
+      of verb strings to `{owner, name}`. The value is `{owner, name}` and
+      must already claim the verb; that claimant is selected. Naming a
+      claimant of a verb whose claimants are all `variant: true` fails with
+      `{:command_override_conflict, verb, detail}` instead of selecting one.
+      `detail` includes the configured key and the variant keys.
 
   A runtime entry that names a different claimant from a valid
   command-level winner fails with `{:command_override_conflict, verb, detail}`.
@@ -168,9 +175,11 @@ defmodule Alchemy.Plugin.Registration do
   is absent or does not claim the verb, fails with
   `{:invalid_command_override, detail}`.
 
-  Commands may share a verb when every claimant sets `variant: true`. The
-  verb table keeps them in plugin dependency order, including the loader's
-  configured-order tie-break among unrelated plugins. A mix of
+  Commands may share a verb when every claimant sets `variant: true`,
+  including a single claimant. The verb table keeps them as a list in plugin
+  dependency order, including the loader's configured-order tie-break among
+  unrelated plugins. A runtime `command_overrides` entry does not pick one
+  of them. A mix of
   `variant: true` and ordinary claimants conflicts with
   `{:verb_conflict, verb, claimants}`, even with an override.
 

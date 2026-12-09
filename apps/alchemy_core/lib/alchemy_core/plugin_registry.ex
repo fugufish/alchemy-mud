@@ -87,6 +87,9 @@ defmodule AlchemyCore.PluginRegistry do
 
   @doc """
   Returns the resolved entry for an exact command `verb` in the production table.
+
+  An ordinary verb is one registration. Any variant verb, including a
+  single-claimant one, is a list.
   """
   @spec fetch_verb(String.t()) ::
           Alchemy.Plugin.Registration.t() | [Alchemy.Plugin.Registration.t()] | :error
@@ -95,7 +98,8 @@ defmodule AlchemyCore.PluginRegistry do
   @doc """
   Returns the resolved entry for an exact command `verb` in `table_name`.
 
-  The entry is one registration, or an ordered list for a variant verb.
+  An ordinary verb is one registration. Any variant verb, including a
+  single-claimant one, is an ordered list.
   Returns `:error` when the table or the verb is absent. There is no prefix match.
   """
   @spec fetch_verb(String.t(), atom()) ::

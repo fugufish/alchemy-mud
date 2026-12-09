@@ -167,9 +167,32 @@ defmodule AlchemyCore.CommandValidationTest do
              apply(AlchemyCore.PluginLoader, :load, [[fixture_app(:cmd_a, bad)]])
   end
 
+  test "duplicate verb strings on one command are invalid" do
+    registration = TestFixtures.command_registration(:cmd_a, :look, ["look", "look"])
+
+    assert {:error,
+            %{
+              reason: {:invalid_command, {:duplicate_verb, "look"}},
+              key: {:cmd_a, :look},
+              plugins: [:cmd_a]
+            }} = apply(AlchemyCore.PluginLoader, :load, [[fixture_app(:cmd_a, registration)]])
+  end
+
+  test "command syntax must be nil or valid UTF-8" do
+    registration = TestFixtures.command_registration(:cmd_a, :look, ["look"], syntax: <<255>>)
+
+    assert {:error,
+            %{
+              reason: {:invalid_command, {:invalid_syntax, <<255>>}},
+              key: {:cmd_a, :look},
+              plugins: [:cmd_a]
+            }} = apply(AlchemyCore.PluginLoader, :load, [[fixture_app(:cmd_a, registration)]])
+  end
+
   defp find_failed_plugin_supervisor(
          {:failed_to_start_child, AlchemyCore.PluginSupervisor, _} = reason
-       ), do: reason
+       ),
+       do: reason
 
   defp find_failed_plugin_supervisor(value) when is_tuple(value),
     do: value |> Tuple.to_list() |> find_failed_plugin_supervisor()

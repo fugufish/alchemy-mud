@@ -57,25 +57,30 @@ defmodule Alchemy.Plugin do
   syntax, overrides: overrides, variant: variant}`. The loader also accepts
   compatible direct registrations: omitted `:syntax` and `:overrides`
   default to `nil`, omitted `:variant` defaults to `false`, and extra keys
-  are ignored. `verbs` is a non-empty list of non-empty strings with no
-  whitespace. `syntax` is a string or `nil`. `overrides` is `nil` or
-  `{owner, name}`. `variant` is a boolean. Two commands that claim the same
-  verb fail with `{:verb_conflict, verb, claimants}` unless one command's
-  `overrides` names every other claimant and its plugin directly `requires`
-  each of those owners. A mix of variant and ordinary claimants still
-  conflicts, even with an override. Runtime application env
-  `:alchemy_runtime`, `:command_overrides` is a map of verb strings to
-  `{owner, name}` and may select a claimant that is still in conflict. A
-  runtime choice that contradicts a valid command-level override fails with
-  `{:command_override_conflict, verb, detail}`. A malformed command
+  are ignored. `verbs` is a non-empty list of unique non-empty strings with
+  no whitespace. `syntax` is `nil` or a valid string. `overrides` is `nil`
+  or `{owner, name}`. `variant` is a boolean. Two commands that claim the
+  same verb fail with `{:verb_conflict, verb, claimants}` unless one
+  command's `overrides` names the sole other claimant and that owner is on
+  the declaring manifest's direct `requires` list. An override cannot settle
+  a verb between two commands of the same plugin. Three or more claimants
+  need runtime `:command_overrides` or `variant: true` on every claimant. A
+  mix of variant and ordinary claimants still conflicts, even with an
+  override. Runtime application env `:alchemy_runtime`,
+  `:command_overrides` is a map of verb strings to `{owner, name}`. The
+  value must already claim the verb and may select a claimant that is still
+  in conflict. A runtime choice that contradicts a valid command-level
+  override, or that names a claimant of a verb whose claimants are all
+  `variant: true`, fails with `{:command_override_conflict, verb, detail}`.
+  For an all-variant verb, `detail` includes the configured key and the
+  variant keys, and the ordered list is not narrowed. A malformed command
   registration fails with `{:invalid_command, detail}`. A malformed runtime
   override, or a target that is missing or does not claim the verb, fails
   with `{:invalid_command_override, detail}`. Claimants may share a verb
-  when every one sets `variant: true`; they stay in plugin dependency order
-  and must not also set `overrides`. Mixing variant and ordinary claimants
-  is `{:verb_conflict, verb, claimants}`, even with an override. Load order
-  never selects a winner, and there is no last-loaded-wins or numeric
-  priority. Entries without
+  when every one sets `variant: true`, including a single variant claimant;
+  they stay in plugin dependency order as a list and must not also set
+  `overrides`. Load order never selects a winner, and there is no
+  last-loaded-wins or numeric priority. Entries without
   `:verbs` are legacy and add no verb rows. `Alchemy.Plugin.Registration`
   records the same contract.
 
