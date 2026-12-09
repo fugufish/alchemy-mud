@@ -1,5 +1,5 @@
 # QA Plan: World clock freeze while offline, 4x default rate
-**Status:** Draft
+**Status:** Approved
 **Task:** T124 World clock freeze while offline, 4x default rate (#124)
 **PRD:** none — source of truth is issue #124@4fc62be
 
