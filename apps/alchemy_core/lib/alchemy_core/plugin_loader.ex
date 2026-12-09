@@ -122,6 +122,28 @@ defmodule AlchemyCore.PluginLoader.Error do
     "#{named(plugins)} has an invalid component #{inspect(key)}: #{inspect(detail)}"
   end
 
+  def message(%__MODULE__{reason: {:invalid_command, detail}, plugins: plugins, key: key}) do
+    "#{named(plugins)} has an invalid command #{inspect(key)}: #{inspect(detail)}"
+  end
+
+  def message(%__MODULE__{reason: {:verb_conflict, verb, claimants}, plugins: plugins}) do
+    "#{named(plugins)} claim command verb #{inspect(verb)} with no valid override: " <>
+      human_list(Enum.map(claimants, & &1.key))
+  end
+
+  def message(%__MODULE__{reason: {:command_override_conflict, verb, details}}) do
+    "command_overrides selects #{inspect(details.configured)} for verb #{inspect(verb)}, " <>
+      "but #{inspect(details.declared)} validly overrides that verb"
+  end
+
+  def message(%__MODULE__{reason: {:invalid_command_override, detail}, plugins: [], key: verb}) do
+    "command_overrides entry for verb #{inspect(verb)} is invalid: #{inspect(detail)}"
+  end
+
+  def message(%__MODULE__{reason: {:invalid_command_override, detail}, plugins: plugins, key: key}) do
+    "#{named(plugins)} command #{inspect(key)} has an invalid override: #{inspect(detail)}"
+  end
+
   def message(%__MODULE__{reason: {:invalid_child_spec, {:duplicate_id, id}}, plugins: plugins}) do
     "#{named(plugins)} declares duplicate child id #{inspect(id)}"
   end
@@ -176,6 +198,10 @@ defmodule AlchemyCore.PluginLoader do
   (`{:invalid_component, detail}`), an entity type that names a component key
   no configured plugin registers
   (`{:invalid_entity_type, {:unknown_component, type_key, component_key}}`), a
+  `:commands` registration with a `:verbs` metadata key whose key is not
+  `{manifest_id, name}` or whose `verbs`, `syntax`, `overrides`, or `variant`
+  has the wrong shape (`{:invalid_command, detail}`; command registrations
+  without `:verbs` are not checked), a
   child spec that `Supervisor.child_spec/2` rejects, a child id repeated inside one plugin,
   and a normalized spec list that `:supervisor.check_childspecs/1` rejects.
   Dependency order is Kahn's algorithm.
@@ -201,16 +227,18 @@ defmodule AlchemyCore.PluginLoader do
   @type snapshot :: %{
           ids: [atom()],
           registrations: [Registration.t()],
-          children: [child_plan()]
+          children: [child_plan()],
+          requires: %{atom() => [atom()]}
         }
 
   @doc """
   Validates `apps` and returns dependency-ordered plugin IDs, registrations,
-  and per-plugin child specs.
+  per-plugin child specs, and each plugin's direct requirements.
 
   `children` keeps each plugin ID (`%{id: plugin_id, specs: child_specs}`) in
   the same order as `ids`, including plugins whose spec list is empty.
-  Each spec has been normalized with `Supervisor.child_spec/2`.
+  Each spec has been normalized with `Supervisor.child_spec/2`. `requires`
+  maps each plugin ID to its manifest's direct `requires` list.
   """
   @spec load([atom()]) :: {:ok, snapshot()} | {:error, Error.t()}
   def load(apps) when is_list(apps) do
@@ -412,6 +440,10 @@ defmodule AlchemyCore.PluginLoader do
       registration.type == :components ->
         validate_component(manifest, registration)
 
+      registration.type == :commands and is_map(registration.metadata) and
+          is_map_key(registration.metadata, :verbs) ->
+        validate_command(manifest, registration)
+
       true ->
         {:ok, registration}
     end
@@ -563,6 +595,54 @@ defmodule AlchemyCore.PluginLoader do
         {:error, {:invalid_restart, value}}
     end
   end
+
+  # Verb resolution is not done here; `AlchemyCore.CommandVerbTable` does it at boot.
+  defp validate_command(manifest, %Registration{key: key, metadata: metadata} = registration) do
+    with :ok <- validate_command_key(manifest, key),
+         :ok <- validate_command_verbs(Map.fetch!(metadata, :verbs)),
+         :ok <- validate_command_field(:syntax, Map.get(metadata, :syntax)),
+         :ok <- validate_command_field(:overrides, Map.get(metadata, :overrides)),
+         :ok <- validate_command_field(:variant, Map.get(metadata, :variant, false)) do
+      {:ok, registration}
+    else
+      {:error, detail} ->
+        {:error, error({:invalid_command, detail}, [manifest.id], key)}
+    end
+  end
+
+  defp validate_command_key(%Manifest{id: id}, {id, name}) when is_atom(name) and not is_nil(name),
+    do: :ok
+
+  defp validate_command_key(_manifest, key), do: {:error, {:invalid_key, key}}
+
+  defp validate_command_verbs([_ | _] = verbs) do
+    if proper_list?(verbs) do
+      case Enum.reject(verbs, &valid_verb?/1) do
+        [] -> :ok
+        [bad | _] -> {:error, {:invalid_verb, bad}}
+      end
+    else
+      {:error, {:invalid_verbs, verbs}}
+    end
+  end
+
+  defp validate_command_verbs(verbs), do: {:error, {:invalid_verbs, verbs}}
+
+  defp valid_verb?(verb) do
+    is_binary(verb) and verb != "" and String.valid?(verb) and not String.match?(verb, ~r/\s/u)
+  end
+
+  defp validate_command_field(:syntax, value) when is_nil(value) or is_binary(value), do: :ok
+
+  defp validate_command_field(:overrides, nil), do: :ok
+
+  defp validate_command_field(:overrides, {owner, name})
+       when is_atom(owner) and not is_nil(owner) and is_atom(name) and not is_nil(name),
+       do: :ok
+
+  defp validate_command_field(:variant, value) when is_boolean(value), do: :ok
+
+  defp validate_command_field(field, value), do: {:error, {:"invalid_#{field}", value}}
 
   defp validate_component(manifest, %Registration{key: key, module: module} = registration) do
     with :ok <- validate_component_key(key),
@@ -960,7 +1040,8 @@ defmodule AlchemyCore.PluginLoader do
     %{
       ids: Enum.map(ordered, fn {_app, manifest} -> manifest.id end),
       registrations: Enum.flat_map(ordered, fn {_app, manifest} -> manifest.registrations end),
-      children: children
+      children: children,
+      requires: Map.new(ordered, fn {_app, manifest} -> {manifest.id, manifest.requires} end)
     }
   end
 
