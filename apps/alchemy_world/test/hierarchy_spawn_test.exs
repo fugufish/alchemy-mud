@@ -108,6 +108,13 @@ defmodule AlchemyWorld.HierarchySpawnTest do
     end
   end
 
+  test "an uppercase parent id is canonicalised before core spawn", %{opts: opts} do
+    {:ok, world} = H.spawn(:world, nil, H.payload("root"), opts)
+    {:ok, area} = H.spawn(:area, String.upcase(world), H.payload("upper-area"), opts)
+    modules = H.component_modules(opts[:registry], [:slug, :description, :region_meta])
+    assert H.stored(area, modules).parent_id == world
+  end
+
   defp assert_slug_error({:error, {:component_cast, :slug, _reason}}), do: :ok
   defp assert_slug_error({:error, {:invalid_slug, _reason}}), do: :ok
 
