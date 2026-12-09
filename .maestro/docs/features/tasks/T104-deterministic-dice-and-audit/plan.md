@@ -30,6 +30,8 @@ Source of truth: issue #104, decision 4 of epic #18 ("Make rolls reproducible, a
 
   With `n = 1`, every draw is accepted. Each face therefore consumes at least one `next64` draw.
 - **`Rng.describe(rng) :: %{algorithm: :xoshiro256ss, version: 1, seed: binary}`.**
+- **`Rng.current() :: %{algorithm: :xoshiro256ss, version: 1}`.** This names the algorithm and version this build implements. Replay checks it.
+- **`Rng.validate_seed(seed) :: :ok | {:error, :invalid_seed_size | :all_zero_seed}`.** This is the non-raising check that `seed/1` also uses.
 
 **Roll API.** `Alchemy.Dice.roll(request, rng) :: {Alchemy.Dice.Roll.t(), Rng.t(), Alchemy.Dice.Trace.t()} | {:error, Alchemy.Dice.Error.t()}`. Success is the bare 3-tuple required by AC1. `request` is a plain map, or `%Alchemy.Dice.Request{}` from `Request.new/1`. It stays a simple documented map for T107/T109:
 
@@ -163,7 +165,7 @@ The table is `action_audits`, created by migration `apps/alchemy_core/priv/repo/
 - **Replay.** Replay always uses `Rng.seed(stored_seed)`.
 
 **`perform` steps, in this order:**
-1. Validate the options. `intent.actor` is required and is stored as `actor_id`. A binary is stored as is; any other term is stored as `inspect/1`.
+1. Validate the options. `intent.actor` is required and is stored as `actor_id`. A binary is stored as is; any other term is stored as `inspect/1`. An injected `:seed` is checked with `Rng.validate_seed/1`: it must be a 32-byte binary that is not all zero. An invalid seed, or one that is not a binary, returns `{:error, %Action.Error{reason: :invalid_options, detail: {:seed, reason}}}`. That happens before any resolve, audit insert, or dispatch, and `perform/3` never raises on a bad seed.
 2. If a row already exists for the key, do not resolve again; delegate to `apply/2`.
 3. Build the RNG as described under Seeding. Generate `action_id` with `Ecto.UUID.generate/0`, build `roll_context`, and call `resolver.resolve(intent, snapshot, roll_context)`. On error, return `%Action.Error{reason: :resolve_failed}` and write no row.
 4. **Insert the audit row synchronously** inside `repo.transaction/1`, which is a savepoint under the sandbox, with `on_conflict: :nothing, conflict_target: :idempotency_key`. If the insert raises or returns an error, return `{:error, %Action.Error{reason: :audit_insert_failed, action_id, actor_id, detail}}`. **Nothing is dispatched.** A lost conflict race falls through to `apply/2`.
@@ -186,11 +188,12 @@ The table is `action_audits`, created by migration `apps/alchemy_core/priv/repo/
    A failed dispatch is ambiguous, because the change may already have been applied. The recorded attempt therefore makes every later `apply/2` return `:needs_reconciliation` instead of re-dispatching.
 
 **`replay(idempotency_key | record, opts)`.**
-1. Call `resolver.active_version/0`. If the stored `ruleset_id`, `ruleset_version`, or `content_version` differs from the current ones, or there is no active ruleset, return `{:error, %Action.Error{reason: :ruleset_version_unavailable, action_id, actor_id, detail: %{stored, current}}}` without resolving.
-2. Otherwise decode `replay_input` and call `resolver.resolve(stored_intent, stored_snapshot, roll_context)`. The roll context is rebuilt from `Rng.seed(stored_seed)`, `action_id`, `actor_id`, and the ruleset fields.
-3. Return `{:ok, %{outcome: json_safe, trace: json_safe}}`, built with the same encoder as `perform`.
+1. **RNG gate.** Compare the stored `rng_algorithm` and `rng_version` with `Rng.current/0`. On a mismatch, return `{:error, %Action.Error{reason: :rng_version_unavailable, action_id, actor_id, detail: %{stored, current}}}`, without seeding or resolving. Only the current algorithm and version can be replayed; T104 keeps no older RNG implementations.
+2. **Ruleset gate.** Call `resolver.active_version/0`. If the stored `ruleset_id`, `ruleset_version`, or `content_version` differs from the current ones, or there is no active ruleset, return `{:error, %Action.Error{reason: :ruleset_version_unavailable, action_id, actor_id, detail: %{stored, current}}}` without resolving.
+3. Otherwise decode `replay_input` and call `resolver.resolve(stored_intent, stored_snapshot, roll_context)`. The roll context is rebuilt from `Rng.seed(stored_seed)`, `action_id`, `actor_id`, and the ruleset fields.
+4. Return `{:ok, %{outcome: json_safe, trace: json_safe}}`, built with the same encoder as `perform`.
 
-**Errors.** `Action.Error` has the fields `reason`, `action_id`, `actor_id`, `idempotency_key`, `detail`, and optional `record`. Its `reason` atoms are `:invalid_options`, `:resolve_failed`, `:audit_insert_failed`, `:audit_update_failed`, `:dispatch_failed`, `:needs_reconciliation`, and `:ruleset_version_unavailable`, and the moduledoc documents each one. T104 adds no production caller. T109 and command work call `perform/3` from outside entity handlers.
+**Errors.** `Action.Error` has the fields `reason`, `action_id`, `actor_id`, `idempotency_key`, `detail`, and optional `record`. Its `reason` atoms are `:invalid_options`, `:resolve_failed`, `:audit_insert_failed`, `:audit_update_failed`, `:dispatch_failed`, `:needs_reconciliation`, `:rng_version_unavailable`, and `:ruleset_version_unavailable`, and the moduledoc documents each one. T104 adds no production caller. T109 and command work call `perform/3` from outside entity handlers.
 
 **Rejected:**
 - a process-global or `:rand`-backed RNG
@@ -200,7 +203,7 @@ The table is `action_audits`, created by migration `apps/alchemy_core/priv/repo/
 - changing `Entity.Server` to add an apply call
 - holding a DB lock across the entity call
 - automatically re-dispatching after an ambiguous failure
-- replaying against a different ruleset version
+- replaying against a different ruleset version or RNG algorithm or version
 - storing the trace only as an Erlang term
 - dispatching before the insert commits
 - an exactly-once outbox (#22)
@@ -246,6 +249,7 @@ Use exactly the QA plan's file names and test names, and pin the API, shapes, li
   - **Secure default.** Two `Rng.new()` calls yield different, non-zero 32-byte seeds.
   - **Source.** The source of `rng.ex` calls `:crypto.strong_rand_bytes`.
   - **Injected seed.** `Rng.seed(fixed).seed == fixed`, and `Rng.seed/1` raises on an all-zero seed or one that is not 32 bytes.
+  - **Invalid injected seed through `Action`.** `perform/3` with `seed: <<0::256>>`, `seed: <<1, 2, 3>>`, or `seed: :not_a_binary` returns `{:error, %{reason: :invalid_options}}` and does not raise. The stub resolver's `resolve/3` was not called (checked with its message), there are zero audit rows for the key, and the entity received no `{:applied, _}` message.
   - **Through `Action`.** `perform/3` without `:seed` stores two different 32-byte seeds across two runs, and `seed: fixed` stores `fixed`.
 - **S10.** Statically scan the listed paths, after asserting they exist, in the style of `ruleset_neutrality_test.exs`.
 
@@ -271,6 +275,7 @@ Attach the entity with `EntityHelpers.attach!/4`, and clean up with `on_exit`.
 - **S8.**
   - **Replay matches.** Read the stored row and call `Action.replay/2` with the stub resolver. Its `outcome` and `trace` equal the row's columns. Replay must use the row's stored `replay_input`, not a rebuilt snapshot.
   - **Version mismatch.** Replay with the mismatched resolver returns `{:error, %{reason: :ruleset_version_unavailable}}`. Show that `resolve/3` was not called, for example with a message the stub sends from `resolve/3`.
+  - **RNG mismatch.** Perform with the stub resolver, then change the stored row's `rng_version` to `2` (and, in a second case, `rng_algorithm` to `"other"`) with `Repo.update_all` inside the sandbox. `Action.replay/2` returns `{:error, %{reason: :rng_version_unavailable}}`, and `resolve/3` is not called.
 
 Write no production code.
 
@@ -283,7 +288,7 @@ Write no production code.
 **Covers:** S1, S2, S3, S9, S10
 
 Implement the dice API exactly as pinned in Global constraints:
-- **`Rng`.** Little-endian seed words, all-zero rejection, xoshiro256\*\* 1.0 `next64` with explicit `band(_, 0xFFFF_FFFF_FFFF_FFFF)` masking, rejection-sampling `uniform/2`, `new/0` drawing from `:crypto.strong_rand_bytes(32)`, and `describe/1`.
+- **`Rng`.** Little-endian seed words, all-zero rejection, xoshiro256\*\* 1.0 `next64` with explicit `band(_, 0xFFFF_FFFF_FFFF_FFFF)` masking, rejection-sampling `uniform/2`, `new/0` drawing from `:crypto.strong_rand_bytes(32)`, `describe/1`, `current/0`, and the non-raising `validate_seed/1`.
 - **`Request.new/1`.** All input limits, returning `:invalid_request` and the `field` before any draw.
 - **`roll/2`.** The draw order, explosions, the tie rule (lower index wins), modifiers, running totals, target outcome, and the `max_explosions/0` bound of 100.
 - **`Trace`.** The struct and `to_map/1`.
@@ -332,12 +337,12 @@ Do not edit existing migrations, `Alchemy.Repo`, or test support. Confirm that `
 **Covers:** S4, S5, S6, S7, S8, S9, S10
 
 Implement `AlchemyCore.Action.perform/3`, `apply/2`, and `replay/2`, and `AlchemyCore.Action.Error`, in the order and with the semantics in Global constraints:
-- **Seeding.** Default `Rng.new/0`, storing its `.seed`; `seed:` goes through `Rng.seed/1`.
+- **Seeding.** Default `Rng.new/0`, storing its `.seed`; `seed:` is checked with `Rng.validate_seed/1` first. An invalid seed returns `:invalid_options` before resolve or insert. A valid seed goes through `Rng.seed/1`.
 - **Before the insert.** The existing-key short circuit, then resolve.
 - **Insert.** A synchronous transactional insert, with no dispatch on failure.
 - **Claim.** A committed claim that records the attempt, with no lock held during dispatch.
 - **Dispatch outcomes.** An acknowledged dispatch marks the row applied. Any failed dispatch records only `last_error`. `:needs_reconciliation` is returned, without re-dispatching, for any `unapplied` row with a prior attempt.
-- **Replay.** The ruleset-version gate through `resolver.active_version/0`, returning `:ruleset_version_unavailable`, then a replay from the stored `replay_input`, seed, and IDs, with the same JSON-safe encoding.
+- **Replay.** The RNG gate against `Rng.current/0`, returning `:rng_version_unavailable`, then the ruleset-version gate through `resolver.active_version/0`, returning `:ruleset_version_unavailable`, then a replay from the stored `replay_input`, seed, and IDs, with the same JSON-safe encoding.
 
 Dispatch only through `AlchemyCore.EventBus.dispatch/2` to `{:entity, apply_to_id}`. Never call `Components` or `Store`.
 
@@ -359,6 +364,6 @@ Run every T104 test file, `ruleset_facade_test.exs`, and `ruleset_neutrality_tes
 - **Single applying entity.** All change requests go to one `apply_to` entity. Change requests that span attacker and target need either multi-entity apply or entity-to-entity events. T109 decides.
 - **Replay only against the current ruleset version.** `replay/2` uses the currently registered ruleset and refuses a mismatch with `:ruleset_version_unavailable`. Replaying historic records across deployments assumes the old ruleset version stays available, either loaded side by side or through a tooling build. That assumption is unconfirmed and belongs to later audit tooling.
 - **Replay data sensitivity.** `seed` and `replay_input` (the full snapshot) are stored in clear. Retention and access remain the open #18 decision.
-- **Algorithm pinning.** Replay depends on `rng_algorithm` and `rng_version`. The KAT-1, KAT-2, and KAT-3 golden vectors catch any drift in the implementation. A deliberate algorithm change must bump `version` and keep the old version available to replay older rows.
+- **Algorithm pinning.** Replay depends on `rng_algorithm` and `rng_version`. The KAT-1, KAT-2, and KAT-3 golden vectors catch any drift in the implementation. A deliberate algorithm change must bump `version`. Until older implementations are kept, `replay/2` refuses rows from another RNG algorithm or version with `:rng_version_unavailable` and never replays them with the wrong generator.
 - **Trace in the contract.** Traces come from the ruleset through `Resolution.traces`. A ruleset that rolls without returning its traces produces an incomplete audit trace. T109 should assert that the traces are complete.
 - **Sandbox fault injection (S4).** The `CHECK (false) NOT VALID` DDL is isolated in its own non-async module. The insert must run in `repo.transaction/1`, which becomes a savepoint, so the aborted statement does not poison the test transaction before the assertions run.
