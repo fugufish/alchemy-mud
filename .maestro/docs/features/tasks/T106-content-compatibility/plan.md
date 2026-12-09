@@ -1,5 +1,5 @@
 # Plan: Content compatibility
-**Status:** Draft
+**Status:** Approved
 **Task:** T106 Content compatibility (#106)
 **PRD:** GitHub issue #106@047a8f64d62b8bf1b80c49f5379e42aaf6ea616b
 
