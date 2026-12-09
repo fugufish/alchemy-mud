@@ -274,10 +274,7 @@ defmodule AlchemyCalendar.WorldClock.Worker do
     Logger.warning(
       "world clock #{inspect(world_id)} restored after a #{report.direction} UTC jump of " <>
         "#{report.delta_seconds}s (report threshold #{report.threshold_seconds}s); " <>
-        if(report.direction == :backward,
-          do: "no offline time was applied",
-          else: "the full offline time was applied unless paused"
-        ),
+        "no game time was applied",
       world_id: world_id
     )
   end

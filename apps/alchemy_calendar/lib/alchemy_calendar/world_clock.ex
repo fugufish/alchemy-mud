@@ -221,7 +221,7 @@ defmodule AlchemyCalendar.WorldClock do
 
   defp validate_opts(opts) when is_list(opts) do
     if Keyword.keyword?(opts),
-      do: Keyword.validate(opts, epoch_year: 1, rate: {1, 1}),
+      do: Keyword.validate(opts, epoch_year: 1, rate: {1, 15}),
       else: {:error, opts}
   end
 
