@@ -1,5 +1,5 @@
 # QA Plan: Account credentials
-**Status:** Draft
+**Status:** Approved
 **Task:** T85 Account credentials (#85)
 **PRD:** GitHub issue #85@04ad524
 
