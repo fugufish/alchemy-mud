@@ -1,5 +1,5 @@
 # Plan: Account credentials
-**Status:** Draft
+**Status:** Approved
 **Task:** T85 Account credentials (#85)
 **PRD:** none. The source of truth is issue #85 and issue #17 (sections 1, 5 and 7). The QA plan is `qa-plan.md`@`1e517ce`.
 
