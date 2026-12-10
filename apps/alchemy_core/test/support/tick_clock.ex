@@ -223,6 +223,28 @@ defmodule AlchemyCore.TickSchedulerHelpers do
     TestTickClock.await_armed(clock, scheduler, seq)
   end
 
+  @doc """
+  Polls the scheduler until no reconcile task is in flight and `system_id`
+  has no dispatch or cleanup task in flight, or the system is gone. Returns
+  `:ok`.
+
+  A retry timer is not in flight. `bus_retry` of `{:timer, _}` and a phase of
+  `{:retry, _}` count as settled: those fire only when virtual time advances,
+  and waiting on them would deadlock. The next `tick/1` fires them.
+
+  Each read is `:sys.get_state/1`, about every 2 ms, until `timeout` real
+  milliseconds. On timeout it flunks with `bus_retry`, `bus` and the system's
+  phase.
+
+  Do not call this while `system_id`'s handler is deliberately blocked on a
+  barrier. The phase stays `{:dispatching, _}` until that handler returns, so
+  the wait runs out `timeout` and flunks.
+  """
+  def await_settled(%{scheduler: scheduler}, system_id, timeout \\ 5_000) do
+    deadline = System.monotonic_time(:millisecond) + timeout
+    poll_settled(scheduler, system_id, deadline)
+  end
+
   @doc "Advances `ms` at once and waits for the scheduler to re-arm."
   def advance(%{clock: clock, scheduler: scheduler}, ms) do
     seq = TestTickClock.advance(clock, ms)
@@ -366,4 +388,39 @@ defmodule AlchemyCore.TickSchedulerHelpers do
       end
     end)
   end
+
+  # Settled when no reconcile task is running and this system has no
+  # dispatch or cleanup task in flight. A missing system is settled. Retry
+  # timers (`{:timer, _}`, `{:retry, _}`) are settled on purpose.
+  defp poll_settled(scheduler, system_id, deadline) do
+    state = :sys.get_state(scheduler)
+    phase = system_phase(state, system_id)
+
+    cond do
+      settled?(state.bus_retry, phase) ->
+        :ok
+
+      System.monotonic_time(:millisecond) >= deadline ->
+        flunk(
+          "scheduler did not settle for #{inspect(system_id)}: " <>
+            "bus_retry=#{inspect(state.bus_retry)} bus=#{inspect(state.bus)} phase=#{inspect(phase)}"
+        )
+
+      true ->
+        Process.sleep(2)
+        poll_settled(scheduler, system_id, deadline)
+    end
+  end
+
+  defp system_phase(state, system_id) do
+    case state.systems[system_id] do
+      nil -> nil
+      system -> system.phase
+    end
+  end
+
+  defp settled?({:task, _ref, _generation}, _phase), do: false
+  defp settled?(_bus_retry, {:dispatching, _work}), do: false
+  defp settled?(_bus_retry, {:cleaning, _work}), do: false
+  defp settled?(_bus_retry, _phase), do: true
 end
