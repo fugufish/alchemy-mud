@@ -15,14 +15,20 @@ defmodule AlchemyCore.Notifier.Delivery do
 
   `id` is the stable queue message id. Inbound dispatch copies it to
   `payload["queue_message_id"]` so consumers can deduplicate retries. Outbound
-  delivery pushes `{:text, text}` only to the pid bound to that exact session
-  id and incarnation. A connection pid keeps that incarnation until the pid
-  exits, including after unbind or after a newer incarnation drops its
-  binding, so the lookup and the following push reach that connection or a
-  dead pid. Lookup and push are not serialized with replacement, so a
-  superseded but still-live connection may receive a message of its own
-  incarnation that was already in flight. It can never receive another
-  incarnation's message. Connections must close promptly when superseded.
+  delivery pushes one presentation frame only to the pid bound to that exact
+  session id and incarnation. A binary `"text"` payload becomes
+  `{:text, text}` and is matched first. A payload with `"package"` and
+  `"data"` becomes `{:data, name, data}` when `Alchemy.Data.valid_name?/1`
+  accepts the package value; the data value may be any JSON term, including
+  `null`. Any other shape, including an invalid name or a missing `"data"`
+  key, is `{:error, :unsupported_presentation}`. A connection pid keeps that
+  incarnation until the pid exits, including after unbind or after a newer
+  incarnation drops its binding, so the lookup and the following push reach
+  that connection or a dead pid. Lookup and push are not serialized with
+  replacement, so a superseded but still-live connection may receive a
+  message of its own incarnation that was already in flight. It can never
+  receive another incarnation's message. Connections must close promptly
+  when superseded.
 
   Outbound delivery dispatches per binding: it looks up the pid and the
   `Alchemy.Outbound` module recorded for it by
@@ -135,5 +141,12 @@ defmodule AlchemyCore.Notifier.Delivery do
   defp gone_reason?(_), do: false
 
   defp presentation_frame(%{"text" => text}) when is_binary(text), do: {:ok, {:text, text}}
+
+  defp presentation_frame(%{"package" => name, "data" => data}) do
+    if Alchemy.Data.valid_name?(name),
+      do: {:ok, {:data, name, data}},
+      else: {:error, :unsupported_presentation}
+  end
+
   defp presentation_frame(_), do: {:error, :unsupported_presentation}
 end

@@ -50,8 +50,9 @@ defmodule AlchemyCore.Connection do
   @doc """
   Encodes `message` and queues it for the client.
 
-  An unclaimed `{:text, iodata}` or `{:prompt, iodata}` is NVT-encoded. Any
-  other unclaimed message is dropped.
+  An unclaimed `{:text, iodata}` or `{:prompt, iodata}` is NVT-encoded. An
+  unclaimed `{:data, _, _}` is dropped without a warning. Any other unclaimed
+  message is dropped and logged at warning level.
 
   Returns `{:error, :slow_client}` when this push overflowed the output queue
   (the connection then stops), or `{:error, :closed}` when the connection is
@@ -514,6 +515,10 @@ defmodule AlchemyCore.Connection do
 
       {nil, {:prompt, text}} ->
         {Encoder.escape(text), state}
+
+      {nil, {:data, _, _}} ->
+        Logger.debug("unclaimed data term dropped: #{inspect(message)}")
+        {nil, state}
 
       {nil, _} ->
         Logger.warning("dropping output no protocol handler encodes: #{inspect(message)}")

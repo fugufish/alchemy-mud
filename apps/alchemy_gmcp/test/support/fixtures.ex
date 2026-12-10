@@ -25,3 +25,12 @@ defmodule AlchemyGmcp.TestSibling do
   @impl true
   def encode(_, _), do: :pass
 end
+
+defmodule AlchemyGmcp.RaisingPayload do
+  @moduledoc false
+  defstruct []
+end
+
+defimpl JSON.Encoder, for: AlchemyGmcp.RaisingPayload do
+  def encode(_value, _encoder), do: raise("encoder failed")
+end

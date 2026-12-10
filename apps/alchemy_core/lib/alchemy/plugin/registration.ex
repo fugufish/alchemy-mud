@@ -2,10 +2,11 @@ defmodule Alchemy.Plugin.Registration do
   @moduledoc """
   One typed registry entry declared by a plugin manifest.
 
-  The seven supported `type` atoms are `:protocol_handlers`, `:entity_types`,
-  `:components`, `:commands`, `:rulesets`, `:event_handlers`, and
-  `:scheduled_systems`. A `:commands` entry declared with `Alchemy.Command`
-  stores verb metadata. The registry does not parse or execute it. Legacy
+  The eight supported `type` atoms are `:protocol_handlers`, `:entity_types`,
+  `:components`, `:commands`, `:rulesets`, `:event_handlers`,
+  `:scheduled_systems`, and `:data_packages`. A `:commands` entry declared
+  with `Alchemy.Command` stores verb metadata. The registry does not parse
+  or execute it. Legacy
   command entries may still store aliases in `metadata`.
 
   `owner` must match the declaring manifest's plugin ID. `module` is the
@@ -120,6 +121,25 @@ defmodule Alchemy.Plugin.Registration do
   `{type, key}` path (`{:duplicate_key, :components}`), naming both owners
   and the key. There is no second duplicate check for components.
 
+  ## Data packages
+
+  A `:data_packages` registration has key `{owner, name}`, where `owner` is
+  the manifest ID and `name` passes `Alchemy.Data.valid_package?/1`.
+  Metadata contains `:name`, a positive integer `:version`, and a
+  `:snapshot` pair `{module, function}` exporting `function/1`. An optional
+  `:owner` must equal the manifest ID; other metadata keys are rejected.
+  The loader checks the snapshot export at startup but does not call it.
+
+  Invalid entries fail with `{:invalid_data_package, detail}` and the
+  registration key. Details are `{:invalid_key, key}`, `{:invalid_name, name}`,
+  `{:invalid_version, version}`, `{:invalid_snapshot, snapshot}`,
+  `{:snapshot_not_exported, {module, function, 1}}`,
+  `{:owner_mismatch, owner}`, `{:unknown_metadata_key, key}`, or
+  `{:invalid_metadata, metadata}`. An exact repeated key fails through the
+  generic `{:duplicate_key, :data_packages}` path first. Package names that
+  match ignoring ASCII case conflict even across different owners, with
+  `{:data_package_conflict, first_name, owners_in_load_order}`.
+
   ## Commands
 
   `:commands` names a module that uses `Alchemy.Command`. The key is exactly
@@ -196,7 +216,8 @@ defmodule Alchemy.Plugin.Registration do
     :commands,
     :rulesets,
     :event_handlers,
-    :scheduled_systems
+    :scheduled_systems,
+    :data_packages
   ]
 
   @type type ::
@@ -207,6 +228,7 @@ defmodule Alchemy.Plugin.Registration do
           | :rulesets
           | :event_handlers
           | :scheduled_systems
+          | :data_packages
 
   @type t :: %__MODULE__{
           type: type(),
@@ -227,7 +249,7 @@ defmodule Alchemy.Plugin.Registration do
   ]
 
   @doc """
-  The seven registration type atoms supported by contract version 2.
+  The eight registration type atoms supported by contract version 2.
   """
   @spec types() :: [type(), ...]
   def types, do: @types
