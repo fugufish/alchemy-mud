@@ -10,6 +10,11 @@ Elixir umbrella for the Alchemy engine.
   [Baseline Telnet options](#baseline-telnet-options) to opt out and
   [`ALCHEMY_PLUGINS`](#alchemy_plugins) to compose the list. It owns no game
   rules.
+- `apps/alchemy_world` is an optional plugin for durable world → area → zone →
+  room containers. It is included in the release but not enabled by default;
+  set `ALCHEMY_PLUGINS=alchemy_world,alchemy_telnet` at startup to enable it
+  while keeping Telnet. See the [Alchemy World README](apps/alchemy_world/README.md)
+  for its spawn API and hierarchy rules.
 
 ## Umbrella and startup
 
