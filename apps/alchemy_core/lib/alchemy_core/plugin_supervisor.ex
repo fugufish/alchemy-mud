@@ -15,9 +15,13 @@ defmodule AlchemyCore.PluginSupervisor do
   On success this process creates the named `:protected` ETS table read by
   `AlchemyCore.PluginRegistry` and inserts the complete registration
   snapshot plus one `{{:__verb__, verb}, entry}` row per resolved verb. It
-  then calls `AlchemyCore.RulesetSelection.select/2`, which
-  validates `:rulesets` and, when game features are enabled, stores the
-  chosen registration. A selection failure exits with
+  then calls `AlchemyCore.RulesetSelection.select/2`, which validates
+  `:rulesets` and, when game features are enabled, stores the chosen
+  registration. After selection it reads `:alchemy_runtime, :content` once
+  per `init/1` (default `[]`), validates the whole batch against that
+  registration, and publishes it under `:__content__` rows. A restart reads
+  and validates the configured batch again.
+  A selection or content validation failure exits with
   `{:shutdown, exception}` before any handler install or worker start. It
   then passes the `:event_handlers` registrations to
   `AlchemyCore.EventBus.install_plugin_handlers/1`, together with the
@@ -35,6 +39,8 @@ defmodule AlchemyCore.PluginSupervisor do
   use Supervisor, restart: :permanent
 
   alias AlchemyCore.CommandVerbTable
+  alias AlchemyCore.ContentCompatibility
+  alias AlchemyCore.ContentRegistry
   alias AlchemyCore.EventBus
   alias AlchemyCore.PluginLoader
   alias AlchemyCore.PluginRegistry
@@ -56,6 +62,8 @@ defmodule AlchemyCore.PluginSupervisor do
         verbs = build_verb_table(snapshot)
         install(table, snapshot.registrations, verbs)
         :ok = RulesetSelection.select(table, snapshot.registrations)
+        content = Application.get_env(:alchemy_runtime, :content, [])
+        validate_and_publish_content(table, content)
         install_event_handlers(snapshot.registrations)
         activate_scheduled_systems(snapshot.registrations)
 
@@ -66,6 +74,19 @@ defmodule AlchemyCore.PluginSupervisor do
 
       {:error, error} ->
         exit({:shutdown, error})
+    end
+  end
+
+  defp validate_and_publish_content(table, content) do
+    {registration, key} =
+      case PluginRegistry.fetch(:__active__, :ruleset, table) do
+        {:ok, selected} -> {selected, selected.key}
+        :error -> {nil, Application.get_env(:alchemy_runtime, :ruleset, :open_legend)}
+      end
+
+    case ContentCompatibility.validate(content, registration, key) do
+      {:ok, records} -> ContentRegistry.publish(table, records)
+      {:error, error} -> exit({:shutdown, error})
     end
   end
 

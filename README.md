@@ -897,6 +897,54 @@ component change requests and events without applying or emitting them. The
 calling entity handler is responsible for applying the returned requests;
 that integration is not implemented yet.
 
+### Content compatibility
+
+Configure the content records to load at boot with `:alchemy_runtime, :content`.
+Omitting the key means an empty list. Each record uses the ruleset-neutral
+`Alchemy.Content` shape: an `id`, `kind`, positive `content_version`, and a
+list of capabilities. Each capability declares a versioned `action` and
+`effects`, plus `tags` and a `target`. For example:
+
+```elixir
+config :alchemy_runtime, :content, [
+  %{
+    id: :spark,
+    kind: :spell,
+    content_version: 7,
+    ruleset_id: :open_legend,
+    ruleset_refs: %{attribute: :might},
+    capabilities: [
+      %{
+        action: %{id: :cast, version: 1},
+        effects: [%{id: :harm, version: 1}],
+        tags: [:arcane],
+        target: %{kind: :entity, count: 1}
+      }
+    ]
+  }
+]
+```
+
+Use `ruleset_id` when `ruleset_refs` contains ruleset-owned identifiers. At
+startup, after ruleset selection, the runtime validates the whole configured
+list against that ruleset's `id/0`, `content_version/0`, `action_kinds/0`, and
+`effect_kinds/0`. A declared `ruleset_id` must match the active ruleset, and
+each capability action and effect must be advertised at the declared version.
+Duplicate record IDs and malformed records are invalid. Validation failure
+stops boot before handlers or workers start. Reported error reasons are
+`:missing_compatibility`, `:ruleset_mismatch`, `:unknown_action`,
+`:unknown_effect`, `:content_version_mismatch`, `:no_active_ruleset`, and
+`:invalid_record`. A nonempty content list also requires an active ruleset.
+
+The validated records are available read-only through
+`AlchemyCore.ContentRegistry.fetch(id)` and `AlchemyCore.ContentRegistry.all()`.
+`AlchemyOpenLegend.Content` adapts a record capability into an Open Legend
+intent. `AlchemyOpenLegend.Kinds` defines action `:cast` v1 and effect
+`:harm` v1 for the Open Legend ruleset to advertise. A
+manifest's `requires` field only declares plugin dependencies; it does
+not select that plugin's ruleset. Selection still follows the configured
+`:alchemy_runtime, :ruleset` key and the `:rulesets` registration.
+
 ### Web health endpoint
 
 The `:alchemy_web` plugin serves an unauthenticated `GET /health` endpoint.

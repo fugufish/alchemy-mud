@@ -7,7 +7,9 @@ defmodule AlchemyRuntime do
   features stay disabled until a composition includes a ruleset plugin.
   `:game_features_enabled` defaults to false and `:ruleset` defaults to
   `:open_legend` when the key is unset. Selection reads that same
-  application env once during plugin-supervisor startup.
+  application env once during plugin-supervisor startup. After selection,
+  the supervisor validates the configured `:content` list and publishes
+  it before installing handlers or starting workers.
   """
 
   @default_ruleset :open_legend
@@ -41,4 +43,12 @@ defmodule AlchemyRuntime do
   """
   @spec ruleset() :: atom()
   def ruleset, do: Application.get_env(:alchemy_runtime, :ruleset, @default_ruleset)
+
+  @doc """
+  Returns the content records configured for boot; a missing key means `[]`.
+
+  An explicit `content: nil` is invalid and fails boot with `:invalid_record`.
+  """
+  @spec content() :: [Alchemy.Content.t()]
+  def content, do: Application.get_env(:alchemy_runtime, :content, [])
 end

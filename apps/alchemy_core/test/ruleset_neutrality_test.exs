@@ -1,13 +1,11 @@
 defmodule AlchemyCore.RulesetNeutralityTest do
   @moduledoc """
-  S8: the core ruleset contract and facade stay game-neutral.
+  The core ruleset and content contracts stay game-neutral.
 
-  Scans only core sources: the `Alchemy.Ruleset` behaviour, its
-  `Resolution` and `Error` types, the `AlchemyCore.Ruleset` facade, and any
-  other core module declaring `@behaviour Alchemy.Ruleset`. Each required
-  path must exist, so this test cannot pass vacuously before the contract
-  is written. Open Legend names may still appear in config, tests, docs, and
-  plugin code; none of those are scanned.
+  Scans required core sources and any other core module declaring
+  `@behaviour Alchemy.Ruleset`. Each required path must exist, so the test
+  cannot pass before the contracts are written. Config, tests, docs, and
+  plugin code are outside this source scan.
   """
   use ExUnit.Case, async: true
 
@@ -17,7 +15,10 @@ defmodule AlchemyCore.RulesetNeutralityTest do
     "lib/alchemy/ruleset.ex",
     "lib/alchemy/ruleset/resolution.ex",
     "lib/alchemy/ruleset/error.ex",
-    "lib/alchemy_core/ruleset.ex"
+    "lib/alchemy_core/ruleset.ex",
+    "lib/alchemy/content.ex",
+    "lib/alchemy_core/content_compatibility.ex",
+    "lib/alchemy_core/content_registry.ex"
   ]
 
   # Open Legend attribute, defense, boon, bane, and feat vocabulary, plus the
@@ -25,9 +26,9 @@ defmodule AlchemyCore.RulesetNeutralityTest do
   # creation, energy, movement, ...) are left out to avoid false positives.
   @forbidden ~r/\b(open[ _]?legend|legend[ _]points?|agility|fortitude|perception|deception|persuasion|alteration|entropy|prescience|toughness|influence|protection|boons?|banes?|feats?)\b/i
 
-  test "core ruleset contract and facade contain no Open Legend formulas" do
+  test "core ruleset and content sources contain no Open Legend formulas" do
     missing = Enum.reject(@required, &File.exists?(Path.join(@core, &1)))
-    assert missing == [], "core ruleset contract sources are missing: #{inspect(missing)}"
+    assert missing == [], "required core sources are missing: #{inspect(missing)}"
 
     implementers =
       Path.join(@core, "lib/**/*.ex")
@@ -44,6 +45,11 @@ defmodule AlchemyCore.RulesetNeutralityTest do
       end
 
     assert offenders == [],
-           "Open Legend terms found in core ruleset sources:\n" <> Enum.join(offenders, "\n")
+           "Open Legend terms found in core sources:\n" <> Enum.join(offenders, "\n")
+
+    for path <- @required do
+      refute File.read!(Path.join(@core, path)) =~ "Alchemy" <> "OpenLegend",
+             "core file #{path} couples to an Open Legend module"
+    end
   end
 end
