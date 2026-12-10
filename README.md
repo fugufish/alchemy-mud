@@ -10,6 +10,11 @@ Elixir umbrella for the Alchemy engine.
   [Baseline Telnet options](#baseline-telnet-options) to opt out and
   [`ALCHEMY_PLUGINS`](#alchemy_plugins) to compose the list. It owns no game
   rules.
+- `apps/alchemy_world` is an optional plugin for durable world → area → zone →
+  room containers. It is included in the release but not enabled by default;
+  set `ALCHEMY_PLUGINS=alchemy_world,alchemy_telnet` at startup to enable it
+  while keeping Telnet. See the [Alchemy World README](apps/alchemy_world/README.md)
+  for its spawn API and hierarchy rules.
 
 ## Umbrella and startup
 
@@ -504,10 +509,17 @@ connection process to queue outbound GMCP. The matching builder is
 `handle_frame/2`, get `{:ok, term} = AlchemyGmcp.outbound(message)` and return
 `term` in the callback's output list; calling `send/3` there would call back
 into the same connection process. Omit `data` for no JSON; pass `nil` for JSON
-`null`. Outbound names must be dotted ASCII names, and JSON data must be
-encodable by Elixir's `JSON.encode!/1` as valid UTF-8. Invalid names or data
-return `{:error, :invalid}`. While option 201 is disabled, `send/3` returns
-`:ok` but queues no subnegotiation bytes.
+`null`. Outbound names need two or more dotted ASCII segments
+(`Alchemy.Data.valid_name?/1`), and JSON data must be encodable by Elixir's
+`JSON.encode!/1` as valid UTF-8. Invalid names or data return
+`{:error, :invalid}`. While option 201 is disabled, `send/3` returns `:ok`
+but queues no subnegotiation bytes.
+
+`{:data, name, payload}` is a separate outbound term. While option 201 is on
+and `Core.Supports` lists the package, the handler writes
+`IAC SB 201 <name> <json> IAC SE`. Otherwise the term is unclaimed, no bytes
+are written, and `push/2` returns `:ok`. See
+[Structured data (envelope v1)](#structured-data-envelope-v1).
 
 The live listener test reads its assigned `MUD_PORT` from the environment.
 The plugin assigns no default port.
@@ -819,8 +831,10 @@ config :alchemy_runtime, :plugins, [:alchemy_telnet, :my_plugin]
 ```
 
 `Alchemy.Plugin.Registration` supports `:protocol_handlers`, `:entity_types`,
-`:components`, `:commands`, `:rulesets`, `:event_handlers`, and
-`:scheduled_systems`. Look up
+`:components`, `:commands`, `:rulesets`, `:event_handlers`,
+`:scheduled_systems`, and `:data_packages`. `:data_packages`, including the
+case-insensitive `{:data_package_conflict, name, owners}` error, is documented
+in [Structured data (envelope v1)](#structured-data-envelope-v1). Look up
 an entry with `AlchemyCore.PluginRegistry.fetch(type, key)`; it returns
 `{:ok, registration}` or `:error`. Startup validates dependencies and
 contracts before the listener stage. Missing dependencies, dependency cycles,
@@ -893,9 +907,56 @@ the single registration's key does not match `:ruleset`.
 
 Call `AlchemyCore.Ruleset` for creation steps, character validation, derived
 values, and intent resolution. The facade is pure: `resolve/3` returns
-component change requests and events without applying or emitting them. The
-calling entity handler is responsible for applying the returned requests;
-that integration is not implemented yet.
+component change requests and events without applying or emitting them. Its
+`active_version/0` reports the selected ruleset id, ruleset version, and content
+version. `Alchemy.Ruleset.Resolution` also carries `traces`, the ordered dice
+traces produced during resolution.
+
+#### Deterministic dice and audited actions
+
+Rulesets can use `Alchemy.Dice.roll/2` to resolve rolls without process-global
+random state. Pass a request map (or `Alchemy.Dice.Request`) and an explicit
+`Alchemy.Dice.Rng`; success returns `{roll, next_rng, trace}`. Thread `next_rng`
+into a later roll when a sequence is needed. `Alchemy.Dice.Rng.seed/1` accepts
+exactly 32 nonzero bytes; `Rng.new/0` creates a production seed. The current
+generator is xoshiro256** version 1. The request's groups, modifiers, target,
+and context are validated before drawing; see
+[`Alchemy.Dice.Request`](apps/alchemy_core/lib/alchemy/dice/request.ex) for
+limits. A die may explode at most 100 times; exceeding that bound returns an
+error and no partial roll or trace. The trace records faces, kept dice,
+explosions, modifiers, running totals, outcome, and request context.
+
+To resolve and apply an action with an audit record, call
+`AlchemyCore.Action.perform/3` with an intent, the snapshot used for resolution,
+and options including a unique `:idempotency_key`:
+
+```elixir
+AlchemyCore.Action.perform(intent, snapshot,
+  idempotency_key: "request-123",
+  seed: <<1::little-64, 2::little-64, 3::little-64, 4::little-64>>
+)
+```
+
+The seed option is optional; when omitted, a secure random seed is generated.
+The action resolves first, then commits an `action_audits` row containing the
+input needed to replay, RNG and ruleset versions, resolution, outcome, and
+trace. Only after that insert succeeds does `apply/2` dispatch to the applying
+entity. The entity handler remains responsible for applying change requests.
+The row begins `unapplied`; it becomes `applied` when the entity handler
+acknowledges the dispatch in memory. This status does not mean component state
+was durably flushed.
+
+An unapplied row with `dispatch_attempts > 0` is parked for reconciliation
+(issue #22): `apply/2` returns `:needs_reconciliation` and will not dispatch it
+again, because a failed or interrupted dispatch may already have been handled.
+An already-applied key is idempotent and does not dispatch again. Replay with
+`AlchemyCore.Action.replay/2` re-runs resolution from the stored intent,
+snapshot, and seed without applying it. Replay proceeds only when both the
+stored RNG algorithm/version and the active ruleset id, ruleset version, and
+content version match the current implementations; otherwise it returns a
+version-unavailable error. See [`AlchemyCore.Action`](apps/alchemy_core/lib/alchemy_core/action.ex),
+[`AlchemyCore.ActionAudit`](apps/alchemy_core/lib/alchemy_core/action_audit.ex),
+and [`AlchemyCore.Ruleset`](apps/alchemy_core/lib/alchemy_core/ruleset.ex).
 
 ### Web health endpoint
 
@@ -1484,6 +1545,108 @@ A set list that omits `alchemy_telnet` also clears the listener's
 those connections do not use Telnet negotiation. A set list that includes
 `alchemy_telnet` leaves the committed handler config in place.
 
+## Structured data (envelope v1)
+
+Plugins publish a structured fact as the transport-neutral term
+`{:data, name, payload}` (`Alchemy.Data`). Telnet GMCP encodes that term
+today. The web encoding of the same term is
+`{"t":"data","p":<name>,"d":<payload>}`.
+The web socket encoder arrives in W2. No `AlchemyWeb.GameSocket` and no `/ws`
+route exist yet, so this tree does not accept these frames.
+
+The WebSocket subprotocol is `alchemy.v1`. That name is the envelope version.
+Each package also carries a positive integer version. Adding a field is not a
+breaking change, and clients ignore unknown fields. W1 records the client's
+package version from `Core.Supports` and delivers a term when that package is
+listed. It does not compare the recorded version with the version on the
+`:data_packages` registration, and it does not negotiate the highest common
+version. Package publishers do that later (W9).
+
+Server to client:
+
+```json
+{"t":"text","d":"You see a fountain."}
+{"t":"prompt","d":"> "}
+{"t":"data","p":"Room.Info","d":{"name":"Plaza","exits":["n","e"]}}
+{"t":"input","mode":"secret"}
+{"t":"error","code":"rate_limited"}
+```
+
+Client to server:
+
+```json
+{"t":"line","d":"look"}
+{"t":"data","p":"Core.Supports.Set","d":["Room 1"]}
+```
+
+`p` is the message name, such as `"Room.Info"`, and `d` is the payload. GMCP
+encodes the same term as `IAC SB 201 <name> <json> IAC SE`: the name, one
+space, then JSON, inside subnegotiation 201. `0xFF` bytes in that body are
+doubled. `:absent` sends the name with no JSON. `nil` is JSON `null`.
+
+`name` must pass `Alchemy.Data.valid_name?/1`. The rule is two or more dotted
+ASCII segments:
+
+```
+segment = [A-Za-z][A-Za-z0-9_]*
+name    = segment ("." segment)+
+```
+
+`"Room.Info"` passes. `"Room"`, `"Room."`, `".Info"`, a space, invalid UTF-8,
+and any non-binary do not. A registered package name uses
+`Alchemy.Data.valid_package?/1`, the same segment one or more times (`"Room"`,
+`"Char.Skills"`).
+
+`Alchemy.Outbound.push/2` accepts `{:text, text}` and `{:data, name, payload}`.
+On a Telnet connection, `AlchemyGmcp.Handler.encode/2` claims the data term
+only when option 201 is on (the local side is `{:yes, _}`), `valid_name?/1`
+accepts the name, `Core.Supports` lists the package, and the JSON body can be
+built. Those checks run in that order on every push, so `Core.Supports.Set`,
+`.Add`, and `.Remove` apply to the next push. A listed package covers a
+message by case-insensitive prefix: `"Room 1"` covers `"Room.Info"`. The
+stored value is the client's version, or `nil` when the client omitted one.
+The 256-package cap is the one under [GMCP](#gmcp). If any check fails,
+`encode/2` returns `:pass` and leaves the term unclaimed. When no handler
+claims it, no bytes are written and `push/2` returns `:ok`. The connection
+logs that drop at debug level, not warning. A receiver that cannot render a
+data term does the same: it drops the term and returns `:ok`.
+
+An outbound Notifier presentation with `message_type: :presentation` and
+`schema_version: 1` accepts two payload shapes. A binary `"text"` value is
+matched first and becomes `{:text, text}`. A map
+`%{"package" => name, "data" => data}` becomes `{:data, name, data}` when
+`Alchemy.Data.valid_name?/1` accepts `name`. Here `"package"` is the full
+message name (`"Room.Info"`), not the bare package `"Room"`. `data` may be
+any JSON term, including `null`. Any other shape, an invalid name, or a
+missing `"data"` key is `{:error, :unsupported_presentation}`.
+
+A plugin registers the package, not each message, as `:data_packages`. The
+key is `{owner, name}`. Metadata holds `:name`, a positive integer
+`:version`, and `:snapshot` of `{module, function}` where `function/1` is
+exported. Startup checks that export and does not call it. Optional `:owner`
+must equal the manifest id. Any other metadata key is rejected. A bad entry
+fails startup with `{:invalid_data_package, detail}` before a listener opens.
+`detail` is `{:invalid_key, key}`, `{:invalid_name, name}`,
+`{:invalid_version, version}`, `{:invalid_snapshot, snapshot}`,
+`{:snapshot_not_exported, {module, function, 1}}`, `{:owner_mismatch, owner}`,
+`{:unknown_metadata_key, key}`, or `{:invalid_metadata, metadata}`.
+
+An exact repeat of the key `{owner, name}` fails first as
+`{:duplicate_key, :data_packages}`. `plugins` is `[owner, owner]` and `key`
+is `{owner, name}`. Names that differ only by case are not that error. After
+the duplicate-key check, package names are compared case-insensitively. Two
+registrations whose names match ignoring case conflict even when they have
+the same owner, so `"Room"` and `"room"` from one plugin conflict. The reason
+is `{:data_package_conflict, name, owners}`. `name` keeps the first
+registrant's spelling, in load order. `owners` has one entry per registration
+in that same order. `plugins` and `key` on the error are `owners` and `name`.
+There is no override.
+
+See [`Alchemy.Data`](apps/alchemy_core/lib/alchemy/data.ex),
+[`Alchemy.Outbound`](apps/alchemy_core/lib/alchemy/outbound.ex),
+[`AlchemyGmcp.Handler`](apps/alchemy_gmcp/lib/alchemy_gmcp/handler.ex), and
+[`Alchemy.Plugin.Registration`](apps/alchemy_core/lib/alchemy/plugin/registration.ex).
+
 ## Notifier queue
 
 `AlchemyCore.Notifier.enqueue(attrs, repo: repo)` commits a typed inbound
@@ -1508,7 +1671,9 @@ AlchemyCore.Notifier.enqueue(%{
 
 Inbound route keys cannot use the reserved `session:` prefix. The currently
 supported pairs are inbound `:command` and outbound `:presentation`. Payloads
-must be JSON-compatible maps.
+must be JSON-compatible maps. A presentation map
+`%{"package" => name, "data" => data}` becomes the `{:data, name, data}` frame
+in [Structured data (envelope v1)](#structured-data-envelope-v1).
 The default receiver dispatches inbound commands to `EventBus`. For outbound
 presentations, it looks up the session and incarnation in `SessionRoutes` and
 calls the `Alchemy.Outbound.push/2` implementation recorded for that bound

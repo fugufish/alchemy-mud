@@ -2,7 +2,7 @@ defmodule AlchemyGmcp.Outbound do
   @moduledoc """
   Builds the body of a server-to-client GMCP subnegotiation.
 
-  `build/2` accepts the same names as `AlchemyGmcp.Message.valid_outbound_name?/1`.
+  `build/2` accepts the same names as `Alchemy.Data.valid_name?/1`.
   `:absent` sends the name alone. Any other term is encoded with
   `JSON.encode!/1` and appended after one space. `nil` becomes JSON `null`.
 

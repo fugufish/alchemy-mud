@@ -3,9 +3,12 @@ defmodule Alchemy.Outbound do
   Behaviour for a module that delivers outbound presentation frames to a
   receiver pid.
 
-  `push/2` delivers `{:text, text}` to that pid. Return `:ok` once the
-  receiver accepted the frame, `{:error, :closed}` when the receiver is gone,
-  or `{:error, reason}` for any other failure. An implementation that finds
+  `push/2` delivers a `frame/0` to that pid. A frame is `{:text, text}` or
+  `{:data, name, payload}` (`Alchemy.Data.t/0`). Receivers must accept both
+  shapes. A receiver that cannot render a `{:data, name, payload}` frame
+  drops it and returns `:ok`, not an error. Return `:ok` once the receiver
+  accepted the frame, `{:error, :closed}` when the receiver is gone, or
+  `{:error, reason}` for any other failure. An implementation that finds
   the receiver dead by its own means, for example through a monitor or a
   failed send to a registry, must return `{:error, :closed}` and must not
   exit.
@@ -34,5 +37,12 @@ defmodule Alchemy.Outbound do
   were before this behaviour existed.
   """
 
-  @callback push(pid(), {:text, String.t()}) :: :ok | {:error, :closed} | {:error, term()}
+  @typedoc """
+  An outbound presentation frame.
+
+  `{:text, text}` is plain text. `Alchemy.Data.t/0` is a structured data term.
+  """
+  @type frame :: {:text, String.t()} | Alchemy.Data.t()
+
+  @callback push(pid(), frame()) :: :ok | {:error, :closed} | {:error, term()}
 end

@@ -15,8 +15,9 @@ defmodule Alchemy.Plugin do
   other integer, is rejected.
 
   Supported registration types are `:protocol_handlers`, `:entity_types`,
-  `:components`, `:commands`, `:rulesets`, `:event_handlers`, and
-  `:scheduled_systems` (`Alchemy.Plugin.Registration.types/0`). Event
+  `:components`, `:commands`, `:rulesets`, `:event_handlers`,
+  `:scheduled_systems`, and `:data_packages`
+  (`Alchemy.Plugin.Registration.types/0`). Event
   handlers include subscriptions. A `:commands` module uses
   `Alchemy.Command`; its metadata is stored on the registration and is not
   parsed or executed here. Legacy command entries may still store aliases

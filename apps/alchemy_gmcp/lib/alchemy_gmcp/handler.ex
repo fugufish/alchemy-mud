@@ -35,11 +35,12 @@ defmodule AlchemyGmcp.Handler do
   `{:frames, [], state}` and does not change supports. Lines, commands, and
   every other option's subnegotiation return `{:pass, state}`.
 
-  `encode/2` accepts only `{:alchemy_gmcp, :send, body}` when `body` is a
+  `encode/2` accepts `{:alchemy_gmcp, :send, body}` when `body` is a
   binary. While the local side is `{:yes, _}` it emits `IAC SB 201`, with
   each `0xFF` in the body doubled. Otherwise it returns no bytes, and the
-  connection skips the empty write. Every other term, including
-  `{:text, _}`, is `:pass`.
+  connection skips the empty write. It also claims a supported
+  `{:data, name, payload}` while option 201 is on, and returns `:pass` in
+  every other case, including `{:text, _}`.
 
   `AlchemyGmcp.send/3` queues through `AlchemyCore.Connection.push/2`. Do
   not call it from `Alchemy.Session.handle_frame/2`. That callback runs
@@ -52,8 +53,10 @@ defmodule AlchemyGmcp.Handler do
 
   @behaviour Alchemy.Protocol.Handler
 
+  alias Alchemy.Data
   alias AlchemyCore.Telnet.Encoder
   alias AlchemyGmcp.Message
+  alias AlchemyGmcp.Outbound
   alias AlchemyTelnet.QMethod
 
   @gmcp 201
@@ -104,7 +107,26 @@ defmodule AlchemyGmcp.Handler do
     {:ok, bytes, state}
   end
 
+  # Name validity runs before supports. `supported?/2` downcases the name and
+  # raises on invalid UTF-8.
+  def encode({:data, name, payload}, state) do
+    with true <- enabled?(state.q),
+         true <- Data.valid_name?(name),
+         true <- Message.supported?(state.supports, name),
+         {:ok, body} <- build_data(name, payload) do
+      {:ok, Encoder.command(:subnegotiation, {@gmcp, body}), state}
+    else
+      _ -> :pass
+    end
+  end
+
   def encode(_message, _state), do: :pass
+
+  defp build_data(name, payload) do
+    Outbound.build(name, payload)
+  rescue
+    _ -> :pass
+  end
 
   defp step({:do, @gmcp} = event, q), do: QMethod.inbound(q, event, true)
   defp step({:dont, @gmcp} = event, q), do: QMethod.inbound(q, event, true)

@@ -19,6 +19,24 @@ defmodule AlchemyCore.Ruleset do
 
   @character_fields [:ruleset_id, :ruleset_version]
 
+  @doc "Returns the identity and versions of the ruleset selected at boot."
+  @spec active_version() ::
+          {:ok,
+           %{ruleset_id: atom(), ruleset_version: pos_integer(), content_version: pos_integer()}}
+          | {:error, Error.t()}
+  def active_version do
+    with {:ok, registration} <- active() do
+      module = registration.module
+
+      {:ok,
+       %{
+         ruleset_id: module.id(),
+         ruleset_version: module.version(),
+         content_version: module.content_version()
+       }}
+    end
+  end
+
   @doc "Returns the active ruleset's character creation steps."
   @spec creation_steps() :: {:ok, [map()]} | {:error, Error.t()}
   def creation_steps do
@@ -181,15 +199,23 @@ defmodule AlchemyCore.Ruleset do
   end
 
   defp normalize_resolution({:ok, %Resolution{} = resolution}, _registration)
-       when is_list(resolution.change_requests) and is_list(resolution.events),
+       when is_list(resolution.change_requests) and is_list(resolution.events) and
+              is_list(resolution.traces),
        do: {:ok, resolution}
 
   defp normalize_resolution(
-         {:ok, %{outcome: outcome, change_requests: changes, events: events}},
-         _registration
+         {:ok, %{outcome: outcome, change_requests: changes, events: events} = result},
+         registration
        )
        when is_list(changes) and is_list(events) do
-    {:ok, %Resolution{outcome: outcome, change_requests: changes, events: events}}
+    case Map.get(result, :traces, []) do
+      traces when is_list(traces) ->
+        {:ok,
+         %Resolution{outcome: outcome, change_requests: changes, events: events, traces: traces}}
+
+      _ ->
+        error(registration, reason: :invalid_resolution, detail: result)
+    end
   end
 
   defp normalize_resolution({:error, reason}, registration),

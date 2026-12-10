@@ -10,10 +10,8 @@ defmodule AlchemyGmcp.Message do
 
   An inbound name is non-empty, has at least one `.`, and has no empty
   segment. A segment may contain any byte except `.` and `0x20`, including
-  `0xFF`. An outbound name is ASCII only:
-
-      segment = [A-Za-z][A-Za-z0-9_]*
-      message = segment ("." segment)+
+  `0xFF`. An outbound name is two or more dotted ASCII segments. The single
+  rule is `Alchemy.Data.valid_name?/1`.
 
   `apply_supports/3` takes the current map, a `core/1` kind, and the `data`
   from `split/1`. `:set`, `:add`, and `:remove` apply only to a JSON list of
@@ -37,8 +35,6 @@ defmodule AlchemyGmcp.Message do
 
   @max_supports 256
 
-  @outbound_name ~r/\A[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+\z/
-  @package ~r/\A[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)*\z/
   @version ~r/\A[0-9]+\z/
 
   @doc """
@@ -63,15 +59,12 @@ defmodule AlchemyGmcp.Message do
   @doc """
   Whether `send/3` may transmit this message name.
 
-  Requires one or more dotted ASCII segments. `Core`, `Core.`, `.Hello`,
-  a space, and any `0xFF` byte are rejected.
+  Requires two or more dotted ASCII segments. The single rule is
+  `Alchemy.Data.valid_name?/1`. `Core`, `Core.`, `.Hello`, a space, and any
+  `0xFF` byte are rejected.
   """
   @spec valid_outbound_name?(term()) :: boolean()
-  def valid_outbound_name?(message) when is_binary(message) do
-    String.valid?(message) and Regex.match?(@outbound_name, message)
-  end
-
-  def valid_outbound_name?(_message), do: false
+  def valid_outbound_name?(message), do: Alchemy.Data.valid_name?(message)
 
   @doc """
   Classifies a message name: `:hello`, `:set`, `:add`, `:remove`, or `nil`.
@@ -187,7 +180,7 @@ defmodule AlchemyGmcp.Message do
 
   defp parse_entry(_entry), do: :error
 
-  defp package?(name), do: Regex.match?(@package, name)
+  defp package?(name), do: Alchemy.Data.valid_package?(name)
   defp version?(text), do: Regex.match?(@version, text)
 
   defp commit(supports, :set, entries) do
