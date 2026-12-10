@@ -19,6 +19,8 @@ defmodule AlchemyCore.TestFixtures do
     unlisted: AlchemyCore.TestFixtures.Unlisted,
     crash: AlchemyCore.TestFixtures.Crash,
     crash_first: AlchemyCore.TestFixtures.CrashFirst,
+    unavailable: AlchemyCore.TestFixtures.Unavailable,
+    other_failure: AlchemyCore.TestFixtures.OtherFailure,
     duplicate_id: AlchemyCore.TestFixtures.DuplicateId,
     malformed: AlchemyCore.TestFixtures.Malformed,
     improper_requires: AlchemyCore.TestFixtures.ImproperRequires,
@@ -354,6 +356,22 @@ defmodule AlchemyCore.TestFixtures do
     def manifest do
       AlchemyCore.TestFixtures.manifest(:crash_first,
         children: [{AlchemyCore.TestFixtures.FailingWorker, []}]
+      )
+    end
+  end
+
+  defmodule Unavailable do
+    def manifest do
+      AlchemyCore.TestFixtures.manifest(:unavailable,
+        children: [{AlchemyCore.TestFixtures.UnavailableWorker, []}]
+      )
+    end
+  end
+
+  defmodule OtherFailure do
+    def manifest do
+      AlchemyCore.TestFixtures.manifest(:other_failure,
+        children: [{AlchemyCore.TestFixtures.OtherFailureWorker, []}]
       )
     end
   end
@@ -1134,6 +1152,16 @@ defmodule AlchemyCore.TestFixtures.FailingWorker do
 
   @impl true
   def init(_state), do: {:stop, :fixture_initial_failure}
+end
+
+defmodule AlchemyCore.TestFixtures.UnavailableWorker do
+  def child_spec(_opts), do: %{id: __MODULE__, start: {__MODULE__, :start_link, [[]]}}
+  def start_link(_opts), do: {:error, {:plugin_unavailable, :x}}
+end
+
+defmodule AlchemyCore.TestFixtures.OtherFailureWorker do
+  def child_spec(_opts), do: %{id: __MODULE__, start: {__MODULE__, :start_link, [[]]}}
+  def start_link(_opts), do: {:error, :other}
 end
 
 defmodule AlchemyCore.TestFixtures.CrashWorker do

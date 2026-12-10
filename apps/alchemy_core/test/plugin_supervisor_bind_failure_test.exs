@@ -17,14 +17,23 @@ defmodule AlchemyCore.PluginSupervisorBindFailureTest do
         {:alchemy_web, @endpoint, [http: [ip: {127, 0, 0, 1}, port: busy_port]]}
       ]
 
-      TestPluginStartup.with_web_peer([env_overrides: overrides], fn peer, result ->
-        assert {:error,
-                {:alchemy_core,
-                 {{:shutdown, {:failed_to_start_child, AlchemyCore.PluginSupervisor, _}}, _}}} =
-                 result
+      secret = Base.encode64(:crypto.strong_rand_bytes(96))
+      assert byte_size(secret) >= 64
 
-        assert :peer.call(peer, Process, :whereis, [AlchemyCore.TcpListener]) == nil
-      end)
+      TestPluginStartup.with_web_peer(
+        [env_overrides: overrides, set_env_vars: [{"SECRET_KEY_BASE", secret}]],
+        fn peer, result ->
+          assert {:error,
+                  {:alchemy_core,
+                   {{:shutdown, {:failed_to_start_child, AlchemyCore.PluginSupervisor, reason}},
+                    _}}} =
+                   result
+
+          assert inspect(reason) =~ "eaddrinuse"
+          refute inspect(reason) =~ "plugin_unavailable"
+          assert :peer.call(peer, Process, :whereis, [AlchemyCore.TcpListener]) == nil
+        end
+      )
     after
       :gen_tcp.close(busy_socket)
     end

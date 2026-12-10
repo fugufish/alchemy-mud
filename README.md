@@ -827,6 +827,8 @@ contracts before the listener stage. Missing dependencies, dependency cycles,
 duplicate plugin IDs or `{type, key}` entries, and contract mismatches stop
 startup. Plugin child workers run under a per-plugin supervisor; exhausting
 that supervisor's restart limit stops the plugin subtree without stopping core.
+A plugin worker that returns `{:error, {:plugin_unavailable, reason}}` during
+startup is skipped; other startup errors still abort core startup.
 
 ### Commands
 
@@ -900,6 +902,17 @@ that integration is not implemented yet.
 ### Web health endpoint
 
 The `:alchemy_web` plugin serves an unauthenticated `GET /health` endpoint.
+Before enabling it, set `SECRET_KEY_BASE` in the operating system environment
+to a value of at least 64 bytes. Generate one with:
+
+```sh
+export SECRET_KEY_BASE="$(openssl rand -base64 48)"
+```
+
+Keep the generated value private; do not put a literal secret in source or
+release configuration. If the value is missing or shorter than 64 bytes, only
+the web plugin is skipped at startup. See [`Alchemy Web`](apps/alchemy_web/README.md).
+
 In a release, set `ALCHEMY_PLUGINS=alchemy_web` at boot. To keep baseline
 Telnet too, set `ALCHEMY_PLUGINS=alchemy_web,alchemy_telnet`. See
 [`ALCHEMY_PLUGINS`](#alchemy_plugins).

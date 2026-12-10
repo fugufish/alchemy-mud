@@ -1,30 +1,51 @@
 defmodule AlchemyWeb.SecretKeyBaseTest do
-  # S6: the peer boots and serves GET /health even with SECRET_KEY_BASE
-  # absent from its environment, and no literal SECRET_KEY_BASE value is
-  # committed to the repo.
   use ExUnit.Case, async: false
 
   alias AlchemyCore.TestPluginStartup
-
-  @endpoint Module.concat(["AlchemyWeb", "Endpoint"])
 
   setup_all do
     {:ok, _} = Application.ensure_all_started(:inets)
     :ok
   end
 
-  test "boots and serves /health with SECRET_KEY_BASE absent from the peer" do
-    opts = [
-      omit_nested_keys: [{:alchemy_web, @endpoint, :secret_key_base}],
-      unset_env_vars: ["SECRET_KEY_BASE"]
-    ]
+  for {label, env_opts} <- [
+        {"absent", [unset_env_vars: ["SECRET_KEY_BASE"]]},
+        {"63 bytes", [set_env_vars: [{"SECRET_KEY_BASE", :short_secret}]]}
+      ] do
+    test "refuses only the web plugin when the OS secret is #{label}" do
+      secret = Base.encode64(:crypto.strong_rand_bytes(48)) |> binary_part(0, 63)
+      assert byte_size(secret) == 63
 
-    TestPluginStartup.with_web_peer(opts, fn peer, result ->
-      assert {:ok, _started} = result
+      opts =
+        unquote(Macro.escape(env_opts))
+        |> Keyword.update(:set_env_vars, [], fn entries ->
+          Enum.map(entries, fn {name, _} -> {name, secret} end)
+        end)
+        |> Keyword.merge(plugins: [:alchemy_web, :alchemy_telnet, :alchemy_accounts])
 
-      assert {:ok, {{_proto, 200, _reason}, _headers, _body}} =
-               :peer.call(peer, TestPluginStartup, :peer_http_get, ["/health"])
-    end)
+      TestPluginStartup.with_web_peer(opts, fn peer, result ->
+        assert {:ok, started} = result
+        assert :alchemy_core in started
+        assert is_pid(:peer.call(peer, Process, :whereis, [AlchemyCore.TcpListener]))
+
+        assert {:ok, registration} =
+                 :peer.call(peer, AlchemyCore.PluginRegistry, :fetch, [
+                   :protocol_handlers,
+                   :telnet_baseline
+                 ])
+
+        assert registration.owner == :telnet
+
+        loaded =
+          :peer.call(peer, Application, :loaded_applications, [])
+          |> Enum.map(&elem(&1, 0))
+
+        assert :alchemy_accounts in loaded
+
+        children = :peer.call(peer, Supervisor, :which_children, [AlchemyCore.PluginSupervisor])
+        refute Enum.any?(children, fn {id, _, _, _} -> id == {:plugin, :alchemy_web} end)
+      end)
+    end
   end
 
   describe "source scan" do
@@ -33,6 +54,8 @@ defmodule AlchemyWeb.SecretKeyBaseTest do
     @scan_globs [
       "config/**/*.exs",
       "apps/alchemy_web/**/*.{ex,exs}",
+      "apps/alchemy_accounts/**/*.{ex,exs}",
+      "apps/alchemy_core/test/support/plugin_startup.ex",
       "rel/**/*"
     ]
 

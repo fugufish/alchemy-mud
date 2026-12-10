@@ -12,7 +12,11 @@ defmodule AlchemyWeb.HealthControllerTest do
   end
 
   test "GET /health returns 200 application/json {\"status\":\"ok\"}" do
-    TestPluginStartup.with_web_peer([], fn peer, result ->
+    secret = Base.encode64(:crypto.strong_rand_bytes(96))
+    assert byte_size(secret) >= 64
+
+    TestPluginStartup.with_web_peer([set_env_vars: [{"SECRET_KEY_BASE", secret}]], fn peer,
+                                                                                      result ->
       assert {:ok, _started} = result
 
       assert {:ok, {{_proto, 200, _reason}, headers, body}} =

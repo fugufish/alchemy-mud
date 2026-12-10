@@ -5,11 +5,14 @@ defmodule AlchemyCore.TestPluginStartup do
 
   @root Path.expand("../../../..", __DIR__)
   @build_lib Path.join(@root, "_build/test/lib")
+  @peer_apps [:alchemy_web, :alchemy_telnet, :alchemy_accounts]
 
   @web_env_apps [
     :alchemy_core,
     :alchemy_runtime,
     :alchemy_web,
+    :alchemy_telnet,
+    :alchemy_accounts,
     :logger,
     :ecto,
     :ecto_sql,
@@ -25,7 +28,8 @@ defmodule AlchemyCore.TestPluginStartup do
   Boots the real, compiled `:alchemy_web` plugin in an isolated `:peer` node
   (used by S3/S4/S5/S6/S7/S8). Unlike `with_peer/3-4`, which loads only
   synthetic `TestFixtures` application specs, this loads the real compiled
-  `.app` for `:alchemy_web` and its whole dependency closure's ebin paths.
+  `.app` for `:alchemy_web` and adds the ebin paths for web, Telnet, accounts,
+  and their dependency closures.
 
   `opts`:
     * `:plugins` - the peer's `:alchemy_runtime, :plugins` list (default `[:alchemy_web]`).
@@ -35,81 +39,92 @@ defmodule AlchemyCore.TestPluginStartup do
       from the *keyword value* stored at `key`, leaving the rest of that keyword
       (e.g. `:http`/`:adapter`/`:server`) intact (used by S6 to omit only
       `:secret_key_base` from the endpoint's config, not the whole endpoint config).
-    * `:unset_env_vars` - OS environment variable names deleted from this process's
-      env before the peer is spawned (and restored in `after`), since `:peer`
-      inherits the parent's OS environment at spawn (used by S6 to boot with
-      `SECRET_KEY_BASE` genuinely absent, not just absent from app env).
+    * `:set_env_vars` - OS environment variable name/value pairs set in the peer.
+    * `:unset_env_vars` - OS environment variable names absent in the peer.
+
+  The peer gets a runtime-generated 64-byte ASCII `SECRET_KEY_BASE` by default.
+  For that variable, `:unset_env_vars` takes precedence over `:set_env_vars`,
+  which takes precedence over the default. The parent VM environment is never
+  changed.
 
   `callback.(peer, result)` runs with the peer still alive; the peer and any
-  OS env mutation are always cleaned up. The parent VM's code path and
+  peer environment are always cleaned up. The parent VM's code path and
   `Alchemy_web`'s compiled artifacts are never mutated here.
   """
   def with_web_peer(opts \\ [], callback) when is_function(callback, 2) do
     ensure_web_compiled_once!()
 
+    set_env_vars = Keyword.get(opts, :set_env_vars, [])
     unset_env_vars = Keyword.get(opts, :unset_env_vars, [])
-    saved_env_vars = Enum.map(unset_env_vars, &{&1, System.get_env(&1)})
-    Enum.each(unset_env_vars, &System.delete_env/1)
+    default_secret = Base.encode64(:crypto.strong_rand_bytes(48))
+    true = byte_size(default_secret) == 64
+
+    env =
+      if(Enum.any?(set_env_vars, fn {name, _} -> name == "SECRET_KEY_BASE" end),
+        do: set_env_vars,
+        else: [{"SECRET_KEY_BASE", default_secret} | set_env_vars]
+      )
+      |> Enum.reject(fn {name, _} -> name in unset_env_vars end)
+      |> Kernel.++(Enum.map(unset_env_vars, &{&1, false}))
+      |> Enum.map(fn
+        {name, false} -> {String.to_charlist(name), false}
+        {name, value} -> {String.to_charlist(name), String.to_charlist(value)}
+      end)
+
+    # The parent VM's own code path is never mutated (Code.prepend_path and
+    # Code.delete_path were tried and, even cleaned up in `after`, observably
+    # corrupted unrelated peer-boot tests running in the same suite). The
+    # peer gets its own `-pa` list: the parent's current path plus whatever
+    # ebin directories its dependency closure needs that aren't already on it.
+    existing_paths = :code.get_path()
+    extra_paths = web_ebin_closure() -- existing_paths
+    paths = extra_paths ++ existing_paths
+
+    {:ok, peer, _node} =
+      :peer.start_link(%{connection: :standard_io, args: [~c"-pa" | paths], env: env})
 
     try do
-      # The parent VM's own code path is never mutated (Code.prepend_path and
-      # Code.delete_path were tried and, even cleaned up in `after`, observably
-      # corrupted unrelated peer-boot tests running in the same suite). The
-      # peer gets its own `-pa` list: the parent's current path plus whatever
-      # ebin directories its dependency closure needs that aren't already on it.
-      existing_paths = :code.get_path()
-      extra_paths = web_ebin_closure() -- existing_paths
-      paths = extra_paths ++ existing_paths
-      {:ok, peer, _node} = :peer.start_link(%{connection: :standard_io, args: [~c"-pa" | paths]})
+      :ok = :peer.call(peer, Application, :load, [:alchemy_core])
+      :ok = :peer.call(peer, Application, :load, [:alchemy_web])
 
-      try do
-        :ok = :peer.call(peer, Application, :load, [:alchemy_core])
-        :ok = :peer.call(peer, Application, :load, [:alchemy_web])
+      omit_nested_keys = Keyword.get(opts, :omit_nested_keys, [])
 
-        omit_nested_keys = Keyword.get(opts, :omit_nested_keys, [])
+      env =
+        Enum.map(@web_env_apps, fn app ->
+          all = Application.get_all_env(app)
 
-        env =
-          Enum.map(@web_env_apps, fn app ->
-            all = Application.get_all_env(app)
+          all =
+            Enum.reduce(omit_nested_keys, all, fn {omit_app, key, nested_key}, acc ->
+              if omit_app == app do
+                Keyword.update(acc, key, [], &Keyword.delete(&1, nested_key))
+              else
+                acc
+              end
+            end)
 
-            all =
-              Enum.reduce(omit_nested_keys, all, fn {omit_app, key, nested_key}, acc ->
-                if omit_app == app do
-                  Keyword.update(acc, key, [], &Keyword.delete(&1, nested_key))
-                else
-                  acc
-                end
-              end)
-
-            {app, all}
-          end)
-
-        :ok = :peer.call(peer, Application, :put_all_env, [env])
-        :ok = :peer.call(peer, Logger, :configure, [[level: :warning]])
-
-        :ok =
-          :peer.call(peer, Application, :put_env, [
-            :alchemy_runtime,
-            :plugins,
-            Keyword.get(opts, :plugins, [:alchemy_web])
-          ])
-
-        Enum.each(Keyword.get(opts, :env_overrides, []), fn {app, key, value} ->
-          existing = :peer.call(peer, Application, :get_env, [app, key])
-          merged = deep_merge(existing, value)
-          :ok = :peer.call(peer, Application, :put_env, [app, key, merged])
+          {app, all}
         end)
 
-        result = :peer.call(peer, Application, :ensure_all_started, [:alchemy_core], 30_000)
-        callback.(peer, result)
-      after
-        :peer.stop(peer)
-      end
-    after
-      Enum.each(saved_env_vars, fn
-        {name, nil} -> System.delete_env(name)
-        {name, value} -> System.put_env(name, value)
+      :ok = :peer.call(peer, Application, :put_all_env, [env])
+      :ok = :peer.call(peer, Logger, :configure, [[level: :warning]])
+
+      :ok =
+        :peer.call(peer, Application, :put_env, [
+          :alchemy_runtime,
+          :plugins,
+          Keyword.get(opts, :plugins, [:alchemy_web])
+        ])
+
+      Enum.each(Keyword.get(opts, :env_overrides, []), fn {app, key, value} ->
+        existing = :peer.call(peer, Application, :get_env, [app, key])
+        merged = deep_merge(existing, value)
+        :ok = :peer.call(peer, Application, :put_env, [app, key, merged])
       end)
+
+      result = :peer.call(peer, Application, :ensure_all_started, [:alchemy_core], 30_000)
+      callback.(peer, result)
+    after
+      :peer.stop(peer)
     end
   end
 
@@ -361,24 +376,27 @@ defmodule AlchemyCore.TestPluginStartup do
     end
   end
 
-  @web_app_dir Path.join(@root, "apps/alchemy_web")
   @compiled_once_key {__MODULE__, :web_compiled_once}
 
-  # `mix test` run from apps/alchemy_core alone never compiles the sibling
-  # alchemy_web app (core must not depend on it), so with_web_peer/2 must
-  # compile it itself. Compiles at most once per test VM (persistent_term
-  # guard) and never touches this (parent) VM's own code path - only the
-  # peer's `-pa` list sees the result, via web_ebin_closure/0 below.
+  # `mix test` run from apps/alchemy_core alone does not compile sibling
+  # plugins, so compile the umbrella before building the peer's code path.
+  # The parent VM's code path stays unchanged.
   defp ensure_web_compiled_once! do
     unless :persistent_term.get(@compiled_once_key, false) do
       {output, status} =
         System.cmd("mix", ["compile", "--no-deps-check"],
-          cd: @web_app_dir,
+          cd: @root,
           env: [{"MIX_ENV", "test"}],
           stderr_to_stdout: true
         )
 
-      unless status == 0, do: raise("mix compile of alchemy_web failed:\n#{output}")
+      unless status == 0, do: raise("mix compile of peer plugin closure failed:\n#{output}")
+
+      Enum.each(@peer_apps, fn app ->
+        path = Path.join([@build_lib, "#{app}", "ebin", "#{app}.app"])
+        unless File.regular?(path), do: raise("missing compiled peer application #{app}: #{path}")
+      end)
+
       :persistent_term.put(@compiled_once_key, true)
     end
 
@@ -386,8 +404,11 @@ defmodule AlchemyCore.TestPluginStartup do
   end
 
   defp web_ebin_closure do
-    :alchemy_web
-    |> expand_app_closure(MapSet.new())
+    Enum.reduce(
+      @peer_apps,
+      MapSet.new(),
+      &expand_app_closure/2
+    )
     |> MapSet.to_list()
     |> Enum.map(&Path.join(@build_lib, "#{&1}/ebin"))
     |> Enum.filter(&File.dir?/1)
