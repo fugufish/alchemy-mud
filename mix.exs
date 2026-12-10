@@ -21,6 +21,7 @@ defmodule Alchemy.MixProject do
           alchemy_telnet: :load,
           alchemy_calendar: :load,
           alchemy_accounts: :load,
+          alchemy_world: :load,
           inets: :load
         ]
       ],

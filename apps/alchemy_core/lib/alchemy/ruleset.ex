@@ -38,7 +38,11 @@ defmodule Alchemy.Ruleset do
 
   `resolve/3` is pure. It reads the intent, an immutable snapshot, and a
   roll context, and returns an outcome plus component change requests and
-  events. It must not write components, persist, or emit events.
+  events. The action pipeline supplies
+  `%{rng: Alchemy.Dice.Rng.t(), action_id: String.t(), actor_id: term(), ruleset_id: atom(), ruleset_version: pos_integer()}`
+  as the roll context. A ruleset threads `rng` through successive
+  `Alchemy.Dice.roll/2` calls and returns their traces in order. It must not
+  write components, persist, or emit events.
   """
 
   @type descriptor :: %{required(:id) => atom(), required(:version) => pos_integer()}
@@ -53,13 +57,20 @@ defmodule Alchemy.Ruleset do
         }
   @type character :: map()
   @type snapshot :: map()
-  @type roll_context :: map()
+  @type roll_context :: %{
+          required(:rng) => Alchemy.Dice.Rng.t(),
+          required(:action_id) => String.t(),
+          required(:actor_id) => term(),
+          required(:ruleset_id) => atom(),
+          required(:ruleset_version) => pos_integer()
+        }
   @type resolution ::
           Alchemy.Ruleset.Resolution.t()
           | %{
               required(:outcome) => term(),
               required(:change_requests) => [map()],
-              required(:events) => [map()]
+              required(:events) => [map()],
+              optional(:traces) => [Alchemy.Dice.Trace.t()]
             }
 
   @callback id() :: atom()
